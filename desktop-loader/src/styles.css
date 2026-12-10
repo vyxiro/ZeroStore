@@ -295,24 +295,61 @@ input:checked + .switch-track .switch-thumb { transform: translateX(13px); }
 .toggle-copy { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
 .toggle-copy small { font-size: 11px; color: var(--muted); }
 
-/* 2FA OTP */
-.segmented-row {
-  display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 4px;
-  border-radius: 10px; background: rgba(0, 0, 0, 0.35);
-}
-.seg-btn {
-  padding: 7px; border-radius: 7px; border: none; cursor: pointer;
-  background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 600;
-}
-.seg-btn.active { background: rgba(255, 255, 255, 0.12); color: var(--text); }
+/* 2FA Single Input & Inline Feedback */
 .sms-row { display: flex; gap: 8px; align-items: center; }
-.otp-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 6px 0; }
-.otp-box {
-  height: 48px; text-align: center; font-size: 20px; font-weight: 700;
-  border-radius: 10px; border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(10, 12, 20, 0.8); color: var(--text); outline: none;
+.sms-panel {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 8px;
 }
-.otp-box:focus { border-color: var(--violet); }
+.otp-single-input {
+  width: 100%;
+  height: 58px;
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: 0.42em;
+  padding-left: 0.42em;
+  border-radius: 12px;
+  border: 1.5px solid rgba(139, 128, 249, 0.35);
+  background: rgba(10, 12, 20, 0.85);
+  color: var(--text);
+  outline: none;
+  margin: 6px 0 2px;
+}
+.otp-single-input:focus {
+  border-color: var(--violet);
+  box-shadow: 0 0 0 3px rgba(124, 92, 255, 0.2);
+}
+.inline-alert {
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  background: rgba(248, 113, 113, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  color: #fecaca;
+}
+.inline-alert.ok {
+  background: rgba(52, 211, 153, 0.14);
+  border-color: rgba(52, 211, 153, 0.4);
+  color: #a7f3d0;
+}
+.link-btn {
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  padding: 4px 0;
+  text-align: center;
+}
+.link-btn:hover { color: #c4b5fd; }
+.btn-gradient:disabled, .btn-gradient-sm:disabled, .btn-glass:disabled {
+  opacity: 0.6;
+  cursor: wait;
+  transform: none;
+}
 
 /* Account & Device Cards */
 .drawer-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }

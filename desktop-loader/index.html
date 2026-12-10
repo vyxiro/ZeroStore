@@ -260,6 +260,8 @@
           </span>
         </label>
 
+        <div id="auth-error" class="inline-alert hidden"></div>
+
         <div class="modal-actions">
           <button id="btn-auth-signin" class="btn-gradient">Sign In</button>
           <button id="btn-auth-repair" class="btn-glass">Reset Login</button>
@@ -267,34 +269,42 @@
       </div>
     </div>
 
-    <!-- MODAL 2: Apple 2FA Verification -->
+    <!-- MODAL 2: Clean, Zero-Clutter Apple 2FA Verification -->
     <div id="modal-2fa" class="modal-backdrop hidden">
       <div class="modal-glass modal-compact">
         <div class="modal-head">
-          <h3>Enter 6-Digit Apple 2FA Code</h3>
+          <div>
+            <h3>Two-Factor Verification</h3>
+            <p id="tfa-subtitle" class="muted">Enter the 6-digit code shown on your Apple device.</p>
+          </div>
           <button class="modal-close" data-close="modal-2fa">&times;</button>
         </div>
 
-        <div class="segmented-row">
-          <button id="seg-trusted" class="seg-btn active">Trusted Device</button>
-          <button id="seg-sms" class="seg-btn">SMS Code</button>
-        </div>
+        <input
+          id="tfa-code-input"
+          class="otp-single-input"
+          type="text"
+          inputmode="numeric"
+          autocomplete="one-time-code"
+          maxlength="6"
+          placeholder="000000"
+        />
 
-        <div id="sms-phone-row" class="sms-row hidden">
-          <select id="tfa-phone-select" class="field-input"></select>
-          <button id="btn-send-sms" class="btn-glass-sm">Send SMS</button>
-        </div>
-
-        <div class="otp-grid" id="otp-grid">
-          <input class="otp-box" type="text" inputmode="numeric" maxlength="1" />
-          <input class="otp-box" type="text" inputmode="numeric" maxlength="1" />
-          <input class="otp-box" type="text" inputmode="numeric" maxlength="1" />
-          <input class="otp-box" type="text" inputmode="numeric" maxlength="1" />
-          <input class="otp-box" type="text" inputmode="numeric" maxlength="1" />
-          <input class="otp-box" type="text" inputmode="numeric" maxlength="1" />
-        </div>
+        <div id="tfa-error" class="inline-alert hidden"></div>
 
         <button id="btn-verify-2fa" class="btn-gradient full-width">Verify &amp; Continue</button>
+
+        <button id="btn-toggle-sms-panel" class="link-btn" type="button">
+          Didn't get a code? Use SMS verification &rsaquo;
+        </button>
+
+        <div id="sms-phone-row" class="sms-panel hidden">
+          <label class="field-label">Trusted Phone Number</label>
+          <div class="sms-row">
+            <select id="tfa-phone-select" class="field-input"></select>
+            <button id="btn-send-sms" class="btn-glass-sm" type="button">Send SMS</button>
+          </div>
+        </div>
       </div>
     </div>
 

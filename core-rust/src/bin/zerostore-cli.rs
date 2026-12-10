@@ -238,6 +238,24 @@ async fn main() {
                 }
             }
         }
+        "lookup" => {
+            let client = zerostore_core::auth::anisette::build_apple_http_client(15)
+                .expect("http client");
+            let resp = client
+                .get("https://gsa.apple.com/grandslam/GsService2/lookup")
+                .header("Accept", "text/x-xml-plist")
+                .header("Content-Type", "text/x-xml-plist")
+                .header("User-Agent", "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0")
+                .header("X-Mme-Client-Info", "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>")
+                .header("X-Xcode-Version", "27.0 (27A5218g)")
+                .header("X-Apple-App-Info", "com.apple.gs.xcode.auth")
+                .header("Connection", "close")
+                .send()
+                .await
+                .expect("lookup request failed");
+            println!("status={}", resp.status());
+            println!("{}", resp.text().await.unwrap_or_default());
+        }
         "repair" => {
             let apple_id = flags
                 .get("apple-id")

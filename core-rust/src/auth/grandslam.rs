@@ -559,6 +559,8 @@ impl GrandSlamClient {
             "X-Apple-I-MD-RINFO".to_string(),
             anisette.routing_info.clone(),
         );
+        headers_map.insert("X-Apple-I-TimeZone".to_string(), "UTC".to_string());
+        headers_map.insert("X-Apple-Locale".to_string(), "en_US".to_string());
         if json_mode {
             headers_map.insert("Accept".to_string(), "application/json".to_string());
             headers_map.insert("Content-Type".to_string(), "application/json".to_string());
@@ -703,10 +705,29 @@ impl GrandSlamClient {
             .or_else(|| pending.trusted_phone_numbers.first().map(|p| p.id))
             .unwrap_or(1);
 
+        let mut state = load_or_create_user_state(self.keychain.as_ref(), &pending.apple_id)?;
+        state.adsid = Some(pending.adsid.clone());
+        state.idms_token = Some(pending.idms_token.clone());
+        if let Some(sk) = &pending.session_key {
+            state.session_key = Some(sk.clone());
+        }
+        if let Some(c) = &pending.gs_cookie {
+            state.gs_cookie = Some(c.clone());
+        }
+        state.last_auth_epoch = Some(Utc::now().timestamp());
+
+        // Mint a fresh Anisette OTP right before 2FA code validation so `X-Apple-I-MD` has not
+        // expired while the user read the 6-digit code off their trusted device.
+        let fresh_anisette = self
+            .anisette
+            .fetch_anisette_data(&mut state)
+            .await
+            .unwrap_or_else(|_| pending.anisette.clone());
+
         let origin = self.gsa_origin();
         if is_sms {
             let headers_map =
-                self.build_2fa_headers(&pending.adsid, &pending.idms_token, &pending.anisette, true);
+                self.build_2fa_headers(&pending.adsid, &pending.idms_token, &fresh_anisette, true);
             let url = format!("{origin}/auth/verify/phone/securitycode");
             let body = serde_json::json!({
                 "phoneNumber": { "id": resolved_phone_id },
@@ -727,7 +748,7 @@ impl GrandSlamClient {
                 return Err(parse_apple_http_or_plist_error(status.as_u16(), &bytes));
             }
         } else {
-            let bag = self.fetch_gs_url_bag(&pending.anisette).await;
+            let bag = self.fetch_gs_url_bag(&fresh_anisette).await;
             let url = bag
                 .get("validateCode")
                 .cloned()
@@ -735,7 +756,7 @@ impl GrandSlamClient {
             let mut headers_map = self.build_2fa_headers(
                 &pending.adsid,
                 &pending.idms_token,
-                &pending.anisette,
+                &fresh_anisette,
                 false,
             );
             headers_map.insert("security-code".to_string(), trimmed.to_string());
@@ -744,6 +765,12 @@ impl GrandSlamClient {
             let status = resp.status();
             let bytes = resp.bytes().await?;
             if !status.is_success() {
+                if status.as_u16() == 401 && bytes.is_empty() {
+                    return Err(ZeroStoreError::HttpStatus {
+                        status: 401,
+                        message: "Apple rejected 2FA verification (HTTP 401 — session or code expired). Please click Sign In to request a fresh 2FA code.".to_string(),
+                    });
+                }
                 return Err(parse_apple_http_or_plist_error(status.as_u16(), &bytes));
             }
             if let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_reader(Cursor::new(&bytes)) {
@@ -755,17 +782,6 @@ impl GrandSlamClient {
             }
         }
 
-        let mut state = load_or_create_user_state(self.keychain.as_ref(), &pending.apple_id)?;
-        state.adsid = Some(pending.adsid.clone());
-        state.idms_token = Some(pending.idms_token.clone());
-        if let Some(sk) = &pending.session_key {
-            state.session_key = Some(sk.clone());
-        }
-        if let Some(c) = &pending.gs_cookie {
-            state.gs_cookie = Some(c.clone());
-        }
-        state.last_auth_epoch = Some(Utc::now().timestamp());
-
         let gs_url = {
             let cfg = self.anisette.current_config();
             cfg.endpoints
@@ -773,11 +789,7 @@ impl GrandSlamClient {
                 .map(|e| e.url.clone())
                 .unwrap_or_else(|| "https://gsa.apple.com/grandslam/GsService2".to_string())
         };
-        let anisette = self
-            .anisette
-            .fetch_anisette_data(&mut state)
-            .await
-            .unwrap_or_else(|_| pending.anisette.clone());
+        let anisette = fresh_anisette;
 
         // Per Apple's post-2FA GrandSlam flow, re-run full SRP login (with cluster failover) using
         // the now-trusted session so Apple mints full-privilege `sk`/`c`/`GsIdmsToken` and unlocks
@@ -842,8 +854,14 @@ impl GrandSlamClient {
         let resolved_phone_id = phone_id
             .or_else(|| pending.trusted_phone_numbers.first().map(|p| p.id))
             .unwrap_or(1);
+        let mut state = load_or_create_user_state(self.keychain.as_ref(), &pending.apple_id)?;
+        let fresh_anisette = self
+            .anisette
+            .fetch_anisette_data(&mut state)
+            .await
+            .unwrap_or_else(|_| pending.anisette.clone());
         let headers_map =
-            self.build_2fa_headers(&pending.adsid, &pending.idms_token, &pending.anisette, true);
+            self.build_2fa_headers(&pending.adsid, &pending.idms_token, &fresh_anisette, true);
 
         let url = format!("{}/auth/verify/phone", self.gsa_origin());
         let req_headers = AnisetteClient::to_reqwest_headers(&headers_map)?;

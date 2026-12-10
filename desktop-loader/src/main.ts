@@ -126,7 +126,12 @@ function setFooter(text: string, percent?: number) {
 }
 
 function openModal(id: string) {
-  el(id).classList.remove("hidden");
+  const modal = el(id);
+  modal.querySelectorAll<HTMLElement>(".inline-alert").forEach((box) => {
+    box.textContent = "";
+    box.className = "inline-alert hidden";
+  });
+  modal.classList.remove("hidden");
 }
 
 function closeModal(id: string) {
@@ -318,39 +323,50 @@ el<HTMLSelectElement>("team-select").addEventListener("change", async (e) => {
   }
 });
 
-// OTP 6-box handling
-const otpBoxes = Array.from(document.querySelectorAll<HTMLInputElement>(".otp-box"));
-otpBoxes.forEach((box, idx) => {
-  box.addEventListener("input", () => {
-    box.value = box.value.replace(/\D/g, "").slice(-1);
-    if (box.value && idx < otpBoxes.length - 1) {
-      otpBoxes[idx + 1].focus();
-    }
-  });
-  box.addEventListener("keydown", (ev) => {
-    if (ev.key === "Backspace" && !box.value && idx > 0) {
-      otpBoxes[idx - 1].focus();
-    }
-  });
-  box.addEventListener("paste", (ev) => {
-    const text = (ev.clipboardData?.getData("text") || "").replace(/\D/g, "").slice(0, 6);
-    if (text.length > 0) {
-      ev.preventDefault();
-      otpBoxes.forEach((b, i) => (b.value = text[i] || ""));
-      otpBoxes[Math.min(5, text.length - 1)].focus();
-    }
-  });
-});
-
-function setSmsMode(sms: boolean) {
-  twoFactorUseSms = sms;
-  el("seg-trusted").classList.toggle("active", !sms);
-  el("seg-sms").classList.toggle("active", sms);
-  el("sms-phone-row").classList.toggle("hidden", !sms);
+// Single 6-digit 2FA input & inline feedback helpers
+function setInlineAlert(id: string, message: string | null, isOk = false) {
+  const box = el(id);
+  if (!message) {
+    box.textContent = "";
+    box.className = "inline-alert hidden";
+    return;
+  }
+  box.textContent = message;
+  box.className = `inline-alert${isOk ? " ok" : ""}`;
 }
 
-el("seg-trusted").addEventListener("click", () => setSmsMode(false));
-el("seg-sms").addEventListener("click", () => setSmsMode(true));
+const tfaCodeInput = el<HTMLInputElement>("tfa-code-input");
+tfaCodeInput.addEventListener("input", () => {
+  tfaCodeInput.value = tfaCodeInput.value.replace(/\D/g, "").slice(0, 6);
+});
+tfaCodeInput.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    el<HTMLButtonElement>("btn-verify-2fa").click();
+  }
+});
+
+el<HTMLInputElement>("auth-password").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    el<HTMLButtonElement>("btn-auth-signin").click();
+  }
+});
+
+function setSmsMode(sms: boolean, expandPanel = sms) {
+  twoFactorUseSms = sms;
+  el("sms-phone-row").classList.toggle("hidden", !expandPanel);
+  el("tfa-subtitle").textContent = sms
+    ? "Enter the 6-digit SMS code sent to your trusted phone."
+    : "Enter the 6-digit code shown on your Apple device.";
+}
+
+el("btn-toggle-sms-panel").addEventListener("click", () => {
+  const panel = el("sms-phone-row");
+  const opening = panel.classList.contains("hidden");
+  panel.classList.toggle("hidden", !opening);
+  if (!opening) {
+    setSmsMode(false, false);
+  }
+});
 
 function show2faModal(res: AuthResult) {
   const sel = el<HTMLSelectElement>("tfa-phone-select");
@@ -368,18 +384,25 @@ function show2faModal(res: AuthResult) {
       sel.appendChild(opt);
     }
   }
+  setInlineAlert("tfa-error", null);
   setSmsMode(res.two_factor_method === "sms");
-  otpBoxes.forEach((b) => (b.value = ""));
+  tfaCodeInput.value = "";
   openModal("modal-2fa");
-  otpBoxes[0].focus();
+  tfaCodeInput.focus();
 }
 
 el("btn-auth-signin").addEventListener("click", async () => {
   const appleId = el<HTMLInputElement>("auth-email").value.trim();
   const password = el<HTMLInputElement>("auth-password").value;
-  if (!appleId || !password) return notify("Enter your Apple ID email and password.", true);
+  if (!appleId || !password) {
+    return setInlineAlert("auth-error", "Enter your Apple ID email and password.");
+  }
 
-  setFooter("Authenticating via Windows-first ADI cluster...", 25);
+  const btn = el<HTMLButtonElement>("btn-auth-signin");
+  btn.disabled = true;
+  btn.textContent = "Signing In...";
+  setInlineAlert("auth-error", null);
+  setFooter("Authenticating Apple ID...", 25);
   try {
     const res = await invoke<AuthResult>("sign_in", { appleId, password });
     activeAppleId = res.apple_id;
@@ -397,25 +420,43 @@ el("btn-auth-signin").addEventListener("click", async () => {
       setFooter("Ready • Signed In & Guided Install Active", 100);
     }
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    setInlineAlert("auth-error", msg);
+    notify(msg, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Sign In";
   }
 });
 
 el("btn-send-sms").addEventListener("click", async () => {
   const phoneId = Number(el<HTMLSelectElement>("tfa-phone-select").value || "1");
+  const btn = el<HTMLButtonElement>("btn-send-sms");
+  btn.disabled = true;
+  btn.textContent = "Sending...";
   try {
     await invoke("request_sms_2fa", { phoneId });
-    setSmsMode(true);
-    notify("SMS verification code requested.");
+    setSmsMode(true, true);
+    setInlineAlert("tfa-error", "SMS verification code sent. Enter the 6 digits above.", true);
+    tfaCodeInput.focus();
   } catch (err) {
-    notify(String(err), true);
+    setInlineAlert("tfa-error", String(err));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Send SMS";
   }
 });
 
 el("btn-verify-2fa").addEventListener("click", async () => {
-  const code = otpBoxes.map((b) => b.value).join("");
-  if (code.length !== 6) return notify("Enter all 6 verification digits.", true);
+  const code = tfaCodeInput.value.trim();
+  if (code.length !== 6) {
+    return setInlineAlert("tfa-error", "Enter all 6 verification digits.");
+  }
   const phoneId = Number(el<HTMLSelectElement>("tfa-phone-select").value || "1");
+  const btn = el<HTMLButtonElement>("btn-verify-2fa");
+  btn.disabled = true;
+  btn.textContent = "Verifying & Signing In...";
+  setInlineAlert("tfa-error", null);
   try {
     const res = await invoke<AuthResult>("submit_2fa", {
       code,
@@ -430,7 +471,12 @@ el("btn-verify-2fa").addEventListener("click", async () => {
     notify(`2FA Verified • Credentials & Cert saved in Keychain`);
     setFooter("Ready • Signed In & Guided Install Active", 100);
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    setInlineAlert("tfa-error", msg);
+    notify(msg, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Verify & Continue";
   }
 });
 
