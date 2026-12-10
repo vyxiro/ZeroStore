@@ -98,6 +98,12 @@ pub struct UserAccountState {
     /// User-selected Apple Developer team ID (prioritized over defaults).
     #[serde(default)]
     pub selected_team_id: Option<String>,
+    /// GrandSlam 32-byte `sk` session key for `o="apptokens"` HMAC + AES-GCM.
+    #[serde(default)]
+    pub session_key: Option<Vec<u8>>,
+    /// Binary `c` cookie returned inside decrypted `spd` for `o="apptokens"`.
+    #[serde(default)]
+    pub gs_cookie: Option<Vec<u8>>,
 }
 
 impl UserAccountState {
@@ -132,6 +138,8 @@ impl UserAccountState {
             cert_expiry_epoch: None,
             last_auth_epoch: None,
             selected_team_id: None,
+            session_key: None,
+            gs_cookie: None,
         }
     }
 
@@ -141,6 +149,8 @@ impl UserAccountState {
         self.adsid = None;
         self.idms_token = None;
         self.gs_tokens.clear();
+        self.session_key = None;
+        self.gs_cookie = None;
         self.md_otp = None;
         self.last_auth_epoch = None;
     }

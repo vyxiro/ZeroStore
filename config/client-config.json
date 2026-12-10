@@ -4,7 +4,7 @@
   "ttlSeconds": 3600,
   "defaultPlatform": "windows",
   "failoverStatusCodes": [502, 503, 504],
-  "failoverAppleErrorCodes": [-80045, -22410, -22411, -36607],
+  "failoverAppleErrorCodes": [-80045, -22410, -22411, -29004, -36607],
   "retryPolicy": {
     "maxAttempts": 5,
     "initialBackoffMs": 350,
@@ -16,6 +16,8 @@
       "url": "https://gsa.apple.com/grandslam/GsService2",
       "headers": {
         "X-Apple-I-Client-Time": "{iso8601_utc}",
+        "X-Apple-App-Info": "com.apple.gs.xcode.auth",
+        "X-Xcode-Version": "27.0 (27A5218g)",
         "Accept": "text/x-xml-plist",
         "Accept-Language": "en-us",
         "Content-Type": "text/x-xml-plist",

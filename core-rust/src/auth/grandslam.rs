@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+use aes::cipher::{block_padding::Pkcs7, consts::U16, BlockDecryptMut, KeyIvInit};
+use aes_gcm::{AeadInPlace, AesGcm, Nonce};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -52,10 +53,13 @@ pub struct AuthResult {
 #[derive(Debug, Clone)]
 pub struct PendingTwoFactorSession {
     pub apple_id: String,
+    pub password: Option<String>,
     pub adsid: String,
     pub idms_token: String,
     pub anisette: AnisetteData,
     pub trusted_phone_numbers: Vec<TrustedPhoneNumber>,
+    pub session_key: Option<Vec<u8>>,
+    pub gs_cookie: Option<Vec<u8>>,
 }
 
 /// Deterministic Apple GrandSlam (`GsService2`) SRP-6a + 2FA authentication engine.
@@ -170,9 +174,15 @@ impl GrandSlamClient {
             .modpow(&BigUint::from_bytes_be(&a_secret), &G_2048.n)
             .to_bytes_be();
 
-        let headers = self
+        let mut headers = self
             .anisette
             .build_headers_for_endpoint("GsService2", anisette);
+        headers
+            .entry("X-Apple-App-Info".to_string())
+            .or_insert_with(|| GS_APP_XCODE.to_string());
+        headers
+            .entry("X-Xcode-Version".to_string())
+            .or_insert_with(|| "27.0 (27A5218g)".to_string());
 
         // Step 1: Send A2k + client CPD parameters
         let init_plist = build_gs_init_plist(&state.apple_id, &a_pub, anisette);
@@ -226,6 +236,20 @@ impl GrandSlamClient {
                 message: "Decrypted GrandSlam spd is not a plist dictionary".to_string(),
             })?;
 
+        if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
+            let spd_keys: Vec<String> = spd_dict.keys().cloned().collect();
+            let t_keys: Vec<String> = spd_dict
+                .get("t")
+                .and_then(|v| v.as_dictionary())
+                .map(|d| d.keys().cloned().collect())
+                .unwrap_or_default();
+            eprintln!(
+                "[gs-debug] spd keys={spd_keys:?} t_keys={t_keys:?} sk_len={:?} c_len={:?}",
+                spd_dict.get("sk").and_then(|v| v.as_data()).map(|b| b.len()),
+                spd_dict.get("c").and_then(|v| v.as_data()).map(|b| b.len())
+            );
+        }
+
         let adsid = spd_dict
             .get("adsid")
             .and_then(|v| v.as_string())
@@ -234,6 +258,14 @@ impl GrandSlamClient {
             .get("GsIdmsToken")
             .and_then(|v| v.as_string())
             .map(|s| s.to_string());
+        let session_key = spd_dict
+            .get("sk")
+            .and_then(|v| v.as_data())
+            .map(|b| b.to_vec());
+        let gs_cookie = spd_dict
+            .get("c")
+            .and_then(|v| v.as_data())
+            .map(|b| b.to_vec());
 
         let mut tokens = BTreeMap::new();
         if let Some(t_dict) = spd_dict.get("t").and_then(|v| v.as_dictionary()) {
@@ -252,47 +284,92 @@ impl GrandSlamClient {
         if let Some(tok) = &idms_token {
             state.idms_token = Some(tok.clone());
         }
+        if let Some(sk) = &session_key {
+            state.session_key = Some(sk.clone());
+        }
+        if let Some(c_bytes) = &gs_cookie {
+            state.gs_cookie = Some(c_bytes.clone());
+        }
         state.gs_tokens.extend(tokens.clone());
         state.last_auth_epoch = Some(Utc::now().timestamp());
 
-        // Check whether Apple requires secondary 2FA challenge (`au` key in verify_resp or spd)
-        let au = verify_resp
-            .get("au")
-            .and_then(|v| v.as_string())
-            .or_else(|| spd_dict.get("au").and_then(|v| v.as_string()));
+        // Apple returns `au` inside `verify_resp["Status"]["au"]` (or `hsc: 409` when 2FA prompt
+        // is already dispatched), falling back to root/spd only for older fixtures.
+        let (status_hsc, au, effective_2fa_method) =
+            detect_two_factor_challenge(&verify_resp, &spd_dict);
 
-        if let Some(method) = au {
-            if method == "trustedDeviceSecondaryAuth" || method == "secondaryAuth" || method == "sms" {
-                let trusted_phone_numbers = match (&adsid, &idms_token) {
-                    (Some(a), Some(t)) => {
-                        self.fetch_trusted_phone_numbers(a, t, anisette)
-                            .await
-                            .unwrap_or_default()
+        if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
+            eprintln!("[gs-debug] complete status.hsc={status_hsc} status.au={au:?}");
+        }
+
+        if let Some(method) = effective_2fa_method {
+            let mut trusted_phone_numbers = Vec::new();
+            if let (Some(a), Some(t)) = (&adsid, &idms_token) {
+                trusted_phone_numbers = self
+                    .fetch_trusted_phone_numbers(a, t, anisette)
+                    .await
+                    .unwrap_or_default();
+                if method == "trustedDeviceSecondaryAuth" && status_hsc != 409 {
+                    let _ = self.send_trusted_device_2fa(a, t, anisette).await;
+                }
+            }
+            let pending = match (adsid.clone(), idms_token.clone()) {
+                (Some(a), Some(t)) => Some(PendingTwoFactorSession {
+                    apple_id: state.apple_id.clone(),
+                    password: Some(password.to_string()),
+                    adsid: a,
+                    idms_token: t,
+                    anisette: anisette.clone(),
+                    trusted_phone_numbers: trusted_phone_numbers.clone(),
+                    session_key,
+                    gs_cookie,
+                }),
+                _ => None,
+            };
+            return Ok((
+                AuthResult {
+                    status: AuthStatus::TwoFactorRequired,
+                    apple_id: state.apple_id.clone(),
+                    adsid,
+                    two_factor_method: Some(method),
+                    active_anisette_node: anisette.source_node_id.clone(),
+                    available_apps: state.gs_tokens.keys().cloned().collect(),
+                    trusted_phone_numbers,
+                },
+                pending,
+            ));
+        }
+
+        if !state.gs_tokens.contains_key(GS_APP_XCODE) {
+            let mut last_err = None;
+            for retry in 0..2 {
+                match self
+                    .fetch_app_token_into_state(gs_url, state, anisette, GS_APP_XCODE)
+                    .await
+                {
+                    Ok(_) => {
+                        last_err = None;
+                        break;
                     }
-                    _ => Vec::new(),
-                };
-                let pending = match (adsid.clone(), idms_token.clone()) {
-                    (Some(a), Some(t)) => Some(PendingTwoFactorSession {
-                        apple_id: state.apple_id.clone(),
-                        adsid: a,
-                        idms_token: t,
-                        anisette: anisette.clone(),
-                        trusted_phone_numbers: trusted_phone_numbers.clone(),
-                    }),
-                    _ => None,
-                };
-                return Ok((
-                    AuthResult {
-                        status: AuthStatus::TwoFactorRequired,
-                        apple_id: state.apple_id.clone(),
-                        adsid,
-                        two_factor_method: Some(method.to_string()),
-                        active_anisette_node: anisette.source_node_id.clone(),
-                        available_apps: state.gs_tokens.keys().cloned().collect(),
-                        trusted_phone_numbers,
-                    },
-                    pending,
-                ));
+                    Err(err) => {
+                        let transient = matches!(
+                            err,
+                            ZeroStoreError::HttpStatus { status: 502 | 503 | 504, .. }
+                                | ZeroStoreError::Network { .. }
+                        );
+                        last_err = Some(err);
+                        if !transient || retry == 1 {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
+                    eprintln!("[gs-debug] apptokens({GS_APP_XCODE}) failed: {err}");
+                }
+                tracing::warn!("Could not prefetch {GS_APP_XCODE} token during login: {err}");
             }
         }
 
@@ -308,6 +385,138 @@ impl GrandSlamClient {
             },
             None,
         ))
+    }
+
+    pub async fn ensure_app_token(&self, apple_id: &str, app_name: &str) -> Result<String> {
+        let mut state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
+        if let Some(existing) = state.gs_tokens.get(app_name) {
+            return Ok(existing.clone());
+        }
+        let cfg = self.anisette.current_config();
+        let gs_url = cfg
+            .endpoints
+            .get("GsService2")
+            .map(|e| e.url.clone())
+            .unwrap_or_else(|| "https://gsa.apple.com/grandslam/GsService2".to_string());
+        let anisette = self.anisette.fetch_anisette_data(&mut state).await?;
+        let token = self
+            .fetch_app_token_into_state(&gs_url, &mut state, &anisette, app_name)
+            .await?;
+        save_user_state(self.keychain.as_ref(), &state)?;
+        Ok(token)
+    }
+
+    pub async fn fetch_app_token_into_state(
+        &self,
+        gs_url: &str,
+        state: &mut UserAccountState,
+        anisette: &AnisetteData,
+        app_name: &str,
+    ) -> Result<String> {
+        let dsid = state.adsid.clone().ok_or_else(|| ZeroStoreError::AppleError {
+            code: -401,
+            message: "Missing ADSID for apptokens exchange".to_string(),
+        })?;
+        let auth_token = state
+            .idms_token
+            .clone()
+            .ok_or_else(|| ZeroStoreError::AppleError {
+                code: -401,
+                message: "Missing GsIdmsToken for apptokens exchange".to_string(),
+            })?;
+        let session_key =
+            state
+                .session_key
+                .clone()
+                .ok_or_else(|| ZeroStoreError::AppleError {
+                    code: -401,
+                    message: "Missing session key (sk) for apptokens exchange".to_string(),
+                })?;
+        let gs_cookie = state
+            .gs_cookie
+            .clone()
+            .ok_or_else(|| ZeroStoreError::AppleError {
+                code: -401,
+                message: "Missing session cookie (c) for apptokens exchange".to_string(),
+            })?;
+
+        let mut mac = Hmac::<Sha256>::new_from_slice(&session_key).map_err(|e| {
+            ZeroStoreError::AppleError {
+                code: -4,
+                message: format!("Invalid apptokens HMAC key length: {e}"),
+            }
+        })?;
+        mac.update(b"apptokens");
+        mac.update(dsid.as_bytes());
+        mac.update(app_name.as_bytes());
+        let checksum = mac.finalize().into_bytes().to_vec();
+
+        let fresh_anisette = self
+            .anisette
+            .fetch_anisette_data(state)
+            .await
+            .unwrap_or_else(|_| anisette.clone());
+        let mut headers = self
+            .anisette
+            .build_headers_for_endpoint("GsService2", &fresh_anisette);
+        if app_name == GS_APP_XCODE {
+            headers
+                .entry("X-Apple-App-Info".to_string())
+                .or_insert_with(|| GS_APP_XCODE.to_string());
+            headers
+                .entry("X-Xcode-Version".to_string())
+                .or_insert_with(|| "27.0 (27A5218g)".to_string());
+        }
+        let req_plist = build_gs_apptokens_plist(
+            &dsid,
+            &auth_token,
+            &gs_cookie,
+            &checksum,
+            app_name,
+            &fresh_anisette,
+        );
+        let resp = self
+            .post_gs_plist(gs_url, "apptokens", &headers, &req_plist)
+            .await?;
+        check_gs_status(&resp, "apptokens")?;
+
+        let encrypted_token = get_plist_data(&resp, "et")?;
+        let decrypted_bytes = decrypt_gs_app_token_gcm(&encrypted_token, &session_key)?;
+        let token_plist = plist::Value::from_reader(Cursor::new(&decrypted_bytes))?
+            .into_dictionary()
+            .ok_or_else(|| ZeroStoreError::AppleError {
+                code: -12,
+                message: "Decrypted apptoken payload is not a plist dictionary".to_string(),
+            })?;
+
+        let status_code = token_plist
+            .get("status-code")
+            .and_then(|v| v.as_signed_integer())
+            .unwrap_or(200);
+        if status_code != 200 {
+            return Err(ZeroStoreError::AppleError {
+                code: status_code,
+                message: format!("App token request for '{app_name}' failed with status {status_code}"),
+            });
+        }
+
+        let token_str = token_plist
+            .get("t")
+            .and_then(|v| v.as_dictionary())
+            .and_then(|d| d.get(app_name))
+            .and_then(|v| v.as_dictionary())
+            .and_then(|d| d.get("token"))
+            .and_then(|v| v.as_string())
+            .ok_or_else(|| ZeroStoreError::AppleError {
+                code: -13,
+                message: format!("Decrypted apptokens plist missing token for '{app_name}'"),
+            })?
+            .to_string();
+
+        state
+            .gs_tokens
+            .insert(app_name.to_string(), token_str.clone());
+        Ok(token_str)
     }
 
     fn gsa_origin(&self) -> String {
@@ -328,20 +537,105 @@ impl GrandSlamClient {
         "https://gsa.apple.com".to_string()
     }
 
+    fn build_2fa_headers(
+        &self,
+        adsid: &str,
+        idms_token: &str,
+        anisette: &AnisetteData,
+        json_mode: bool,
+    ) -> BTreeMap<String, String> {
+        let identity_token = B64.encode(format!("{adsid}:{idms_token}"));
+        let mut headers_map = self
+            .anisette
+            .build_headers_for_endpoint("GsService2", anisette);
+        headers_map
+            .entry("X-Apple-App-Info".to_string())
+            .or_insert_with(|| GS_APP_XCODE.to_string());
+        headers_map
+            .entry("X-Xcode-Version".to_string())
+            .or_insert_with(|| "27.0 (27A5218g)".to_string());
+        headers_map.insert("X-Apple-Identity-Token".to_string(), identity_token);
+        headers_map.insert(
+            "X-Apple-I-MD-RINFO".to_string(),
+            anisette.routing_info.clone(),
+        );
+        if json_mode {
+            headers_map.insert("Accept".to_string(), "application/json".to_string());
+            headers_map.insert("Content-Type".to_string(), "application/json".to_string());
+        } else {
+            headers_map.insert("Accept".to_string(), "text/x-xml-plist".to_string());
+            headers_map.insert("Content-Type".to_string(), "text/x-xml-plist".to_string());
+        }
+        headers_map
+    }
+
+    async fn fetch_gs_url_bag(
+        &self,
+        anisette: &AnisetteData,
+    ) -> BTreeMap<String, String> {
+        let origin = self.gsa_origin();
+        let lookup_url = format!("{origin}/grandslam/GsService2/lookup");
+        let mut headers_map = self
+            .anisette
+            .build_headers_for_endpoint("GsService2", anisette);
+        headers_map
+            .entry("X-Apple-App-Info".to_string())
+            .or_insert_with(|| GS_APP_XCODE.to_string());
+        headers_map
+            .entry("X-Xcode-Version".to_string())
+            .or_insert_with(|| "27.0 (27A5218g)".to_string());
+        let Ok(req_headers) = AnisetteClient::to_reqwest_headers(&headers_map) else {
+            return BTreeMap::new();
+        };
+        let Ok(resp) = self.http.get(&lookup_url).headers(req_headers).send().await else {
+            return BTreeMap::new();
+        };
+        let Ok(bytes) = resp.bytes().await else {
+            return BTreeMap::new();
+        };
+        let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_reader(Cursor::new(&bytes)) else {
+            return BTreeMap::new();
+        };
+        let mut out = BTreeMap::new();
+        if let Some(urls) = dict.get("urls").and_then(|v| v.as_dictionary()) {
+            for (k, v) in urls {
+                if let Some(s) = v.as_string() {
+                    out.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    async fn send_trusted_device_2fa(
+        &self,
+        adsid: &str,
+        idms_token: &str,
+        anisette: &AnisetteData,
+    ) -> Result<()> {
+        let bag = self.fetch_gs_url_bag(anisette).await;
+        let url = bag
+            .get("trustedDeviceSecondaryAuth")
+            .cloned()
+            .unwrap_or_else(|| format!("{}/auth/verify/trusteddevice", self.gsa_origin()));
+        let headers_map = self.build_2fa_headers(adsid, idms_token, anisette, false);
+        let req_headers = AnisetteClient::to_reqwest_headers(&headers_map)?;
+        let resp = self.http.get(&url).headers(req_headers).send().await?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        if !status.is_success() {
+            return Err(parse_apple_http_or_plist_error(status.as_u16(), &bytes));
+        }
+        Ok(())
+    }
+
     async fn fetch_trusted_phone_numbers(
         &self,
         adsid: &str,
         idms_token: &str,
         anisette: &AnisetteData,
     ) -> Result<Vec<TrustedPhoneNumber>> {
-        let identity_token = B64.encode(format!("{adsid}:{idms_token}"));
-        let mut headers_map = self
-            .anisette
-            .build_headers_for_endpoint("GsService2", anisette);
-        headers_map.insert("X-Apple-Identity-Session".to_string(), identity_token);
-        headers_map.insert("Accept".to_string(), "application/json".to_string());
-        headers_map.insert("Content-Type".to_string(), "application/json".to_string());
-
+        let headers_map = self.build_2fa_headers(adsid, idms_token, anisette, true);
         let url = format!("{}/auth", self.gsa_origin());
         let req_headers = AnisetteClient::to_reqwest_headers(&headers_map)?;
         let resp = self.http.get(&url).headers(req_headers).send().await?;
@@ -409,50 +703,108 @@ impl GrandSlamClient {
             .or_else(|| pending.trusted_phone_numbers.first().map(|p| p.id))
             .unwrap_or(1);
 
-        let identity_token = B64.encode(format!("{}:{}", pending.adsid, pending.idms_token));
-        let mut headers_map = self
-            .anisette
-            .build_headers_for_endpoint("GsService2", &pending.anisette);
-        headers_map.insert("X-Apple-Identity-Session".to_string(), identity_token);
-        headers_map.insert("Accept".to_string(), "application/json".to_string());
-        headers_map.insert("Content-Type".to_string(), "application/json".to_string());
-
         let origin = self.gsa_origin();
-        let url = if is_sms {
-            format!("{origin}/auth/verify/phone/securitycode")
-        } else {
-            format!("{origin}/auth/verify/trusteddevice/securitycode")
-        };
-
-        let body = if is_sms {
-            serde_json::json!({
+        if is_sms {
+            let headers_map =
+                self.build_2fa_headers(&pending.adsid, &pending.idms_token, &pending.anisette, true);
+            let url = format!("{origin}/auth/verify/phone/securitycode");
+            let body = serde_json::json!({
                 "phoneNumber": { "id": resolved_phone_id },
                 "securityCode": { "code": trimmed },
                 "mode": "sms"
-            })
+            });
+            let req_headers = AnisetteClient::to_reqwest_headers(&headers_map)?;
+            let resp = self
+                .http
+                .post(&url)
+                .headers(req_headers)
+                .json(&body)
+                .send()
+                .await?;
+            let status = resp.status();
+            let bytes = resp.bytes().await?;
+            if !status.is_success() {
+                return Err(parse_apple_http_or_plist_error(status.as_u16(), &bytes));
+            }
         } else {
-            serde_json::json!({
-                "securityCode": { "code": trimmed }
-            })
-        };
-
-        let req_headers = AnisetteClient::to_reqwest_headers(&headers_map)?;
-        let resp = self
-            .http
-            .post(&url)
-            .headers(req_headers)
-            .json(&body)
-            .send()
-            .await?;
-
-        let status = resp.status();
-        let bytes = resp.bytes().await?;
-        if !status.is_success() {
-            return Err(parse_apple_http_or_plist_error(status.as_u16(), &bytes));
+            let bag = self.fetch_gs_url_bag(&pending.anisette).await;
+            let url = bag
+                .get("validateCode")
+                .cloned()
+                .unwrap_or_else(|| format!("{origin}/grandslam/GsService2/validate"));
+            let mut headers_map = self.build_2fa_headers(
+                &pending.adsid,
+                &pending.idms_token,
+                &pending.anisette,
+                false,
+            );
+            headers_map.insert("security-code".to_string(), trimmed.to_string());
+            let req_headers = AnisetteClient::to_reqwest_headers(&headers_map)?;
+            let resp = self.http.get(&url).headers(req_headers).send().await?;
+            let status = resp.status();
+            let bytes = resp.bytes().await?;
+            if !status.is_success() {
+                return Err(parse_apple_http_or_plist_error(status.as_u16(), &bytes));
+            }
+            if let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_reader(Cursor::new(&bytes)) {
+                let target = dict
+                    .get("Response")
+                    .and_then(|v| v.as_dictionary())
+                    .unwrap_or(&dict);
+                check_gs_status(target, "validateCode")?;
+            }
         }
 
         let mut state = load_or_create_user_state(self.keychain.as_ref(), &pending.apple_id)?;
+        state.adsid = Some(pending.adsid.clone());
+        state.idms_token = Some(pending.idms_token.clone());
+        if let Some(sk) = &pending.session_key {
+            state.session_key = Some(sk.clone());
+        }
+        if let Some(c) = &pending.gs_cookie {
+            state.gs_cookie = Some(c.clone());
+        }
         state.last_auth_epoch = Some(Utc::now().timestamp());
+
+        let gs_url = {
+            let cfg = self.anisette.current_config();
+            cfg.endpoints
+                .get("GsService2")
+                .map(|e| e.url.clone())
+                .unwrap_or_else(|| "https://gsa.apple.com/grandslam/GsService2".to_string())
+        };
+        let anisette = self
+            .anisette
+            .fetch_anisette_data(&mut state)
+            .await
+            .unwrap_or_else(|_| pending.anisette.clone());
+
+        // Per Apple's post-2FA GrandSlam flow, re-run SRP login with the now-trusted session so
+        // Apple mints full-privilege `sk`/`c`/`GsIdmsToken` and unlocks `com.apple.gs.xcode.auth`.
+        if let Some(password) = &pending.password {
+            match Box::pin(self.perform_srp_handshake(&gs_url, &mut state, password, &anisette))
+                .await
+            {
+                Ok((res, _)) if res.status == AuthStatus::Authenticated => {
+                    save_user_state(self.keychain.as_ref(), &state)?;
+                    return Ok(res);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!("Post-2FA re-login failed, falling back to apptokens: {err}");
+                }
+            }
+        }
+
+        if !state.gs_tokens.contains_key(GS_APP_XCODE) {
+            if let Err(err) = self
+                .fetch_app_token_into_state(&gs_url, &mut state, &anisette, GS_APP_XCODE)
+                .await
+            {
+                tracing::warn!("Could not fetch {GS_APP_XCODE} token right after 2FA: {err}");
+            }
+        }
+
         save_user_state(self.keychain.as_ref(), &state)?;
 
         Ok(AuthResult {
@@ -474,13 +826,8 @@ impl GrandSlamClient {
         let resolved_phone_id = phone_id
             .or_else(|| pending.trusted_phone_numbers.first().map(|p| p.id))
             .unwrap_or(1);
-        let identity_token = B64.encode(format!("{}:{}", pending.adsid, pending.idms_token));
-        let mut headers_map = self
-            .anisette
-            .build_headers_for_endpoint("GsService2", &pending.anisette);
-        headers_map.insert("X-Apple-Identity-Session".to_string(), identity_token);
-        headers_map.insert("Accept".to_string(), "application/json".to_string());
-        headers_map.insert("Content-Type".to_string(), "application/json".to_string());
+        let headers_map =
+            self.build_2fa_headers(&pending.adsid, &pending.idms_token, &pending.anisette, true);
 
         let url = format!("{}/auth/verify/phone", self.gsa_origin());
         let req_headers = AnisetteClient::to_reqwest_headers(&headers_map)?;
@@ -541,6 +888,9 @@ impl GrandSlamClient {
             eprintln!("[gs-debug] stage={stage} status={status} resp_headers={:?}", resp.headers());
         }
         let bytes = resp.bytes().await?;
+        if std::env::var_os("ZEROSTORE_DEBUG").is_some() && stage == "apptokens" {
+            eprintln!("[gs-debug] apptokens body={}", String::from_utf8_lossy(&bytes));
+        }
         if !status.is_success() {
             return Err(parse_apple_http_or_plist_error(status.as_u16(), &bytes));
         }
@@ -570,11 +920,11 @@ impl GrandSlamClient {
 
 fn build_gs_cpd(anisette: &AnisetteData) -> plist::Dictionary {
     let mut cpd = plist::Dictionary::new();
-    cpd.insert("bootstrap".into(), plist::Value::Boolean(true));
-    cpd.insert("icscrec".into(), plist::Value::Boolean(true));
+    cpd.insert("bootstrap".into(), plist::Value::String("true".into()));
+    cpd.insert("icscrec".into(), plist::Value::String("true".into()));
     cpd.insert("loc".into(), plist::Value::String("en_US".into()));
-    cpd.insert("pbe".into(), plist::Value::Boolean(false));
-    cpd.insert("prkgen".into(), plist::Value::Boolean(true));
+    cpd.insert("pbe".into(), plist::Value::String("false".into()));
+    cpd.insert("prkgen".into(), plist::Value::String("true".into()));
     cpd.insert("svct".into(), plist::Value::String("iCloud".into()));
     cpd.insert(
         "X-Apple-I-Client-Time".into(),
@@ -662,6 +1012,94 @@ fn build_gs_verify_plist(
     root.insert("Header".into(), plist::Value::Dictionary(header));
     root.insert("Request".into(), plist::Value::Dictionary(params));
     root
+}
+
+fn build_gs_apptokens_plist(
+    dsid: &str,
+    auth_token: &str,
+    gs_cookie: &[u8],
+    checksum: &[u8],
+    app_name: &str,
+    anisette: &AnisetteData,
+) -> plist::Dictionary {
+    let mut params = plist::Dictionary::new();
+    params.insert(
+        "app".into(),
+        plist::Value::Array(vec![plist::Value::String(app_name.to_string())]),
+    );
+    params.insert("c".into(), plist::Value::Data(gs_cookie.to_vec()));
+    params.insert("checksum".into(), plist::Value::Data(checksum.to_vec()));
+    params.insert("cpd".into(), plist::Value::Dictionary(build_gs_cpd(anisette)));
+    params.insert("o".into(), plist::Value::String("apptokens".into()));
+    params.insert("t".into(), plist::Value::String(auth_token.to_string()));
+    params.insert("u".into(), plist::Value::String(dsid.to_string()));
+
+    let mut header = plist::Dictionary::new();
+    header.insert("Version".into(), plist::Value::String("1.0.1".into()));
+
+    let mut root = plist::Dictionary::new();
+    root.insert("Header".into(), plist::Value::Dictionary(header));
+    root.insert("Request".into(), plist::Value::Dictionary(params));
+    root
+}
+
+pub fn decrypt_gs_app_token_gcm(data: &[u8], session_key: &[u8]) -> Result<Vec<u8>> {
+    if data.len() < 3 + 16 + 16 {
+        return Err(ZeroStoreError::AppleError {
+            code: -14,
+            message: format!("Encrypted apptoken too short ({} bytes)", data.len()),
+        });
+    }
+    let header = &data[0..3];
+    if header != b"XYZ" {
+        return Err(ZeroStoreError::AppleError {
+            code: -15,
+            message: "Unexpected apptoken envelope header (expected XYZ)".to_string(),
+        });
+    }
+    let iv = &data[3..19];
+    let mut buf = data[19..].to_vec();
+    let key = aes_gcm::Key::<AesGcm<aes::Aes256, U16>>::from_slice(session_key);
+    let cipher = <AesGcm<aes::Aes256, U16> as aes_gcm::KeyInit>::new(key);
+    let nonce = Nonce::<U16>::from_slice(iv);
+    cipher
+        .decrypt_in_place(nonce, header, &mut buf)
+        .map_err(|e| ZeroStoreError::AppleError {
+            code: -16,
+            message: format!("Apptoken AES-GCM decryption failed: {e}"),
+        })?;
+    Ok(buf)
+}
+
+fn detect_two_factor_challenge(
+    verify_resp: &plist::Dictionary,
+    spd_dict: &plist::Dictionary,
+) -> (i64, Option<String>, Option<String>) {
+    let status_dict = verify_resp.get("Status").and_then(|v| v.as_dictionary());
+    let status_hsc = status_dict
+        .and_then(|d| d.get("hsc"))
+        .and_then(|v| v.as_signed_integer())
+        .unwrap_or(200);
+    let au = status_dict
+        .and_then(|d| d.get("au"))
+        .and_then(|v| v.as_string())
+        .or_else(|| verify_resp.get("au").and_then(|v| v.as_string()))
+        .or_else(|| spd_dict.get("au").and_then(|v| v.as_string()))
+        .map(str::to_string);
+
+    let effective_2fa_method = match (au.as_deref(), status_hsc) {
+        (Some(method), _)
+            if method == "trustedDeviceSecondaryAuth"
+                || method == "secondaryAuth"
+                || method == "sms" =>
+        {
+            Some(method.to_string())
+        }
+        (None, 409) => Some("trustedDeviceSecondaryAuth".to_string()),
+        _ => None,
+    };
+
+    (status_hsc, au, effective_2fa_method)
 }
 
 fn check_gs_status(dict: &plist::Dictionary, stage: &str) -> Result<()> {
@@ -1178,10 +1616,13 @@ mod tests {
 
         let pending = PendingTwoFactorSession {
             apple_id: "sms@example.com".into(),
+            password: None,
             adsid: "adsid".into(),
             idms_token: "idms".into(),
             anisette: dummy_ani,
             trusted_phone_numbers: numbers,
+            session_key: None,
+            gs_cookie: None,
         };
         gs.request_sms_code(&pending, Some(2)).await.unwrap();
         let verified = gs
@@ -1189,6 +1630,225 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(verified.status, AuthStatus::Authenticated);
+    }
+
+    #[test]
+    fn decrypts_xyz_aes_gcm_app_token_envelope() {
+        let session_key = [0x33u8; 32];
+        let iv = [0x11u8; 16];
+        let plaintext = b"<?xml version=\"1.0\"?><plist><dict><key>status-code</key><integer>200</integer></dict></plist>";
+        let cipher = <AesGcm<aes::Aes256, U16> as aes_gcm::KeyInit>::new(
+            aes_gcm::Key::<AesGcm<aes::Aes256, U16>>::from_slice(&session_key),
+        );
+        let mut buf = plaintext.to_vec();
+        cipher
+            .encrypt_in_place(Nonce::<U16>::from_slice(&iv), b"XYZ", &mut buf)
+            .unwrap();
+        let mut envelope = Vec::new();
+        envelope.extend_from_slice(b"XYZ");
+        envelope.extend_from_slice(&iv);
+        envelope.extend_from_slice(&buf);
+
+        let decrypted = decrypt_gs_app_token_gcm(&envelope, &session_key).unwrap();
+        assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn detects_nested_status_409_and_au_two_factor_challenge() {
+        let mut status = plist::Dictionary::new();
+        status.insert("hsc".into(), plist::Value::Integer(409.into()));
+        status.insert(
+            "au".into(),
+            plist::Value::String("trustedDeviceSecondaryAuth".into()),
+        );
+        let mut verify_resp = plist::Dictionary::new();
+        verify_resp.insert("Status".into(), plist::Value::Dictionary(status));
+        let empty_spd = plist::Dictionary::new();
+
+        let (hsc, au, method) = detect_two_factor_challenge(&verify_resp, &empty_spd);
+        assert_eq!(hsc, 409);
+        assert_eq!(au.as_deref(), Some("trustedDeviceSecondaryAuth"));
+        assert_eq!(method.as_deref(), Some("trustedDeviceSecondaryAuth"));
+
+        // Also handle hsc == 409 even when `au` is omitted.
+        let mut status_409_only = plist::Dictionary::new();
+        status_409_only.insert("hsc".into(), plist::Value::Integer(409.into()));
+        let mut verify_409 = plist::Dictionary::new();
+        verify_409.insert("Status".into(), plist::Value::Dictionary(status_409_only));
+        let (_, _, method_409) = detect_two_factor_challenge(&verify_409, &empty_spd);
+        assert_eq!(method_409.as_deref(), Some("trustedDeviceSecondaryAuth"));
+    }
+
+    #[tokio::test]
+    async fn trusted_device_validate_code_uses_url_bag_and_exchanges_xcode_apptoken() {
+        let gsa_server = MockServer::start().await;
+        let validate_url = format!("{}/grandslam/GsService2/validate", gsa_server.uri());
+
+        let mut urls = plist::Dictionary::new();
+        urls.insert(
+            "validateCode".into(),
+            plist::Value::String(validate_url),
+        );
+        let mut bag_root = plist::Dictionary::new();
+        bag_root.insert("urls".into(), plist::Value::Dictionary(urls));
+        let mut bag_xml = Vec::new();
+        plist::Value::Dictionary(bag_root)
+            .to_writer_xml(&mut bag_xml)
+            .unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/grandslam/GsService2/lookup"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bag_xml))
+            .mount(&gsa_server)
+            .await;
+
+        let mut val_status = plist::Dictionary::new();
+        val_status.insert("ec".into(), plist::Value::Integer(0.into()));
+        let mut val_resp = plist::Dictionary::new();
+        val_resp.insert("Status".into(), plist::Value::Dictionary(val_status));
+        let mut val_root = plist::Dictionary::new();
+        val_root.insert("Response".into(), plist::Value::Dictionary(val_resp));
+        let mut val_xml = Vec::new();
+        plist::Value::Dictionary(val_root)
+            .to_writer_xml(&mut val_xml)
+            .unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/grandslam/GsService2/validate"))
+            .respond_with(move |req: &Request| {
+                let code = req
+                    .headers
+                    .get("security-code")
+                    .and_then(|v| v.to_str().ok());
+                let has_identity = req.headers.get("X-Apple-Identity-Token").is_some();
+                if code == Some("123456") && has_identity {
+                    ResponseTemplate::new(200).set_body_bytes(val_xml.clone())
+                } else {
+                    ResponseTemplate::new(400).set_body_string("missing security-code")
+                }
+            })
+            .mount(&gsa_server)
+            .await;
+
+        let session_key = vec![0x55u8; 32];
+        let sk_for_mock = session_key.clone();
+        Mock::given(method("POST"))
+            .and(path("/grandslam/GsService2"))
+            .respond_with(move |req: &Request| {
+                let body = plist::Value::from_reader(Cursor::new(&req.body)).unwrap();
+                let op = body
+                    .as_dictionary()
+                    .and_then(|d| d.get("Request"))
+                    .and_then(|v| v.as_dictionary())
+                    .and_then(|d| d.get("o"))
+                    .and_then(|v| v.as_string());
+                if op != Some("apptokens") {
+                    return ResponseTemplate::new(400);
+                }
+
+                let mut xcode_entry = plist::Dictionary::new();
+                xcode_entry.insert(
+                    "token".into(),
+                    plist::Value::String("XCODE_LIVE_TOKEN_999".into()),
+                );
+                let mut t_dict = plist::Dictionary::new();
+                t_dict.insert(GS_APP_XCODE.into(), plist::Value::Dictionary(xcode_entry));
+                let mut plain_dict = plist::Dictionary::new();
+                plain_dict.insert("status-code".into(), plist::Value::Integer(200.into()));
+                plain_dict.insert("t".into(), plist::Value::Dictionary(t_dict));
+                let mut plain_xml = Vec::new();
+                plist::Value::Dictionary(plain_dict)
+                    .to_writer_xml(&mut plain_xml)
+                    .unwrap();
+
+                let iv = [0x22u8; 16];
+                let cipher = <AesGcm<aes::Aes256, U16> as aes_gcm::KeyInit>::new(
+                    aes_gcm::Key::<AesGcm<aes::Aes256, U16>>::from_slice(&sk_for_mock),
+                );
+                let mut enc = plain_xml;
+                cipher
+                    .encrypt_in_place(Nonce::<U16>::from_slice(&iv), b"XYZ", &mut enc)
+                    .unwrap();
+                let mut et = Vec::new();
+                et.extend_from_slice(b"XYZ");
+                et.extend_from_slice(&iv);
+                et.extend_from_slice(&enc);
+
+                let mut resp_dict = plist::Dictionary::new();
+                resp_dict.insert("et".into(), plist::Value::Data(et));
+                let mut root = plist::Dictionary::new();
+                root.insert("Response".into(), plist::Value::Dictionary(resp_dict));
+                let mut out = Vec::new();
+                plist::Value::Dictionary(root).to_writer_xml(&mut out).unwrap();
+                ResponseTemplate::new(200).set_body_bytes(out)
+            })
+            .mount(&gsa_server)
+            .await;
+
+        let anisette_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "X-Apple-I-MD": "OTP_OK",
+                "X-Apple-I-MD-M": "M_OK",
+                "X-Apple-I-MD-RINFO": "17106176"
+            })))
+            .mount(&anisette_server)
+            .await;
+
+        let mut cfg: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON).unwrap();
+        cfg.endpoints.get_mut("GsService2").unwrap().url =
+            format!("{}/grandslam/GsService2", gsa_server.uri());
+        cfg.anisette_nodes = vec![AnisetteNodeConfig {
+            id: "mock-win".into(),
+            name: "Mock Win".into(),
+            url: anisette_server.uri(),
+            platform: "windows".into(),
+            protocol: "v1".into(),
+            priority: 1,
+            health_path: "/".into(),
+            timeout_ms: 2000,
+            enabled: true,
+        }];
+        let keychain = Arc::new(MemoryKeychainStore::new());
+        keychain
+            .set_bytes(
+                CLIENT_CONFIG_CACHE_KEY.to_string(),
+                serde_json::to_vec(&cfg).unwrap(),
+            )
+            .unwrap();
+        let anisette = Arc::new(AnisetteClient::new(keychain.clone(), None).unwrap());
+        let gs = GrandSlamClient::new(anisette, keychain.clone()).unwrap();
+
+        let pending = PendingTwoFactorSession {
+            apple_id: "2fa@example.com".into(),
+            password: None,
+            adsid: "0001-ADSID".into(),
+            idms_token: "IDMS_TOK".into(),
+            anisette: AnisetteData {
+                machine_id: "M_OK".into(),
+                one_time_password: "OTP_OK".into(),
+                routing_info: "17106176".into(),
+                local_user_id: "LU".into(),
+                device_id: "DEV".into(),
+                client_time: "2026-12-10T00:00:00Z".into(),
+                serial_no: "0".into(),
+                client_info: None,
+                user_agent: None,
+                adi_pb: None,
+                source_node_id: "mock-win".into(),
+            },
+            trusted_phone_numbers: vec![],
+            session_key: Some(session_key),
+            gs_cookie: Some(vec![1, 2, 3, 4]),
+        };
+
+        let res = gs
+            .submit_two_factor_code(&pending, "123456", false, None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, AuthStatus::Authenticated);
+        assert!(res.available_apps.contains(&GS_APP_XCODE.to_string()));
     }
 }
 

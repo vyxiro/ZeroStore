@@ -18,6 +18,12 @@ struct ZeroStoreApp: App {
                     }
                     .tag(ZeroStoreTab.library)
 
+                SourcesView(pendingExternalIPA: $pendingExternalIPA, selectedTab: $selectedTab)
+                    .tabItem {
+                        Label("Explore", systemImage: "bag.fill")
+                    }
+                    .tag(ZeroStoreTab.sources)
+
                 SignerView(preselectedIPA: $pendingExternalIPA)
                     .tabItem {
                         Label("Signer", systemImage: "signature")
@@ -92,6 +98,7 @@ struct ZeroStoreApp: App {
 
 enum ZeroStoreTab: Hashable {
     case library
+    case sources
     case signer
     case auth
     case setup

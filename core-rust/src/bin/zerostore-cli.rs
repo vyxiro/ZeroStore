@@ -106,6 +106,7 @@ fn print_usage() {
          \tconfig                            Fetch & display remote client-config.json\n\
          \thealth                            Check all Anisette V3 nodes (Windows-ADI priority)\n\
          \tlogin --apple-id <EMAIL>          Live GrandSlam SRP-6a + 2FA smoke test\n\
+         \tteams --apple-id <EMAIL>          List Apple Developer teams with cached GS token\n\
          \trepair --apple-id <EMAIL>         Run repair_session() preserving adi.pb & certs\n\
          \tinspect-ipa <PATH>                Inspect .ipa Info.plist metadata\n\
          \tinspect-pairing <PATH>            Validate .mobiledevicepairing or .rppairing file\n\
@@ -220,6 +221,19 @@ async fn main() {
                 },
                 Err(err) => {
                     eprintln!("Login failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "teams" => {
+            let apple_id = flags
+                .get("apple-id")
+                .cloned()
+                .unwrap_or_else(|| prompt_line("Apple ID: ").expect("stdin read failed"));
+            match engine.list_teams(apple_id).await {
+                Ok(teams) => println!("{teams:#?}"),
+                Err(err) => {
+                    eprintln!("listTeams failed: {err}");
                     std::process::exit(1);
                 }
             }
