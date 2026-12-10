@@ -198,7 +198,9 @@ final class ZeroStoreService: ObservableObject {
     // MARK: - Pairing Files (iLoader / Impactor / Sideloadly / iOS 27+ Wireless)
 
     func scanDocumentsForPairingFiles() {
-        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+        guard let engine,
+              let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        else {
             return
         }
         guard let entries = try? FileManager.default.contentsOfDirectory(
