@@ -101,6 +101,7 @@ interface ProgressEvent {
 }
 
 let activeAppleId: string | null = null;
+let hasValidSession = false;
 let selectedTeamId: string | null = null;
 let selectedUdid: string | null = null;
 let currentIpaPath: string | null = null;
@@ -200,14 +201,20 @@ async function refreshAuthAndCluster() {
   try {
     const auth = await invoke<{ active_apple_id: string | null; has_valid_session: boolean }>("get_auth_state");
     activeAppleId = auth.active_apple_id;
+    hasValidSession = auth.has_valid_session;
+    const pill = el("pill-auth");
     const pillText = el("pill-auth-text");
-    if (auth.active_apple_id) {
+    if (auth.active_apple_id && auth.has_valid_session) {
       el<HTMLInputElement>("auth-email").value = auth.active_apple_id;
-      pillText.textContent = auth.has_valid_session ? "Apple ID Signed In" : auth.active_apple_id;
-      if (auth.has_valid_session) {
-        await loadTeams();
-      }
+      pill.className = "status-pill pill-ok";
+      pillText.textContent = "Apple ID Signed In";
+      await loadTeams();
+    } else if (auth.active_apple_id) {
+      el<HTMLInputElement>("auth-email").value = auth.active_apple_id;
+      pill.className = "status-pill pill-warn";
+      pillText.textContent = "Sign In Needed";
     } else {
+      pill.className = "status-pill pill-accent-soft";
       pillText.textContent = "Sign In";
     }
 
@@ -333,11 +340,14 @@ el("btn-auth-signin").addEventListener("click", async () => {
     const res = await invoke<AuthResult>("sign_in", { appleId, password });
     activeAppleId = res.apple_id;
     if (res.status === "TwoFactorRequired") {
+      hasValidSession = false;
       closeModal("modal-auth");
       show2faModal(res);
       setFooter("Enter 6-digit Apple 2FA verification code", 50);
     } else {
-      el("pill-auth-text").textContent = "Apple ID Signed In";
+      hasValidSession = res.available_apps.includes("com.apple.gs.xcode.auth");
+      el("pill-auth").className = hasValidSession ? "status-pill pill-ok" : "status-pill pill-warn";
+      el("pill-auth-text").textContent = hasValidSession ? "Apple ID Signed In" : "Sign In Needed";
       closeModal("modal-auth");
       await loadTeams();
       notify(`Signed in via ${res.active_anisette_node} • Keychain & 365-Day Cert Ready`);
@@ -370,8 +380,10 @@ el("btn-verify-2fa").addEventListener("click", async () => {
       phoneId,
     });
     activeAppleId = res.apple_id;
+    hasValidSession = res.available_apps.includes("com.apple.gs.xcode.auth");
     closeModal("modal-2fa");
-    el("pill-auth-text").textContent = "Apple ID Signed In";
+    el("pill-auth").className = hasValidSession ? "status-pill pill-ok" : "status-pill pill-warn";
+    el("pill-auth-text").textContent = hasValidSession ? "Apple ID Signed In" : "Sign In Needed";
     await loadTeams();
     notify(`2FA Verified • Credentials & adi.pb saved in Keychain`);
     setFooter("Ready • 365-Day Cert Active", 100);
@@ -384,7 +396,10 @@ el("btn-auth-repair").addEventListener("click", async () => {
   if (!activeAppleId) return notify("Sign in with an Apple ID first.", true);
   try {
     const ok = await invoke<boolean>("repair_session", { appleId: activeAppleId });
-    notify(`Session repaired cleanly (adi.pb preserved: ${ok}). Sign in again.`);
+    hasValidSession = false;
+    el("pill-auth").className = "status-pill pill-warn";
+    el("pill-auth-text").textContent = "Sign In Needed";
+    notify(`Session repaired cleanly (adi.pb preserved: ${ok}). Enter password & Sign In again.`);
   } catch (err) {
     notify(String(err), true);
   }
@@ -392,9 +407,9 @@ el("btn-auth-repair").addEventListener("click", async () => {
 
 // One-Click Install ZeroStore
 el("btn-install-zerostore").addEventListener("click", async () => {
-  if (!activeAppleId) {
+  if (!activeAppleId || !hasValidSession) {
     openModal("modal-auth");
-    return notify("Sign in with your Apple ID first to install ZeroStore.", true);
+    return notify("Enter your Apple ID password and click Sign In first.", true);
   }
   if (!selectedUdid) {
     openModal("modal-drawer");
@@ -488,9 +503,9 @@ el("btn-clear-ipa").addEventListener("click", () => {
 });
 
 el("btn-sign-install").addEventListener("click", async () => {
-  if (!activeAppleId) {
+  if (!activeAppleId || !hasValidSession) {
     openModal("modal-auth");
-    return notify("Sign in with your Apple ID first.", true);
+    return notify("Enter your Apple ID password and click Sign In first.", true);
   }
   if (!selectedUdid) {
     openModal("modal-drawer");

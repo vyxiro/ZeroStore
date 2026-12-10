@@ -160,7 +160,7 @@ impl ZeroStoreEngine {
                 .contains_key(auth::grandslam::GS_APP_XCODE))
     }
 
-    async fn ensure_xcode_gs_token_if_available(&self, apple_id: &str) {
+    async fn ensure_xcode_gs_token_if_available(&self, apple_id: &str) -> Result<()> {
         if let Ok(state) = load_or_create_user_state(self.keychain.as_ref(), apple_id) {
             if !state
                 .gs_tokens
@@ -170,16 +170,16 @@ impl ZeroStoreEngine {
                 && state.session_key.is_some()
                 && state.gs_cookie.is_some()
             {
-                let _ = self
-                    .grandslam
+                self.grandslam
                     .ensure_app_token(apple_id, auth::grandslam::GS_APP_XCODE)
-                    .await;
+                    .await?;
             }
         }
+        Ok(())
     }
 
     pub async fn list_teams(&self, apple_id: String) -> Result<Vec<DeveloperTeam>> {
-        self.ensure_xcode_gs_token_if_available(&apple_id).await;
+        self.ensure_xcode_gs_token_if_available(&apple_id).await?;
         self.portal.list_teams(&apple_id).await
     }
 
@@ -192,7 +192,7 @@ impl ZeroStoreEngine {
         apple_id: String,
         team_id: String,
     ) -> Result<Vec<DevelopmentCertificateInfo>> {
-        self.ensure_xcode_gs_token_if_available(&apple_id).await;
+        self.ensure_xcode_gs_token_if_available(&apple_id).await?;
         self.portal
             .list_development_certificates(&apple_id, &team_id)
             .await
@@ -204,7 +204,7 @@ impl ZeroStoreEngine {
         team_id: String,
         serial_number: String,
     ) -> Result<()> {
-        self.ensure_xcode_gs_token_if_available(&apple_id).await;
+        self.ensure_xcode_gs_token_if_available(&apple_id).await?;
         self.portal
             .revoke_development_certificate(&apple_id, &team_id, &serial_number)
             .await
@@ -215,7 +215,7 @@ impl ZeroStoreEngine {
         apple_id: String,
         team_id: String,
     ) -> Result<Vec<AppIdRecord>> {
-        self.ensure_xcode_gs_token_if_available(&apple_id).await;
+        self.ensure_xcode_gs_token_if_available(&apple_id).await?;
         self.portal.list_app_ids(&apple_id, &team_id).await
     }
 
@@ -225,7 +225,7 @@ impl ZeroStoreEngine {
         team_id: String,
         app_id_id: String,
     ) -> Result<()> {
-        self.ensure_xcode_gs_token_if_available(&apple_id).await;
+        self.ensure_xcode_gs_token_if_available(&apple_id).await?;
         self.portal.delete_app_id(&apple_id, &team_id, &app_id_id).await
     }
 
@@ -298,7 +298,7 @@ impl ZeroStoreEngine {
         bundle_id: String,
         app_name: String,
     ) -> Result<ProvisioningBundle> {
-        self.ensure_xcode_gs_token_if_available(&apple_id).await;
+        self.ensure_xcode_gs_token_if_available(&apple_id).await?;
         self.portal
             .prepare_signing_bundle(
                 &apple_id,

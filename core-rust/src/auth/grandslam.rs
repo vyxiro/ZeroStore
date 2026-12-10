@@ -369,7 +369,7 @@ impl GrandSlamClient {
                 if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
                     eprintln!("[gs-debug] apptokens({GS_APP_XCODE}) failed: {err}");
                 }
-                tracing::warn!("Could not prefetch {GS_APP_XCODE} token during login: {err}");
+                return Err(err);
             }
         }
 
@@ -779,29 +779,45 @@ impl GrandSlamClient {
             .await
             .unwrap_or_else(|_| pending.anisette.clone());
 
-        // Per Apple's post-2FA GrandSlam flow, re-run SRP login with the now-trusted session so
-        // Apple mints full-privilege `sk`/`c`/`GsIdmsToken` and unlocks `com.apple.gs.xcode.auth`.
+        // Per Apple's post-2FA GrandSlam flow, re-run full SRP login (with cluster failover) using
+        // the now-trusted session so Apple mints full-privilege `sk`/`c`/`GsIdmsToken` and unlocks
+        // `com.apple.gs.xcode.auth`.
+        let mut relogin_err: Option<ZeroStoreError> = None;
         if let Some(password) = &pending.password {
-            match Box::pin(self.perform_srp_handshake(&gs_url, &mut state, password, &anisette))
-                .await
-            {
-                Ok((res, _)) if res.status == AuthStatus::Authenticated => {
-                    save_user_state(self.keychain.as_ref(), &state)?;
+            save_user_state(self.keychain.as_ref(), &state)?;
+            match Box::pin(self.authenticate(&pending.apple_id, password)).await {
+                Ok((res, _))
+                    if res.status == AuthStatus::Authenticated
+                        && res.available_apps.iter().any(|a| a == GS_APP_XCODE) =>
+                {
                     return Ok(res);
                 }
-                Ok(_) => {}
+                Ok((res, _)) => {
+                    relogin_err = Some(ZeroStoreError::AppleError {
+                        code: -401,
+                        message: format!(
+                            "Post-2FA session returned {:?} without Xcode GrandSlam token",
+                            res.status
+                        ),
+                    });
+                }
                 Err(err) => {
-                    tracing::warn!("Post-2FA re-login failed, falling back to apptokens: {err}");
+                    relogin_err = Some(err);
                 }
             }
+            state = load_or_create_user_state(self.keychain.as_ref(), &pending.apple_id)?;
         }
 
-        if !state.gs_tokens.contains_key(GS_APP_XCODE) {
-            if let Err(err) = self
-                .fetch_app_token_into_state(&gs_url, &mut state, &anisette, GS_APP_XCODE)
+        if !state.gs_tokens.contains_key(GS_APP_XCODE)
+            && state.session_key.is_some()
+            && state.gs_cookie.is_some()
+        {
+            self.fetch_app_token_into_state(&gs_url, &mut state, &anisette, GS_APP_XCODE)
                 .await
-            {
-                tracing::warn!("Could not fetch {GS_APP_XCODE} token right after 2FA: {err}");
+                .map_err(|fallback_err| relogin_err.unwrap_or(fallback_err))?;
+        } else if let Some(err) = relogin_err {
+            if !state.gs_tokens.contains_key(GS_APP_XCODE) {
+                return Err(err);
             }
         }
 
