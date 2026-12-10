@@ -520,21 +520,32 @@ impl DeveloperPortalClient {
             }
         }
 
-        let mut csr_params = plist::Dictionary::new();
-        csr_params.insert("teamId".into(), plist::Value::String(team_id.to_string()));
-        csr_params.insert("csrContent".into(), plist::Value::String(csr_pem));
-        csr_params.insert(
-            "machineId".into(),
-            plist::Value::String(state.device_id.clone()),
-        );
-        csr_params.insert(
-            "machineName".into(),
-            plist::Value::String("ZeroStore".to_string()),
-        );
-
-        let submit_resp = self
-            .post_portal(apple_id, "ios/submitDevelopmentCSR.action", csr_params)
-            .await?;
+        let submit_resp = match self
+            .submit_development_csr_raw(apple_id, team_id, &state.device_id, &csr_pem)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(ZeroStoreError::Portal {
+                code: 7460 | -7460,
+                ..
+            }) => {
+                // Apple reports an existing iOS Development certificate or pending CSR (Error 7460).
+                // List all live certificates on this team, revoke them, and retry CSR submission.
+                let live_on_7460 = self
+                    .list_development_certificates(apple_id, team_id)
+                    .await?;
+                for cert in live_on_7460 {
+                    if !cert.serial_number.is_empty() {
+                        let _ = self
+                            .revoke_development_certificate(apple_id, team_id, &cert.serial_number)
+                            .await;
+                    }
+                }
+                self.submit_development_csr_raw(apple_id, team_id, &state.device_id, &csr_pem)
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         let cert_dict = submit_resp
             .get("certRequest")
@@ -544,17 +555,21 @@ impl DeveloperPortalClient {
                 message: "Missing 'certRequest' in submitDevelopmentCSR response".to_string(),
             })?;
 
-        let cert_der = cert_dict
-            .get("certContent")
-            .and_then(|v| v.as_data())
-            .ok_or_else(|| ZeroStoreError::Portal {
-                code: -4,
-                message: "Missing 'certContent' DER bytes from Apple".to_string(),
-            })?;
+        let cert_der = match cert_dict.get("certContent").and_then(|v| v.as_data()) {
+            Some(bytes) => bytes.to_vec(),
+            None => {
+                let req_id = cert_dict
+                    .get("certRequestId")
+                    .and_then(|v| v.as_string())
+                    .map(str::to_string);
+                self.fetch_issued_cert_der_from_portal(apple_id, team_id, req_id.as_deref())
+                    .await?
+            }
+        };
 
-        let (serial, expiry_epoch) = parse_x509_serial_and_expiry(cert_der)
+        let (serial, expiry_epoch) = parse_x509_serial_and_expiry(&cert_der)
             .unwrap_or_else(|| (String::new(), now + 365 * 86_400));
-        let cert_pem = der_to_pem("CERTIFICATE", cert_der);
+        let cert_pem = der_to_pem("CERTIFICATE", &cert_der);
 
         state.cached_cert_pem = Some(cert_pem.clone());
         state.cached_key_pem = Some(key_pem.clone());
@@ -573,6 +588,84 @@ impl DeveloperPortalClient {
             },
             false,
         ))
+    }
+
+    async fn submit_development_csr_raw(
+        &self,
+        apple_id: &str,
+        team_id: &str,
+        machine_id: &str,
+        csr_pem: &str,
+    ) -> Result<plist::Dictionary> {
+        let mut csr_params = plist::Dictionary::new();
+        csr_params.insert("teamId".into(), plist::Value::String(team_id.to_string()));
+        csr_params.insert("csrContent".into(), plist::Value::String(csr_pem.to_string()));
+        csr_params.insert(
+            "machineId".into(),
+            plist::Value::String(machine_id.to_string()),
+        );
+        csr_params.insert(
+            "machineName".into(),
+            plist::Value::String("ZeroStore".to_string()),
+        );
+        self.post_portal(apple_id, "ios/submitDevelopmentCSR.action", csr_params)
+            .await
+    }
+
+    async fn fetch_issued_cert_der_from_portal(
+        &self,
+        apple_id: &str,
+        team_id: &str,
+        cert_request_id: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let mut params = plist::Dictionary::new();
+        params.insert("teamId".into(), plist::Value::String(team_id.to_string()));
+        let resp = self
+            .post_portal(apple_id, "ios/listAllDevelopmentCerts.action", params)
+            .await?;
+        let certs = resp
+            .get("certificates")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ZeroStoreError::Portal {
+                code: -4,
+                message: "Missing 'certContent' DER bytes from Apple".to_string(),
+            })?;
+
+        // Prefer certificate matching certRequestId or ZeroStore machineName, else first with certContent
+        for pass in 0..2 {
+            for item in certs {
+                let Some(d) = item.as_dictionary() else {
+                    continue;
+                };
+                let Some(bytes) = d.get("certContent").and_then(|v| v.as_data()) else {
+                    continue;
+                };
+                if pass == 0 {
+                    let id_match = cert_request_id
+                        .map(|id| {
+                            d.get("certificateId")
+                                .and_then(|v| v.as_string())
+                                .map(|s| s == id)
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    let name_match = matches!(
+                        d.get("machineName").and_then(|v| v.as_string()),
+                        Some("ZeroStore" | "ZeroLoader")
+                    );
+                    if id_match || name_match {
+                        return Ok(bytes.to_vec());
+                    }
+                } else {
+                    return Ok(bytes.to_vec());
+                }
+            }
+        }
+
+        Err(ZeroStoreError::Portal {
+            code: -4,
+            message: "Missing 'certContent' DER bytes from Apple".to_string(),
+        })
     }
 
     pub async fn download_provisioning_profile(
@@ -1146,5 +1239,134 @@ mod tests {
         let updated = portal.list_teams("dev@example.com").await.unwrap();
         assert_eq!(updated[0].team_id, "ORG_PAID");
         assert!(updated[0].selected);
+    }
+
+    #[tokio::test]
+    async fn revokes_existing_cert_and_retries_on_7460() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        use crate::auth::anisette::{AnisetteNodeConfig, ClientConfig, EMBEDDED_CLIENT_CONFIG_JSON};
+        use crate::auth::keychain::CLIENT_CONFIG_CACHE_KEY;
+
+        let portal_server = MockServer::start().await;
+        let anisette_server = MockServer::start().await;
+        let revoked = Arc::new(AtomicBool::new(false));
+        let revoked_check = revoked.clone();
+        let revoked_for_csr = revoked.clone();
+
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "X-Apple-I-MD": "OTP",
+                "X-Apple-I-MD-M": "MID"
+            })))
+            .mount(&anisette_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path_regex(".*listAllDevelopmentCerts\\.action"))
+            .respond_with(move |_req: &Request| {
+                let mut existing = plist::Dictionary::new();
+                existing.insert("serialNumber".into(), plist::Value::String("EXT_CERT_7460".into()));
+                existing.insert("machineName".into(), plist::Value::String("SideStore".into()));
+                existing.insert("statusCode".into(), plist::Value::Integer(0.into()));
+                let mut d = plist::Dictionary::new();
+                d.insert("resultCode".into(), plist::Value::Integer(0.into()));
+                d.insert(
+                    "certificates".into(),
+                    plist::Value::Array(vec![plist::Value::Dictionary(existing)]),
+                );
+                let mut buf = Vec::new();
+                plist::Value::Dictionary(d).to_writer_xml(&mut buf).unwrap();
+                ResponseTemplate::new(200).set_body_bytes(buf)
+            })
+            .mount(&portal_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path_regex(".*revokeDevelopmentCert\\.action"))
+            .respond_with(move |req: &Request| {
+                let body = plist::Value::from_reader(Cursor::new(&req.body)).unwrap();
+                let serial = body
+                    .as_dictionary()
+                    .and_then(|d| d.get("serialNumber"))
+                    .and_then(|v| v.as_string());
+                if serial == Some("EXT_CERT_7460") {
+                    revoked_check.store(true, Ordering::SeqCst);
+                }
+                let mut d = plist::Dictionary::new();
+                d.insert("resultCode".into(), plist::Value::Integer(0.into()));
+                let mut buf = Vec::new();
+                plist::Value::Dictionary(d).to_writer_xml(&mut buf).unwrap();
+                ResponseTemplate::new(200).set_body_bytes(buf)
+            })
+            .mount(&portal_server)
+            .await;
+
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let cert_der = rcgen::CertificateParams::new(vec!["zerostore".into()])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap()
+            .der()
+            .to_vec();
+
+        Mock::given(method("POST"))
+            .and(path_regex(".*submitDevelopmentCSR\\.action"))
+            .respond_with(move |_req: &Request| {
+                let mut d = plist::Dictionary::new();
+                if !revoked_for_csr.load(Ordering::SeqCst) {
+                    d.insert("resultCode".into(), plist::Value::Integer(7460.into()));
+                    d.insert(
+                        "userString".into(),
+                        plist::Value::String("You already have a current iOS Development certificate".into()),
+                    );
+                } else {
+                    let mut cert_req = plist::Dictionary::new();
+                    cert_req.insert("certContent".into(), plist::Value::Data(cert_der.clone()));
+                    d.insert("resultCode".into(), plist::Value::Integer(0.into()));
+                    d.insert("certRequest".into(), plist::Value::Dictionary(cert_req));
+                }
+                let mut buf = Vec::new();
+                plist::Value::Dictionary(d).to_writer_xml(&mut buf).unwrap();
+                ResponseTemplate::new(200).set_body_bytes(buf)
+            })
+            .mount(&portal_server)
+            .await;
+
+        let mut cfg: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON).unwrap();
+        cfg.endpoints.get_mut("developerPortal").unwrap().url =
+            format!("{}/services/QH65B2", portal_server.uri());
+        cfg.anisette_nodes = vec![AnisetteNodeConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            url: anisette_server.uri(),
+            platform: "windows".into(),
+            protocol: "v1".into(),
+            priority: 1,
+            health_path: "/".into(),
+            timeout_ms: 2000,
+            enabled: true,
+        }];
+
+        let keychain = Arc::new(MemoryKeychainStore::new());
+        keychain
+            .set_bytes(CLIENT_CONFIG_CACHE_KEY.to_string(), serde_json::to_vec(&cfg).unwrap())
+            .unwrap();
+        let mut state = UserAccountState::new_isolated("dev7460@example.com");
+        state.adsid = Some("adsid".into());
+        state.gs_tokens.insert(GS_APP_XCODE.into(), "tok".into());
+        save_user_state(keychain.as_ref(), &state).unwrap();
+
+        let anisette = Arc::new(AnisetteClient::new(keychain.clone(), None).unwrap());
+        let portal = DeveloperPortalClient::new(anisette, keychain.clone()).unwrap();
+
+        let (cert, reused) = portal
+            .ensure_development_certificate("dev7460@example.com", "TEAM7460")
+            .await
+            .unwrap();
+        assert!(!reused);
+        assert!(revoked.load(Ordering::SeqCst));
+        assert!(cert.cert_pem.contains("BEGIN CERTIFICATE"));
     }
 }
