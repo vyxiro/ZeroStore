@@ -309,8 +309,15 @@ impl GrandSlamClient {
                     .fetch_trusted_phone_numbers(a, t, anisette)
                     .await
                     .unwrap_or_default();
-                if method == "trustedDeviceSecondaryAuth" && status_hsc != 409 {
-                    let _ = self.send_trusted_device_2fa(a, t, anisette).await;
+                if au.as_deref() == Some("trustedDeviceSecondaryAuth")
+                    || (method == "trustedDeviceSecondaryAuth" && status_hsc != 409)
+                {
+                    if let Err(err) = self.send_trusted_device_2fa(a, t, anisette).await {
+                        if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
+                            eprintln!("[gs-debug] send_trusted_device_2fa error: {err}");
+                        }
+                        tracing::warn!("Trusted device 2FA push returned: {err}");
+                    }
                 }
             }
             let pending = match (adsid.clone(), idms_token.clone()) {
@@ -844,6 +851,20 @@ impl GrandSlamClient {
             available_apps: state.gs_tokens.keys().cloned().collect(),
             trusted_phone_numbers: pending.trusted_phone_numbers.clone(),
         })
+    }
+
+    pub async fn request_trusted_device_code(
+        &self,
+        pending: &PendingTwoFactorSession,
+    ) -> Result<()> {
+        let mut state = load_or_create_user_state(self.keychain.as_ref(), &pending.apple_id)?;
+        let fresh_anisette = self
+            .anisette
+            .fetch_anisette_data(&mut state)
+            .await
+            .unwrap_or_else(|_| pending.anisette.clone());
+        self.send_trusted_device_2fa(&pending.adsid, &pending.idms_token, &fresh_anisette)
+            .await
     }
 
     pub async fn request_sms_code(

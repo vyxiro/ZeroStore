@@ -123,6 +123,18 @@ impl ZeroStoreEngine {
         Ok(res)
     }
 
+    pub async fn request_trusted_device_two_factor(&self) -> Result<()> {
+        let pending = self
+            .pending_2fa
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| ZeroStoreError::InvalidInput {
+                message: "No pending 2FA session".to_string(),
+            })?;
+        self.grandslam.request_trusted_device_code(&pending).await
+    }
+
     pub async fn request_sms_two_factor(&self) -> Result<()> {
         self.request_sms_two_factor_for_phone(None).await
     }

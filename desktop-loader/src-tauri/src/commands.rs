@@ -120,6 +120,15 @@ pub async fn sign_in(
 }
 
 #[tauri::command]
+pub async fn request_trusted_device_2fa(state: State<'_, DesktopAppState>) -> Result<(), String> {
+    state
+        .engine
+        .request_trusted_device_two_factor()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn request_sms_2fa(
     state: State<'_, DesktopAppState>,
     phone_id: Option<u32>,

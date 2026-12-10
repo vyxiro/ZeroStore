@@ -359,6 +359,23 @@ function setSmsMode(sms: boolean, expandPanel = sms) {
     : "Enter the 6-digit code shown on your Apple device.";
 }
 
+el("btn-resend-trusted").addEventListener("click", async () => {
+  const btn = el<HTMLButtonElement>("btn-resend-trusted");
+  btn.disabled = true;
+  btn.textContent = "Sending...";
+  try {
+    await invoke("request_trusted_device_2fa");
+    setSmsMode(false, false);
+    setInlineAlert("tfa-error", "Push notification sent to your Apple device. Enter the 6 digits above.", true);
+    tfaCodeInput.focus();
+  } catch (err) {
+    setInlineAlert("tfa-error", String(err));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Resend to Apple device";
+  }
+});
+
 el("btn-toggle-sms-panel").addEventListener("click", () => {
   const panel = el("sms-phone-row");
   const opening = panel.classList.contains("hidden");

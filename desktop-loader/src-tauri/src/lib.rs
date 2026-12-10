@@ -18,6 +18,7 @@ pub fn run() {
             commands::get_auth_state,
             commands::refresh_anisette_health,
             commands::sign_in,
+            commands::request_trusted_device_2fa,
             commands::request_sms_2fa,
             commands::submit_2fa,
             commands::repair_session,

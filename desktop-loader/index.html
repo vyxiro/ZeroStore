@@ -294,9 +294,14 @@
 
         <button id="btn-verify-2fa" class="btn-gradient full-width">Verify &amp; Continue</button>
 
-        <button id="btn-toggle-sms-panel" class="link-btn" type="button">
-          Didn't get a code? Use SMS verification &rsaquo;
-        </button>
+        <div class="row-gap">
+          <button id="btn-resend-trusted" class="link-btn" type="button">
+            Resend to Apple device
+          </button>
+          <button id="btn-toggle-sms-panel" class="link-btn" type="button">
+            Use SMS instead &rsaquo;
+          </button>
+        </div>
 
         <div id="sms-phone-row" class="sms-panel hidden">
           <label class="field-label">Trusted Phone Number</label>
