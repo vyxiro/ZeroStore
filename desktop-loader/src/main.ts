@@ -103,186 +103,205 @@ interface ProgressEvent {
 let activeAppleId: string | null = null;
 let selectedTeamId: string | null = null;
 let selectedUdid: string | null = null;
+let currentIpaPath: string | null = null;
 let queuedTweaks: string[] = [];
+let twoFactorUseSms = false;
 
 const el = <T extends HTMLElement>(id: string): T =>
   document.getElementById(id) as T;
 
-function showBanner(msg: string, isError = false) {
-  const b = el("global-banner");
-  b.textContent = msg;
-  b.className = `banner ${isError ? "err" : "ok"}`;
+function notify(message: string, isError = false) {
+  const toast = el("toast-bar");
+  toast.textContent = message;
+  toast.className = `toast${isError ? " err" : ""}`;
+  setFooter(message, isError ? 0 : undefined);
 }
 
-function selectedDeviceUdid(): string | null {
-  const sel = el<HTMLSelectElement>("device-select").value;
-  return sel || selectedUdid;
+function setFooter(text: string, percent?: number) {
+  el("footer-status").textContent = text;
+  if (typeof percent === "number") {
+    el("global-progress-fill").style.width = `${Math.max(0, Math.min(100, percent))}%`;
+  }
 }
 
-// Navigation tabs
-document.querySelectorAll<HTMLButtonElement>(".nav-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const tab = btn.dataset.tab!;
-    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-    btn.classList.add("active");
-    el(`tab-${tab}`).classList.add("active");
-  });
+function openModal(id: string) {
+  el(id).classList.remove("hidden");
+}
+
+function closeModal(id: string) {
+  el(id).classList.add("hidden");
+}
+
+document.querySelectorAll<HTMLElement>("[data-close]").forEach((btn) => {
+  btn.addEventListener("click", () => closeModal(btn.dataset.close!));
 });
 
-async function refreshDiagnosticsAndDevices() {
+// USB & Device Discovery
+async function refreshDevices() {
   try {
     const diag = await invoke<DiagnosticsPayload>("get_diagnostics");
-    el("diag-host").textContent = `${diag.os} • ${diag.usbmuxd.daemon_endpoint}`;
-    el("diag-guidance").textContent = diag.usbmuxd.guidance;
-    const urlInput = el<HTMLInputElement>("bootstrap-source-url");
-    if (!urlInput.value) urlInput.value = diag.default_source_url;
+    const srcInput = el<HTMLInputElement>("setting-source-url");
+    if (!srcInput.value) srcInput.value = diag.default_source_url;
+    el("diag-summary").textContent = diag.usbmuxd.guidance;
 
-    const pill = el("pill-usbmuxd");
-    pill.textContent = diag.usbmuxd.reachable
-      ? `OK (${diag.usbmuxd.device_count})`
-      : "Offline";
-    pill.className = `pill ${diag.usbmuxd.reachable ? "pill-ok" : "pill-err"}`;
+    const pill = el("pill-device");
+    const pillText = el("pill-device-text");
 
     if (!diag.usbmuxd.reachable) {
-      el("devices-list").innerHTML = `<p class="muted">Start usbmuxd / Apple Mobile Device Service to detect devices.</p>`;
+      pill.className = "status-pill pill-warn";
+      pillText.textContent = "usbmuxd Offline";
+      el<HTMLSelectElement>("device-select").innerHTML = "";
+      el("dev-mode-badge").textContent = "Start Apple Mobile Device Service / usbmuxd";
       return;
     }
 
     const devices = await invoke<ConnectedDevice[]>("list_devices");
-    const select = el<HTMLSelectElement>("device-select");
-    select.innerHTML = "";
-    const container = el("devices-list");
-    container.innerHTML = "";
+    const sel = el<HTMLSelectElement>("device-select");
+    sel.innerHTML = "";
 
     if (devices.length === 0) {
-      container.innerHTML = `<p class="muted">No iOS devices connected yet. Plug in via USB and tap Trust.</p>`;
-      el("pill-device").textContent = "None";
-      el("pill-device").className = "pill pill-muted";
+      selectedUdid = null;
+      pill.className = "status-pill pill-warn";
+      pillText.textContent = "No iPhone";
+      el("dev-mode-badge").textContent = "Connect iPhone & Tap Trust";
       return;
     }
 
-    for (const dev of devices) {
+    for (const d of devices) {
       const opt = document.createElement("option");
-      opt.value = dev.udid;
-      opt.textContent = `${dev.device_name} (iOS ${dev.ios_version} • ${dev.connection_type})`;
-      select.appendChild(opt);
-
-      const devModeText =
-        dev.developer_mode_enabled === true
-          ? "Developer Mode: ON"
-          : dev.developer_mode_enabled === false
-            ? "Developer Mode: OFF"
-            : "Developer Mode: Check Settings";
-
-      const card = document.createElement("div");
-      card.className = "item-card";
-      card.innerHTML = `
-        <div>
-          <strong>${dev.device_name}</strong> <span class="pill ${dev.paired ? "pill-ok" : "pill-warn"}">${dev.paired ? "Paired" : "Tap Trust"}</span>
-          <div class="mono muted">${dev.product_type} • iOS ${dev.ios_version} • ${dev.connection_type}</div>
-          <div class="mono muted">UDID: ${dev.udid} • ${devModeText}</div>
-        </div>
-        <button class="btn btn-secondary" data-reveal="${dev.udid}">Reveal Dev Mode</button>
-      `;
-      card.querySelector<HTMLButtonElement>("[data-reveal]")?.addEventListener("click", async () => {
-        try {
-          await invoke("reveal_developer_mode", { udid: dev.udid });
-          showBanner(`Developer Mode toggle revealed on ${dev.device_name} (Settings -> Privacy & Security).`);
-        } catch (err) {
-          showBanner(String(err), true);
-        }
-      });
-      container.appendChild(card);
+      opt.value = d.udid;
+      opt.textContent = `${d.device_name} (iOS ${d.ios_version} • ${d.connection_type})`;
+      sel.appendChild(opt);
     }
 
-    selectedUdid = devices[0].udid;
-    select.value = selectedUdid;
-    el("pill-device").textContent = devices[0].device_name;
-    el("pill-device").className = "pill pill-ok";
+    const current = devices.find((d) => d.udid === selectedUdid) ?? devices[0];
+    selectedUdid = current.udid;
+    sel.value = current.udid;
+    pill.className = "status-pill pill-ok";
+    pillText.textContent = `${current.device_name} • ${current.connection_type} Ready`;
+    el("dev-mode-badge").textContent =
+      current.developer_mode_enabled === true
+        ? "Developer Mode ON"
+        : current.developer_mode_enabled === false
+          ? "Developer Mode OFF"
+          : "Developer Mode: Check iPhone";
   } catch (err) {
-    showBanner(String(err), true);
+    notify(String(err), true);
   }
 }
 
 el<HTMLSelectElement>("device-select").addEventListener("change", (e) => {
-  selectedUdid = (e.target as HTMLSelectElement).value;
+  selectedUdid = (e.target as HTMLSelectElement).value || null;
+  refreshDevices();
 });
 
-async function refreshAuthAndAnisette() {
+// Auth, Keychain Credentials & Teams
+async function refreshAuthAndCluster() {
   try {
     const auth = await invoke<{ active_apple_id: string | null; has_valid_session: boolean }>("get_auth_state");
     activeAppleId = auth.active_apple_id;
-    const pill = el("pill-auth");
+    const pillText = el("pill-auth-text");
     if (auth.active_apple_id) {
       el<HTMLInputElement>("auth-email").value = auth.active_apple_id;
-      pill.textContent = auth.has_valid_session ? auth.active_apple_id : "Session Expired";
-      pill.className = `pill ${auth.has_valid_session ? "pill-ok" : "pill-warn"}`;
+      pillText.textContent = auth.has_valid_session ? "Apple ID Signed In" : auth.active_apple_id;
       if (auth.has_valid_session) {
-        await loadDeveloperTeams();
+        await loadTeams();
       }
+    } else {
+      pillText.textContent = "Sign In";
     }
+
     const nodes = await invoke<AnisetteNodeStatus[]>("refresh_anisette_health");
-    const list = el("anisette-list");
+    const healthyCount = nodes.filter((n) => n.healthy).length;
+    const clusterPill = el("adi-cluster-pill");
+    clusterPill.textContent =
+      healthyCount > 0
+        ? `Windows ADI Cluster: ${healthyCount}/${nodes.length} Healthy`
+        : "Windows ADI Cluster: Offline";
+    clusterPill.className = `mini-pill ${healthyCount > 0 ? "pill-ok" : "pill-warn"}`;
+
+    const list = el("anisette-health-list");
     list.innerHTML = "";
     for (const n of nodes) {
-      const div = document.createElement("div");
-      div.className = "item-card";
-      div.innerHTML = `
-        <div>
-          <strong>${n.name}</strong> <span class="pill ${n.healthy ? "pill-ok" : "pill-warn"}">${n.platform.toUpperCase()}</span>
-          <div class="mono muted">${n.url}</div>
-          ${n.last_error ? `<div class="mono" style="color:#ff7b72">${n.last_error}</div>` : ""}
-        </div>
-        <span class="mono muted">${n.last_latency_ms ? `${n.last_latency_ms} ms` : "down"}</span>
-      `;
-      list.appendChild(div);
+      const row = document.createElement("div");
+      row.className = "clean-row";
+      row.innerHTML = `<span>${n.name} (${n.platform.toUpperCase()})</span><span class="mono muted">${n.last_latency_ms ? `${n.last_latency_ms} ms` : "down"}</span>`;
+      list.appendChild(row);
     }
   } catch (err) {
-    showBanner(String(err), true);
+    notify(String(err), true);
   }
 }
 
-async function loadDeveloperTeams() {
+async function loadTeams() {
   if (!activeAppleId) return;
   try {
     const teams = await invoke<DeveloperTeam[]>("list_teams", { appleId: activeAppleId });
-    const list = el("teams-list");
-    list.innerHTML = "";
+    const sel = el<HTMLSelectElement>("team-select");
+    sel.innerHTML = "";
     for (const t of teams) {
+      const opt = document.createElement("option");
+      opt.value = t.team_id;
+      opt.textContent = `${t.name} (${t.is_free_personal ? "Personal Team • Free" : t.team_type})`;
+      sel.appendChild(opt);
       if (t.selected || !selectedTeamId) {
         selectedTeamId = t.team_id;
       }
-      const card = document.createElement("div");
-      card.className = "item-card";
-      card.innerHTML = `
-        <div>
-          <strong>${t.name}</strong>
-          <span class="pill ${t.is_free_personal ? "pill-ok" : "pill-muted"}">${t.is_free_personal ? "Personal Free" : t.team_type}</span>
-          <span class="pill pill-muted">${t.status}</span>
-          <div class="mono muted">Team ID: ${t.team_id}</div>
-        </div>
-        <button class="btn ${t.selected ? "btn-primary" : "btn-secondary"}">${t.selected ? "Selected" : "Use Team"}</button>
-      `;
-      card.querySelector("button")?.addEventListener("click", async () => {
-        try {
-          await invoke("select_team", { appleId: activeAppleId, teamId: t.team_id });
-          selectedTeamId = t.team_id;
-          showBanner(`Selected team ${t.name} (${t.team_id}).`);
-          await loadDeveloperTeams();
-        } catch (err) {
-          showBanner(String(err), true);
-        }
-      });
-      list.appendChild(card);
     }
+    if (selectedTeamId) sel.value = selectedTeamId;
+    el("team-picker-wrap").classList.toggle("hidden", teams.length === 0);
   } catch (err) {
-    showBanner(String(err), true);
+    notify(String(err), true);
   }
 }
 
-function openTwoFactorModal(res: AuthResult) {
-  el("tfa-method-label").textContent = `Method: ${res.two_factor_method ?? "trustedDeviceSecondaryAuth"}`;
+el<HTMLSelectElement>("team-select").addEventListener("change", async (e) => {
+  const newId = (e.target as HTMLSelectElement).value;
+  if (!activeAppleId || !newId) return;
+  try {
+    await invoke("select_team", { appleId: activeAppleId, teamId: newId });
+    selectedTeamId = newId;
+    notify(`Team switched to ${newId}`);
+  } catch (err) {
+    notify(String(err), true);
+  }
+});
+
+// OTP 6-box handling
+const otpBoxes = Array.from(document.querySelectorAll<HTMLInputElement>(".otp-box"));
+otpBoxes.forEach((box, idx) => {
+  box.addEventListener("input", () => {
+    box.value = box.value.replace(/\D/g, "").slice(-1);
+    if (box.value && idx < otpBoxes.length - 1) {
+      otpBoxes[idx + 1].focus();
+    }
+  });
+  box.addEventListener("keydown", (ev) => {
+    if (ev.key === "Backspace" && !box.value && idx > 0) {
+      otpBoxes[idx - 1].focus();
+    }
+  });
+  box.addEventListener("paste", (ev) => {
+    const text = (ev.clipboardData?.getData("text") || "").replace(/\D/g, "").slice(0, 6);
+    if (text.length > 0) {
+      ev.preventDefault();
+      otpBoxes.forEach((b, i) => (b.value = text[i] || ""));
+      otpBoxes[Math.min(5, text.length - 1)].focus();
+    }
+  });
+});
+
+function setSmsMode(sms: boolean) {
+  twoFactorUseSms = sms;
+  el("seg-trusted").classList.toggle("active", !sms);
+  el("seg-sms").classList.toggle("active", sms);
+  el("sms-phone-row").classList.toggle("hidden", !sms);
+}
+
+el("seg-trusted").addEventListener("click", () => setSmsMode(false));
+el("seg-sms").addEventListener("click", () => setSmsMode(true));
+
+function show2faModal(res: AuthResult) {
   const sel = el<HTMLSelectElement>("tfa-phone-select");
   sel.innerHTML = "";
   if (res.trusted_phone_numbers.length === 0) {
@@ -294,38 +313,38 @@ function openTwoFactorModal(res: AuthResult) {
     for (const p of res.trusted_phone_numbers) {
       const opt = document.createElement("option");
       opt.value = String(p.id);
-      opt.textContent = `${p.number_with_dial_code} (${p.push_mode})`;
+      opt.textContent = `${p.number_with_dial_code}`;
       sel.appendChild(opt);
     }
   }
-  el<HTMLInputElement>("tfa-is-sms").checked = res.two_factor_method === "sms";
-  el<HTMLInputElement>("tfa-code").value = "";
-  el("modal-2fa").classList.remove("hidden");
+  setSmsMode(res.two_factor_method === "sms");
+  otpBoxes.forEach((b) => (b.value = ""));
+  openModal("modal-2fa");
+  otpBoxes[0].focus();
 }
 
-el("btn-refresh-devices").addEventListener("click", refreshDiagnosticsAndDevices);
-el("btn-check-anisette").addEventListener("click", refreshAuthAndAnisette);
-el("btn-load-teams").addEventListener("click", loadDeveloperTeams);
-
-el("btn-signin").addEventListener("click", async () => {
+el("btn-auth-signin").addEventListener("click", async () => {
   const appleId = el<HTMLInputElement>("auth-email").value.trim();
   const password = el<HTMLInputElement>("auth-password").value;
-  if (!appleId || !password) return showBanner("Enter Apple ID and password.", true);
+  if (!appleId || !password) return notify("Enter your Apple ID email and password.", true);
 
+  setFooter("Authenticating via Windows-first ADI cluster...", 25);
   try {
     const res = await invoke<AuthResult>("sign_in", { appleId, password });
     activeAppleId = res.apple_id;
     if (res.status === "TwoFactorRequired") {
-      openTwoFactorModal(res);
-      showBanner("Two-factor verification required.");
+      closeModal("modal-auth");
+      show2faModal(res);
+      setFooter("Enter 6-digit Apple 2FA verification code", 50);
     } else {
-      el("pill-auth").textContent = res.apple_id;
-      el("pill-auth").className = "pill pill-ok";
-      showBanner(`Signed in as ${res.apple_id} via ${res.active_anisette_node}.`);
-      await loadDeveloperTeams();
+      el("pill-auth-text").textContent = "Apple ID Signed In";
+      closeModal("modal-auth");
+      await loadTeams();
+      notify(`Signed in via ${res.active_anisette_node} • Keychain & 365-Day Cert Ready`);
+      setFooter("Ready • 365-Day Cert Active", 100);
     }
   } catch (err) {
-    showBanner(String(err), true);
+    notify(String(err), true);
   }
 });
 
@@ -333,106 +352,122 @@ el("btn-send-sms").addEventListener("click", async () => {
   const phoneId = Number(el<HTMLSelectElement>("tfa-phone-select").value || "1");
   try {
     await invoke("request_sms_2fa", { phoneId });
-    el<HTMLInputElement>("tfa-is-sms").checked = true;
-    showBanner("SMS verification code requested.");
+    setSmsMode(true);
+    notify("SMS verification code requested.");
   } catch (err) {
-    showBanner(String(err), true);
+    notify(String(err), true);
   }
 });
 
-el("btn-submit-2fa").addEventListener("click", async () => {
-  const code = el<HTMLInputElement>("tfa-code").value.trim();
-  const isSms = el<HTMLInputElement>("tfa-is-sms").checked;
+el("btn-verify-2fa").addEventListener("click", async () => {
+  const code = otpBoxes.map((b) => b.value).join("");
+  if (code.length !== 6) return notify("Enter all 6 verification digits.", true);
   const phoneId = Number(el<HTMLSelectElement>("tfa-phone-select").value || "1");
   try {
-    const res = await invoke<AuthResult>("submit_2fa", { code, isSms, phoneId });
-    el("modal-2fa").classList.add("hidden");
+    const res = await invoke<AuthResult>("submit_2fa", {
+      code,
+      isSms: twoFactorUseSms,
+      phoneId,
+    });
     activeAppleId = res.apple_id;
-    el("pill-auth").textContent = res.apple_id;
-    el("pill-auth").className = "pill pill-ok";
-    showBanner(`2FA verified for ${res.apple_id}.`);
-    await loadDeveloperTeams();
+    closeModal("modal-2fa");
+    el("pill-auth-text").textContent = "Apple ID Signed In";
+    await loadTeams();
+    notify(`2FA Verified • Credentials & adi.pb saved in Keychain`);
+    setFooter("Ready • 365-Day Cert Active", 100);
   } catch (err) {
-    showBanner(String(err), true);
+    notify(String(err), true);
   }
 });
 
-el("btn-cancel-2fa").addEventListener("click", () => {
-  el("modal-2fa").classList.add("hidden");
-});
-
-el("btn-repair-session").addEventListener("click", async () => {
-  if (!activeAppleId) return showBanner("No active Apple ID to repair.", true);
+el("btn-auth-repair").addEventListener("click", async () => {
+  if (!activeAppleId) return notify("Sign in with an Apple ID first.", true);
   try {
-    const adiOk = await invoke<boolean>("repair_session", { appleId: activeAppleId });
-    el("pill-auth").textContent = "Repaired (Re-login)";
-    el("pill-auth").className = "pill pill-warn";
-    showBanner(`Session repaired cleanly (adi.pb & 365-day cert preserved: ${adiOk}).`);
+    const ok = await invoke<boolean>("repair_session", { appleId: activeAppleId });
+    notify(`Session repaired cleanly (adi.pb preserved: ${ok}). Sign in again.`);
   } catch (err) {
-    showBanner(String(err), true);
+    notify(String(err), true);
   }
 });
 
-// Bootstrap ZeroStore
-el("btn-pick-bootstrap-ipa").addEventListener("click", async () => {
-  const chosen = await open({ filters: [{ name: "iOS App Archive", extensions: ["ipa"] }] });
-  if (typeof chosen === "string") {
-    el<HTMLInputElement>("bootstrap-local-ipa").value = chosen;
+// One-Click Install ZeroStore
+el("btn-install-zerostore").addEventListener("click", async () => {
+  if (!activeAppleId) {
+    openModal("modal-auth");
+    return notify("Sign in with your Apple ID first to install ZeroStore.", true);
   }
-});
+  if (!selectedUdid) {
+    openModal("modal-drawer");
+    return notify("Connect your iPhone via USB and tap Trust.", true);
+  }
 
-el("btn-run-bootstrap").addEventListener("click", async () => {
-  const udid = selectedDeviceUdid();
-  if (!activeAppleId) return showBanner("Sign in to Apple Account first.", true);
-  if (!udid) return showBanner("Connect an iOS device over USB first.", true);
-
-  el("bootstrap-progress-wrap").classList.remove("hidden");
-  el("bootstrap-result").classList.add("hidden");
+  setFooter("Bootstrapping ZeroStore onto iPhone...", 10);
   try {
-    const result = await invoke("bootstrap_zerostore", {
+    const res = await invoke<{ signed_bundle_id: string }>("bootstrap_zerostore", {
       appleId: activeAppleId,
       teamId: selectedTeamId,
-      udid,
-      localIpaPath: el<HTMLInputElement>("bootstrap-local-ipa").value.trim() || null,
-      customBundleId: el<HTMLInputElement>("bootstrap-bundle-id").value.trim() || null,
-      sourceUrl: el<HTMLInputElement>("bootstrap-source-url").value.trim() || null,
+      udid: selectedUdid,
+      localIpaPath: el<HTMLInputElement>("setting-local-ipa").value.trim() || null,
+      customBundleId: null,
+      sourceUrl: el<HTMLInputElement>("setting-source-url").value.trim() || null,
     });
-    el("bootstrap-result").textContent = JSON.stringify(result, null, 2);
-    el("bootstrap-result").classList.remove("hidden");
-    showBanner("ZeroStore bootstrapped and provisioned on iPhone!");
+    notify(`ZeroStore (${res.signed_bundle_id}) installed, paired & logged in!`);
+    setFooter("ZeroStore Ready on iPhone • Pairing & Session Synced", 100);
   } catch (err) {
-    showBanner(String(err), true);
+    notify(String(err), true);
   }
 });
 
-// IPA Sideloader & Drag-and-Drop
+// Drop Zone & Tweak Injection
 function renderTweaks() {
-  const wrap = el("tweaks-list");
-  wrap.innerHTML = "";
-  for (const path of queuedTweaks) {
+  const chips = el("tweak-chips");
+  chips.innerHTML = "";
+  for (const t of queuedTweaks) {
+    const name = t.split(/[/\\]/).pop() || t;
     const chip = document.createElement("span");
-    chip.className = "chip mono";
-    chip.textContent = path.split(/[/\\]/).pop() || path;
-    wrap.appendChild(chip);
+    chip.className = "chip";
+    chip.innerHTML = `${name} <button title="Remove">&times;</button>`;
+    chip.querySelector("button")?.addEventListener("click", () => {
+      queuedTweaks = queuedTweaks.filter((p) => p !== t);
+      renderTweaks();
+    });
+    chips.appendChild(chip);
   }
 }
 
-async function selectIpaPath(path: string) {
-  el<HTMLInputElement>("sideload-ipa-path").value = path;
+async function handleSelectedIpa(path: string) {
   try {
     const meta = await invoke<IpaMetadata>("inspect_ipa", { ipaPath: path });
-    el("sideload-ipa-meta").textContent = `${meta.app_name} v${meta.version} (${meta.bundle_id})`;
+    currentIpaPath = path;
+    el("loaded-app-name").textContent = meta.app_name;
+    el("loaded-app-version").textContent = `v${meta.version}`;
+    el("loaded-original-id").textContent = meta.bundle_id;
+    el("drop-empty").classList.add("hidden");
+    el("drop-loaded").classList.remove("hidden");
+    renderTweaks();
   } catch (err) {
-    showBanner(String(err), true);
+    notify(String(err), true);
   }
 }
 
-el("btn-pick-ipa").addEventListener("click", async () => {
-  const chosen = await open({ filters: [{ name: "iOS App", extensions: ["ipa"] }] });
-  if (typeof chosen === "string") await selectIpaPath(chosen);
+el("btn-browse-file").addEventListener("click", async () => {
+  const chosen = await open({
+    multiple: true,
+    filters: [{ name: "iOS Apps & Tweaks", extensions: ["ipa", "dylib", "deb"] }],
+  });
+  const paths = Array.isArray(chosen) ? chosen : typeof chosen === "string" ? [chosen] : [];
+  for (const p of paths) {
+    const lower = p.toLowerCase();
+    if (lower.endsWith(".ipa")) {
+      await handleSelectedIpa(p);
+    } else if (lower.endsWith(".dylib") || lower.endsWith(".deb")) {
+      if (!queuedTweaks.includes(p)) queuedTweaks.push(p);
+      renderTweaks();
+    }
+  }
 });
 
-el("btn-pick-tweaks").addEventListener("click", async () => {
+el("btn-add-tweak").addEventListener("click", async () => {
   const chosen = await open({
     multiple: true,
     filters: [{ name: "Tweaks", extensions: ["dylib", "deb"] }],
@@ -443,39 +478,49 @@ el("btn-pick-tweaks").addEventListener("click", async () => {
   }
 });
 
-el("btn-clear-tweaks").addEventListener("click", () => {
+el("btn-clear-ipa").addEventListener("click", () => {
+  currentIpaPath = null;
   queuedTweaks = [];
-  renderTweaks();
+  el<HTMLInputElement>("input-bundle-id").value = "";
+  el<HTMLInputElement>("input-display-name").value = "";
+  el("drop-loaded").classList.add("hidden");
+  el("drop-empty").classList.remove("hidden");
 });
 
-el("btn-sideload-install").addEventListener("click", async () => {
-  const ipaPath = el<HTMLInputElement>("sideload-ipa-path").value.trim();
-  const udid = selectedDeviceUdid();
-  if (!activeAppleId) return showBanner("Sign in to Apple Account first.", true);
-  if (!udid) return showBanner("Connect an iOS device first.", true);
-  if (!ipaPath) return showBanner("Drop or choose an .ipa file first.", true);
+el("btn-sign-install").addEventListener("click", async () => {
+  if (!activeAppleId) {
+    openModal("modal-auth");
+    return notify("Sign in with your Apple ID first.", true);
+  }
+  if (!selectedUdid) {
+    openModal("modal-drawer");
+    return notify("Connect your iPhone via USB first.", true);
+  }
+  if (!currentIpaPath) return;
 
-  el("sideload-progress-wrap").classList.remove("hidden");
   try {
     const meta = await invoke<IpaMetadata>("sideload_ipa", {
       appleId: activeAppleId,
       teamId: selectedTeamId,
-      udid,
-      ipaPath,
-      customBundleId: el<HTMLInputElement>("sideload-bundle-id").value.trim() || null,
-      customDisplayName: el<HTMLInputElement>("sideload-display-name").value.trim() || null,
+      udid: selectedUdid,
+      ipaPath: currentIpaPath,
+      customBundleId: el<HTMLInputElement>("input-bundle-id").value.trim() || null,
+      customDisplayName: el<HTMLInputElement>("input-display-name").value.trim() || null,
       tweakPaths: queuedTweaks,
     });
-    showBanner(`Installed ${meta.app_name} (${meta.bundle_id})!`);
+    notify(`Installed ${meta.app_name} (${meta.bundle_id})!`);
+    setFooter("Ready • 365-Day Cert Active", 100);
   } catch (err) {
-    showBanner(String(err), true);
+    notify(String(err), true);
   }
 });
 
-// Portal Certs & App IDs + LAN Relay
-async function refreshPortalManager() {
+// Certs, App IDs & Private Wi-Fi Relay
+async function refreshPortalDrawer() {
   if (!activeAppleId || !selectedTeamId) {
-    return showBanner("Sign in and select a Developer Team first.", true);
+    el("certs-list").innerHTML = `<p class="muted">Sign in with Apple ID to manage certificates.</p>`;
+    el("appids-list").innerHTML = `<p class="muted">Sign in with Apple ID to view App IDs.</p>`;
+    return;
   }
   try {
     const [certs, appIds] = await Promise.all([
@@ -490,131 +535,139 @@ async function refreshPortalManager() {
     ]);
 
     const certsEl = el("certs-list");
-    certsEl.innerHTML = "";
+    certsEl.innerHTML = certs.length === 0 ? `<p class="muted">No active development certificates.</p>` : "";
     for (const c of certs) {
-      const div = document.createElement("div");
-      div.className = "item-card";
-      div.innerHTML = `
-        <div>
-          <strong>${c.name}</strong> ${c.is_zerostore ? '<span class="pill pill-ok">ZeroStore</span>' : ""}
-          <div class="mono muted">${c.machine_name} • SN: ${c.serial_number}</div>
-        </div>
-        <button class="btn btn-danger">Revoke</button>
-      `;
-      div.querySelector("button")?.addEventListener("click", async () => {
+      const row = document.createElement("div");
+      row.className = "clean-row";
+      row.innerHTML = `<div><strong>${c.name}</strong><div class="mono muted">${c.machine_name} • ${c.serial_number}</div></div><button class="btn-danger-xs">Revoke</button>`;
+      row.querySelector("button")?.addEventListener("click", async () => {
         try {
           await invoke("revoke_certificate", {
             appleId: activeAppleId,
             teamId: selectedTeamId,
             serialNumber: c.serial_number,
           });
-          showBanner(`Revoked certificate ${c.serial_number}.`);
-          await refreshPortalManager();
+          await refreshPortalDrawer();
+          notify(`Revoked ${c.serial_number}`);
         } catch (err) {
-          showBanner(String(err), true);
+          notify(String(err), true);
         }
       });
-      certsEl.appendChild(div);
+      certsEl.appendChild(row);
     }
 
+    el("appid-count").textContent = `${appIds.length} of 10`;
     const appsEl = el("appids-list");
-    appsEl.innerHTML = "";
+    appsEl.innerHTML = appIds.length === 0 ? `<p class="muted">No registered App IDs.</p>` : "";
     for (const a of appIds) {
-      const div = document.createElement("div");
-      div.className = "item-card";
-      div.innerHTML = `
-        <div>
-          <strong>${a.name}</strong>
-          <div class="mono muted">${a.identifier} (${a.app_id_id})</div>
-        </div>
-        <button class="btn btn-danger">Delete</button>
-      `;
-      div.querySelector("button")?.addEventListener("click", async () => {
+      const row = document.createElement("div");
+      row.className = "clean-row";
+      row.innerHTML = `<div><strong>${a.name}</strong><div class="mono muted">${a.identifier}</div></div><button class="btn-danger-xs">Delete</button>`;
+      row.querySelector("button")?.addEventListener("click", async () => {
         try {
           await invoke("delete_app_id", {
             appleId: activeAppleId,
             teamId: selectedTeamId,
             appIdId: a.app_id_id,
           });
-          showBanner(`Deleted App ID ${a.identifier}.`);
-          await refreshPortalManager();
+          await refreshPortalDrawer();
+          notify(`Deleted ${a.identifier}`);
         } catch (err) {
-          showBanner(String(err), true);
+          notify(String(err), true);
         }
       });
-      appsEl.appendChild(div);
+      appsEl.appendChild(row);
     }
   } catch (err) {
-    showBanner(String(err), true);
+    notify(String(err), true);
   }
 }
 
-el("btn-refresh-portal").addEventListener("click", refreshPortalManager);
-
-function applyRelayUI(status: LanRelayStatus) {
-  const pill = el("pill-relay");
+function updateRelayUI(status: LanRelayStatus) {
+  el<HTMLInputElement>("toggle-relay").checked = status.running;
+  const badge = el("relay-badge");
   if (status.running) {
-    pill.textContent = "0.0.0.0:6969";
-    pill.className = "pill pill-ok";
-    el("relay-url-text").textContent = `Active at ${status.lan_url} (/v3/get_headers, /pairing, /session-bundle)`;
-    el("btn-start-relay").classList.add("hidden");
-    el("btn-stop-relay").classList.remove("hidden");
+    badge.textContent = "Active";
+    badge.className = "mini-pill pill-ok";
+    el("relay-url-display").textContent = status.lan_url;
   } else {
-    pill.textContent = "Stopped";
-    pill.className = "pill pill-muted";
-    el("relay-url-text").textContent = "Relay stopped. Start to serve /v3/get_headers, /pairing, and /session-bundle over Wi-Fi.";
-    el("btn-start-relay").classList.remove("hidden");
-    el("btn-stop-relay").classList.add("hidden");
+    badge.textContent = "Stopped";
+    badge.className = "mini-pill";
+    el("relay-url-display").textContent = "Start Wi-Fi Relay to serve /v3/get_headers & /pairing";
   }
 }
 
-el("btn-start-relay").addEventListener("click", async () => {
+el<HTMLInputElement>("toggle-relay").addEventListener("change", async (e) => {
+  const checked = (e.target as HTMLInputElement).checked;
   try {
-    const status = await invoke<LanRelayStatus>("start_lan_relay", {
-      appleId: activeAppleId,
-      udid: selectedDeviceUdid(),
-    });
-    applyRelayUI(status);
-    showBanner(`LAN Anisette & Pairing Relay started at ${status.lan_url}`);
+    const status = checked
+      ? await invoke<LanRelayStatus>("start_lan_relay", {
+          appleId: activeAppleId,
+          udid: selectedUdid,
+        })
+      : await invoke<LanRelayStatus>("stop_lan_relay");
+    updateRelayUI(status);
+    notify(status.running ? `Wi-Fi Relay active at ${status.lan_url}` : "Wi-Fi Relay stopped.");
   } catch (err) {
-    showBanner(String(err), true);
+    (e.target as HTMLInputElement).checked = !checked;
+    notify(String(err), true);
   }
 });
 
-el("btn-stop-relay").addEventListener("click", async () => {
+// Header triggers & drawer actions
+el("pill-device").addEventListener("click", () => {
+  refreshDevices();
+  refreshPortalDrawer();
+  openModal("modal-drawer");
+});
+el("pill-auth").addEventListener("click", () => openModal("modal-auth"));
+el("btn-settings").addEventListener("click", () => openModal("modal-settings"));
+el("btn-save-settings").addEventListener("click", () => closeModal("modal-settings"));
+el("btn-apps-certs").addEventListener("click", () => {
+  refreshDevices();
+  refreshPortalDrawer();
+  openModal("modal-drawer");
+});
+el("btn-refresh-usb").addEventListener("click", refreshDevices);
+el("btn-refresh-portal").addEventListener("click", refreshPortalDrawer);
+el("btn-reveal-devmode").addEventListener("click", async () => {
+  if (!selectedUdid) return notify("No USB iPhone selected.", true);
   try {
-    const status = await invoke<LanRelayStatus>("stop_lan_relay");
-    applyRelayUI(status);
-    showBanner("LAN relay stopped.");
+    await invoke("reveal_developer_mode", { udid: selectedUdid });
+    notify("Developer Mode option revealed in iPhone Settings -> Privacy & Security.");
   } catch (err) {
-    showBanner(String(err), true);
+    notify(String(err), true);
+  }
+});
+el("btn-pick-local-zerostore").addEventListener("click", async () => {
+  const chosen = await open({ filters: [{ name: "ZeroStore IPA", extensions: ["ipa"] }] });
+  if (typeof chosen === "string") {
+    el<HTMLInputElement>("setting-local-ipa").value = chosen;
   }
 });
 
-async function setupListenersAndBoot() {
+async function boot() {
   await listen<ProgressEvent>("bootstrap-progress", (ev) => {
-    el("bootstrap-progress-fill").style.width = `${ev.payload.percent}%`;
-    el("bootstrap-progress-label").textContent = `${ev.payload.percent}% — ${ev.payload.stage}`;
+    setFooter(`${ev.payload.stage} (${ev.payload.percent}%)`, ev.payload.percent);
   });
   await listen<ProgressEvent>("sideload-progress", (ev) => {
-    el("sideload-progress-fill").style.width = `${ev.payload.percent}%`;
-    el("sideload-progress-label").textContent = `${ev.payload.percent}% — ${ev.payload.stage}`;
+    setFooter(`${ev.payload.stage} (${ev.payload.percent}%)`, ev.payload.percent);
   });
 
-  await getCurrentWebview().onDragDropEvent(async (event) => {
+  await getCurrentWebview().onDragDropEvent(async (ev) => {
     const dz = el("drop-zone");
-    if (event.payload.type === "over") {
+    if (ev.payload.type === "over") {
       dz.classList.add("drag-over");
-    } else if (event.payload.type === "leave") {
+    } else if (ev.payload.type === "leave") {
       dz.classList.remove("drag-over");
-    } else if (event.payload.type === "drop") {
+    } else if (ev.payload.type === "drop") {
       dz.classList.remove("drag-over");
-      for (const path of event.payload.paths) {
-        const lower = path.toLowerCase();
+      for (const p of ev.payload.paths) {
+        const lower = p.toLowerCase();
         if (lower.endsWith(".ipa")) {
-          await selectIpaPath(path);
+          await handleSelectedIpa(p);
         } else if (lower.endsWith(".dylib") || lower.endsWith(".deb")) {
-          if (!queuedTweaks.includes(path)) queuedTweaks.push(path);
+          if (!queuedTweaks.includes(p)) queuedTweaks.push(p);
           renderTweaks();
         }
       }
@@ -622,10 +675,10 @@ async function setupListenersAndBoot() {
   });
 
   await Promise.all([
-    refreshDiagnosticsAndDevices(),
-    refreshAuthAndAnisette(),
-    invoke<LanRelayStatus>("get_lan_relay_status").then(applyRelayUI).catch(() => {}),
+    refreshDevices(),
+    refreshAuthAndCluster(),
+    invoke<LanRelayStatus>("get_lan_relay_status").then(updateRelayUI).catch(() => {}),
   ]);
 }
 
-setupListenersAndBoot();
+boot();
