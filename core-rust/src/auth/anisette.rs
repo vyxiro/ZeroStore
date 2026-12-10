@@ -219,6 +219,14 @@ impl AnisetteClient {
         }
     }
 
+    pub fn has_user_header(&self, key: &str) -> bool {
+        self.user_headers
+            .read()
+            .ok()
+            .map(|guard| guard.keys().any(|k| k.eq_ignore_ascii_case(key)))
+            .unwrap_or(false)
+    }
+
     pub fn current_config(&self) -> ClientConfig {
         self.remote_config
             .read()
@@ -375,9 +383,9 @@ impl AnisetteClient {
         merged.insert("Accept-Language".to_string(), "en-US,en;q=0.9".to_string());
 
         // Layer 2: Remote Anisette node client_info/user_agent headers (applied for GsService2
-        // when endpoint config does not explicitly override them, so `X-Apple-I-MD-M` matches
-        // the minting ADI environment).
-        if endpoint_name == "GsService2" {
+        // and developerPortal when endpoint config does not explicitly override them, so
+        // `X-Apple-I-MD-M` matches the minting ADI environment).
+        if endpoint_name == "GsService2" || endpoint_name == "developerPortal" {
             if let Ok(remote_info) = self.remote_anisette_client_info.read() {
                 for (k, v) in remote_info.iter() {
                     if !v.trim().is_empty() {
@@ -709,16 +717,23 @@ impl AnisetteClient {
                 {
                     if resp.status().is_success() {
                         if let Ok(json) = resp.json::<BTreeMap<String, serde_json::Value>>().await {
-                            let remote_ua = self
+                            let (remote_ci, remote_ua) = self
                                 .remote_anisette_client_info
                                 .read()
                                 .ok()
-                                .and_then(|m| m.get("User-Agent").cloned());
+                                .map(|m| {
+                                    (
+                                        m.get("X-Mme-Client-Info").cloned(),
+                                        m.get("User-Agent").cloned(),
+                                    )
+                                })
+                                .unwrap_or((None, None));
                             if let Some(parsed) = parse_anisette_json_map(
                                 &json,
                                 state,
                                 client_time,
                                 Some(adi_pb.clone()),
+                                remote_ci,
                                 remote_ua,
                                 &node.id,
                             ) {
@@ -760,16 +775,23 @@ impl AnisetteClient {
                 message: format!("Invalid JSON from Anisette node {}: {e}", node.id),
             })?;
 
-        let remote_ua = self
+        let (remote_ci, remote_ua) = self
             .remote_anisette_client_info
             .read()
             .ok()
-            .and_then(|m| m.get("User-Agent").cloned());
+            .map(|m| {
+                (
+                    m.get("X-Mme-Client-Info").cloned(),
+                    m.get("User-Agent").cloned(),
+                )
+            })
+            .unwrap_or((None, None));
         let parsed = parse_anisette_json_map(
             &json,
             state,
             client_time,
             provisioned_adi_pb,
+            remote_ci,
             remote_ua,
             &node.id,
         )
@@ -1059,6 +1081,7 @@ fn parse_anisette_json_map(
     state: &UserAccountState,
     client_time: &str,
     existing_adi_pb: Option<Vec<u8>>,
+    remote_client_info: Option<String>,
     remote_user_agent: Option<String>,
     node_id: &str,
 ) -> Option<AnisetteData> {
@@ -1088,7 +1111,7 @@ fn parse_anisette_json_map(
             .or_else(|| state.serial_no.clone())
             .unwrap_or_else(|| "C02ZER0ST0RE".to_string()),
         client_time: get_ci("X-Apple-I-Client-Time").unwrap_or_else(|| client_time.to_string()),
-        client_info: get_ci("X-Mme-Client-Info"),
+        client_info: get_ci("X-Mme-Client-Info").or(remote_client_info),
         user_agent: get_ci("User-Agent").or(remote_user_agent),
         adi_pb,
         source_node_id: node_id.to_string(),

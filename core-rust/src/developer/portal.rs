@@ -682,8 +682,63 @@ impl DeveloperPortalClient {
         let mut headers_map = self
             .anisette
             .build_headers_for_endpoint("developerPortal", &anisette_data);
+        // Ensure developerPortal matches the Anisette minting node if an older cached
+        // client-config.json still contains the legacy static `Xcode`/`<PC>`/`16.2` override.
+        if !self.anisette.has_user_header("X-Mme-Client-Info") {
+            if let Some(ci) = &anisette_data.client_info {
+                let current_ci = headers_map
+                    .get("X-Mme-Client-Info")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if !ci.trim().is_empty()
+                    && (current_ci.is_empty()
+                        || current_ci == crate::auth::anisette::DEFAULT_WINDOWS_CLIENT_INFO)
+                {
+                    headers_map.insert("X-Mme-Client-Info".to_string(), ci.clone());
+                }
+            }
+        }
+        if !self.anisette.has_user_header("User-Agent") {
+            if let Some(ua) = &anisette_data.user_agent {
+                let current_ua = headers_map.get("User-Agent").map(String::as_str).unwrap_or("");
+                if !ua.trim().is_empty() && (current_ua.is_empty() || current_ua == "Xcode") {
+                    headers_map.insert("User-Agent".to_string(), ua.clone());
+                }
+            }
+        }
+        if !self.anisette.has_user_header("X-Xcode-Version")
+            && headers_map.get("X-Xcode-Version").map(String::as_str) == Some("16.2 (16C5032a)")
+        {
+            headers_map.insert(
+                "X-Xcode-Version".to_string(),
+                "27.0 (27A5218g)".to_string(),
+            );
+        }
+        headers_map
+            .entry("X-Apple-App-Info".to_string())
+            .or_insert_with(|| GS_APP_XCODE.to_string());
+        headers_map
+            .entry("X-Xcode-Version".to_string())
+            .or_insert_with(|| "27.0 (27A5218g)".to_string());
+        headers_map
+            .entry("X-Apple-I-TimeZone".to_string())
+            .or_insert_with(|| "UTC".to_string());
+        headers_map
+            .entry("X-Apple-Locale".to_string())
+            .or_insert_with(|| "en_US".to_string());
+        headers_map
+            .entry("Connection".to_string())
+            .or_insert_with(|| "close".to_string());
         headers_map.insert("X-Apple-GS-Token".to_string(), gs_token);
         headers_map.insert("X-Apple-I-Identity-Id".to_string(), adsid);
+
+        if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
+            let mut safe_hdrs = headers_map.clone();
+            if safe_hdrs.contains_key("X-Apple-GS-Token") {
+                safe_hdrs.insert("X-Apple-GS-Token".to_string(), "<redacted>".to_string());
+            }
+            eprintln!("[portal-debug] url={url} headers={safe_hdrs:?}");
+        }
 
         let mut payload = extra_params;
         payload.insert("clientId".into(), plist::Value::String(CLIENT_ID_XCODE.into()));

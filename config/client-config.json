@@ -39,12 +39,13 @@
     "developerPortal": {
       "url": "https://developerservices2.apple.com/services/QH65B2",
       "headers": {
-        "User-Agent": "Xcode",
-        "X-Mme-Client-Info": "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
-        "X-Xcode-Version": "16.2 (16C5032a)",
+        "X-Apple-I-Client-Time": "{iso8601_utc}",
+        "X-Apple-App-Info": "com.apple.gs.xcode.auth",
+        "X-Xcode-Version": "27.0 (27A5218g)",
         "Accept": "text/x-xml-plist",
         "Accept-Language": "en-us",
-        "Content-Type": "text/x-xml-plist"
+        "Content-Type": "text/x-xml-plist",
+        "Connection": "close"
       }
     }
   },
