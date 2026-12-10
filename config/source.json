@@ -1,0 +1,60 @@
+{
+  "name": "ZeroStore Official Repo",
+  "identifier": "dev.zerostore.repo",
+  "subtitle": "Zero-lottery on-device iOS sideloader",
+  "description": "Open-source on-device iOS sideloader with deterministic Windows-first ADI authentication, loopback installation, tweak injection, and Shortcuts auto-refresh.",
+  "iconURL": "https://raw.githubusercontent.com/vyxiro/ZeroStore/main/ios-app/ZeroStore/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "headerURL": "https://raw.githubusercontent.com/vyxiro/ZeroStore/main/docs/banner.png",
+  "website": "https://github.com/vyxiro/ZeroStore",
+  "tintColor": "#0A84FF",
+  "featuredApps": [
+    "dev.zerostore.app"
+  ],
+  "apps": [
+    {
+      "name": "ZeroStore",
+      "bundleIdentifier": "dev.zerostore.app",
+      "developerName": "ZeroStore Contributors",
+      "subtitle": "Deterministic on-device iOS sideloader",
+      "localizedDescription": "ZeroStore solves the Apple GrandSlam login lottery (-80045, 502, 503) using dynamic remote client configuration, Windows-first ADI provisioning with smart multi-node failover, local loopback VPN app installation, Mach-O tweak injection, and 7-day Shortcuts auto-refresh.",
+      "iconURL": "https://raw.githubusercontent.com/vyxiro/ZeroStore/main/ios-app/ZeroStore/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "tintColor": "#0A84FF",
+      "category": "utilities",
+      "screenshots": [],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "buildVersion": "1",
+          "date": "2026-12-09T00:00:00Z",
+          "localizedDescription": "Initial release with Zero-Lottery GrandSlam engine, Windows-first ADI failover, iOS 27+ wireless pairing, loopback VPN tunnel, and Shortcuts auto-refresh.",
+          "downloadURL": "https://vyxiro.github.io/ZeroStore/ZeroStore.ipa",
+          "size": 0,
+          "sha256": "",
+          "minOSVersion": "16.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [
+          "com.apple.developer.networking.networkextension",
+          "com.apple.security.application-groups",
+          "keychain-access-groups"
+        ],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "ZeroStore communicates with your device's local installation proxy over the loopback tunnel.",
+          "NSBonjourServices": "_apple-mobdev2._tcp"
+        }
+      }
+    }
+  ],
+  "news": [
+    {
+      "title": "Welcome to ZeroStore 1.0",
+      "identifier": "zerostore-1-0-launch",
+      "caption": "Deterministic Apple authentication, local loopback installation, and iOS 27+ wireless pairing.",
+      "date": "2026-12-09T00:00:00Z",
+      "tintColor": "#0A84FF",
+      "notify": false,
+      "appID": "dev.zerostore.app"
+    }
+  ]
+}

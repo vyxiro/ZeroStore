@@ -1,0 +1,16 @@
+# Rust
+core-rust/target/
+
+# Xcode / iOS build artifacts
+ios-app/ZeroStore.xcodeproj/
+ios-app/build/
+ios-app/Frameworks/
+dist/
+pages/
+
+# Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store

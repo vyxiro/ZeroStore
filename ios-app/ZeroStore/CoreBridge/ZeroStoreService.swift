@@ -1,0 +1,486 @@
+import Combine
+import Foundation
+import NetworkExtension
+import UIKit
+
+@MainActor
+final class ZeroStoreService: ObservableObject {
+    static let shared = ZeroStoreService()
+
+    static let defaultRemoteConfigURL =
+        "https://vyxiro.github.io/ZeroStore/client-config.json"
+
+    private let keychain = KeychainBridge()
+    private(set) var engine: ZeroStoreEngine?
+
+    @Published var remoteConfigURL: String {
+        didSet {
+            UserDefaults.standard.set(remoteConfigURL, forKey: "zerostore.remote_config_url")
+            engine?.setRemoteConfigUrl(url: remoteConfigURL.isEmpty ? nil : remoteConfigURL)
+        }
+    }
+
+    @Published var loopbackIP: String {
+        didSet {
+            UserDefaults.standard.set(loopbackIP, forKey: "zerostore.loopback_ip")
+        }
+    }
+
+    @Published var activeAppleID: String?
+    @Published var isAuthenticated = false
+    @Published var requiresTwoFactor = false
+    @Published var twoFactorMethod = "trustedDeviceSecondaryAuth"
+    @Published var activeAnisetteNode = "windows-primary"
+    @Published var anisetteNodes: [AnisetteNodeStatus] = []
+
+    @Published var pairingSummary: PairingSummary?
+    @Published var pairingBytes: Data?
+    @Published var pairingFileName: String?
+
+    @Published var tunnelConnected = false
+    @Published var installedApps: [InstalledAppInfo] = []
+
+    @Published var isBusy = false
+    @Published var progressPercent: Double = 0
+    @Published var progressStage: String = ""
+    @Published var statusMessage: String?
+    @Published var errorMessage: String?
+
+    private init() {
+        self.remoteConfigURL = UserDefaults.standard.string(forKey: "zerostore.remote_config_url")
+            ?? Self.defaultRemoteConfigURL
+        self.loopbackIP = UserDefaults.standard.string(forKey: "zerostore.loopback_ip")
+            ?? "10.7.0.1"
+
+        do {
+            let eng = try ZeroStoreEngine(
+                keychain: keychain,
+                configUrl: remoteConfigURL.isEmpty ? nil : remoteConfigURL
+            )
+            self.engine = eng
+            self.anisetteNodes = eng.getAnisetteNodeStatuses()
+            if let savedAppleID = try eng.getActiveAppleId() {
+                self.activeAppleID = savedAppleID
+                self.isAuthenticated = try eng.hasValidCachedSession(appleId: savedAppleID)
+            }
+            loadPersistedPairingFile()
+            scanDocumentsForPairingFiles()
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Remote Config & Auth
+
+    func bootstrapOnLaunch() async {
+        guard let engine else { return }
+        _ = try? await engine.refreshRemoteConfig()
+        anisetteNodes = await engine.checkAnisetteNodesHealth()
+        await refreshTunnelStatus()
+    }
+
+    func signIn(appleID: String, password: String) async {
+        guard let engine else { return }
+        isBusy = true
+        errorMessage = nil
+        statusMessage = "Connecting via Windows ADI cluster..."
+        defer { isBusy = false }
+
+        do {
+            let result = try await engine.signIn(appleId: appleID, password: password)
+            activeAppleID = result.appleId
+            activeAnisetteNode = result.activeAnisetteNode
+            anisetteNodes = engine.getAnisetteNodeStatuses()
+
+            switch result.status {
+            case .authenticated:
+                isAuthenticated = true
+                requiresTwoFactor = false
+                statusMessage = "Signed in via \(result.activeAnisetteNode)"
+            case .twoFactorRequired:
+                isAuthenticated = false
+                requiresTwoFactor = true
+                twoFactorMethod = result.twoFactorMethod ?? "trustedDeviceSecondaryAuth"
+                statusMessage = "Enter 6-digit Apple 2FA verification code"
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func submitTwoFactor(code: String, isSMS: Bool) async {
+        guard let engine else { return }
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            let result = try await engine.submitTwoFactorCode(code: code, isSms: isSMS)
+            activeAppleID = result.appleId
+            isAuthenticated = result.status == .authenticated
+            requiresTwoFactor = false
+            statusMessage = "2FA verified via \(result.activeAnisetteNode)"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func requestSMSCode() async {
+        guard let engine else { return }
+        errorMessage = nil
+        do {
+            try await engine.requestSmsTwoFactor()
+            statusMessage = "SMS verification code requested"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// One-tap session recovery: purges stale GS auth tokens while keeping `adi.pb` and 365-day certs.
+    func repairLoginSession() {
+        guard let engine, let appleID = activeAppleID else {
+            errorMessage = "No active Apple ID session to repair"
+            return
+        }
+        do {
+            let adiPreserved = try engine.repairSession(appleId: appleID)
+            isAuthenticated = false
+            requiresTwoFactor = false
+            anisetteNodes = engine.getAnisetteNodeStatuses()
+            statusMessage = adiPreserved
+                ? "Session repaired (adi.pb & 365-day cert preserved). Please sign in."
+                : "Stale tokens cleared. Please sign in."
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Pairing Files (iLoader / Impactor / Sideloadly / iOS 27+ Wireless)
+
+    func scanDocumentsForPairingFiles() {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return
+        }
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: docs,
+            includingPropertiesForKeys: nil
+        ) else { return }
+
+        let candidates = entries.filter { url in
+            let ext = url.pathExtension.lowercased()
+            return ext == "mobiledevicepairing" || ext == "rppairing" || ext == "plist"
+        }
+
+        for url in candidates {
+            if (try? importPairingFile(url: url)) != nil {
+                break
+            }
+        }
+    }
+
+    func importPairingFile(url: URL) throws {
+        guard let engine else { return }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        let data = try Data(contentsOf: url)
+        let summary = try engine.inspectPairingFile(pairingBytes: data)
+
+        try keychain.setBytes(key: "zerostore.pairing_file", value: data)
+        UserDefaults.standard.set(url.lastPathComponent, forKey: "zerostore.pairing_filename")
+
+        pairingBytes = data
+        pairingSummary = summary
+        pairingFileName = url.lastPathComponent
+        statusMessage = "Imported \(url.lastPathComponent)"
+        errorMessage = nil
+    }
+
+    func pairWirelesslyIOS27(pin: String, hostIP: String = "127.0.0.1", port: UInt16 = 49152) async {
+        guard let engine else { return }
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            let rpBytes = try await engine.pairWirelessPin(
+                hostIp: hostIP,
+                port: port,
+                sendingHost: UIDevice.current.name,
+                sixDigitPin: pin
+            )
+            let summary = try engine.inspectPairingFile(pairingBytes: rpBytes)
+            try keychain.setBytes(key: "zerostore.pairing_file", value: rpBytes)
+            UserDefaults.standard.set("ios27-wireless.rppairing", forKey: "zerostore.pairing_filename")
+
+            pairingBytes = rpBytes
+            pairingSummary = summary
+            pairingFileName = "ios27-wireless.rppairing"
+            statusMessage = "Wireless pairing complete!"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func loadPersistedPairingFile() {
+        guard let engine,
+              let data = try? keychain.getBytes(key: "zerostore.pairing_file"),
+              let summary = try? engine.inspectPairingFile(pairingBytes: data)
+        else { return }
+        self.pairingBytes = data
+        self.pairingSummary = summary
+        self.pairingFileName = UserDefaults.standard.string(forKey: "zerostore.pairing_filename")
+            ?? "pairing.mobiledevicepairing"
+    }
+
+    // MARK: - Loopback VPN Tunnel
+
+    func refreshTunnelStatus() async {
+        let managers = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
+        if let active = managers.first(where: {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                == "dev.zerostore.app.TunnelExtension"
+        }) {
+            tunnelConnected = active.connection.status == .connected
+        } else {
+            tunnelConnected = false
+        }
+    }
+
+    func toggleLoopbackTunnel() async {
+        errorMessage = nil
+        do {
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            let manager = managers.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                    == "dev.zerostore.app.TunnelExtension"
+            }) ?? NETunnelProviderManager()
+
+            if manager.protocolConfiguration == nil {
+                let proto = NETunnelProviderProtocol()
+                proto.providerBundleIdentifier = "dev.zerostore.app.TunnelExtension"
+                proto.serverAddress = "127.0.0.1"
+                manager.protocolConfiguration = proto
+                manager.localizedDescription = "ZeroStore Loopback (10.7.0.1)"
+                manager.isEnabled = true
+                try await manager.saveToPreferences()
+                try await manager.loadFromPreferences()
+            }
+
+            if manager.connection.status == .connected {
+                manager.connection.stopVPNTunnel()
+                tunnelConnected = false
+            } else {
+                try manager.connection.startVPNTunnel()
+                tunnelConnected = true
+            }
+        } catch {
+            errorMessage = "Loopback VPN error: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Library, Signing & 7-Day Refresh
+
+    func refreshInstalledAppsList() async {
+        guard let engine, let pairingBytes else {
+            errorMessage = "Import a pairing file in Setup first."
+            return
+        }
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+
+        do {
+            installedApps = try await engine.listInstalledApps(
+                pairingBytes: pairingBytes,
+                loopbackIp: loopbackIP
+            )
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func signAndInstallIPA(
+        ipaURL: URL,
+        customBundleID: String?,
+        customDisplayName: String?,
+        tweakURLs: [URL]
+    ) async {
+        guard let engine, let appleID = activeAppleID else {
+            errorMessage = "Sign in with your Apple ID first."
+            return
+        }
+        guard let pairingBytes else {
+            errorMessage = "Import a pairing file or complete wireless pairing first."
+            return
+        }
+
+        isBusy = true
+        errorMessage = nil
+        progressPercent = 0.05
+        progressStage = "Inspecting IPA..."
+        defer { isBusy = false }
+
+        do {
+            let localIPA = try stageFileInSandbox(ipaURL)
+            let stagedTweaks = try tweakURLs.map { try stageFileInSandbox($0) }
+
+            let meta = try engine.inspectIpa(ipaPath: localIPA.path)
+            let targetBundleID = (customBundleID?.isEmpty == false ? customBundleID! : meta.bundleId)
+
+            progressPercent = 0.15
+            progressStage = "Querying device & developer team..."
+            let device = try await engine.queryDevice(pairingBytes: pairingBytes, loopbackIp: loopbackIP)
+            let teams = try await engine.listTeams(appleId: appleID)
+            guard let team = teams.first else {
+                throw ZeroStoreError.Portal(code: -1, message: "No Apple Developer team found for account")
+            }
+
+            progressPercent = 0.28
+            progressStage = "Preparing provisioning profile (reusing 365-day cert)..."
+            let bundle = try await engine.prepareSigningBundle(
+                appleId: appleID,
+                teamId: team.teamId,
+                udid: device.udid,
+                deviceName: device.deviceName,
+                bundleId: targetBundleID,
+                appName: customDisplayName?.isEmpty == false ? customDisplayName! : meta.appName
+            )
+
+            let signedPath = localIPA.deletingLastPathComponent()
+                .appendingPathComponent("signed-\(UUID().uuidString).ipa")
+
+            progressPercent = 0.45
+            progressStage = "Injecting tweaks & signing Mach-O..."
+            let signCfg = SignConfig(
+                inputIpaPath: localIPA.path,
+                outputIpaPath: signedPath.path,
+                customBundleId: targetBundleID,
+                customDisplayName: customDisplayName,
+                tweakPaths: stagedTweaks.map(\.path),
+                mobileprovisionData: bundle.profileData,
+                certPem: bundle.certPem,
+                keyPem: bundle.keyPem,
+                teamId: team.teamId
+            )
+            let signedMeta = try engine.signIpa(config: signCfg)
+
+            // Save signed copy in Documents/SignedApps for 1-tap 7-day refreshes!
+            persistArchiveForRefresh(signedIPA: signedPath, bundleID: signedMeta.bundleId)
+
+            let cb = ProgressForwarder { [weak self] pct, stage in
+                Task { @MainActor [weak self] in
+                    self?.progressPercent = min(1.0, max(0.0, Double(pct) / 100.0))
+                    self?.progressStage = stage
+                }
+            }
+            try await engine.installIpa(
+                pairingBytes: pairingBytes,
+                loopbackIp: loopbackIP,
+                ipaPath: signedPath.path,
+                callback: cb
+            )
+
+            progressPercent = 1.0
+            progressStage = "Installed \(signedMeta.appName)"
+            statusMessage = "Successfully installed \(signedMeta.appName) (\(signedMeta.bundleId))"
+            await refreshInstalledAppsList()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func refreshAllCachedApps() async -> Int {
+        guard let engine, let appleID = activeAppleID, let pairingBytes else { return 0 }
+        let signedDir = refreshCacheDirectory()
+        guard let archives = try? FileManager.default.contentsOfDirectory(
+            at: signedDir,
+            includingPropertiesForKeys: nil
+        ).filter({ $0.pathExtension.lowercased() == "ipa" }) else {
+            return 0
+        }
+
+        var refreshedCount = 0
+        for ipa in archives {
+            do {
+                let meta = try engine.inspectIpa(ipaPath: ipa.path)
+                let device = try await engine.queryDevice(pairingBytes: pairingBytes, loopbackIp: loopbackIP)
+                let teams = try await engine.listTeams(appleId: appleID)
+                guard let team = teams.first else { continue }
+                let bundle = try await engine.prepareSigningBundle(
+                    appleId: appleID,
+                    teamId: team.teamId,
+                    udid: device.udid,
+                    deviceName: device.deviceName,
+                    bundleId: meta.bundleId,
+                    appName: meta.appName
+                )
+                let outURL = ipa.deletingLastPathComponent().appendingPathComponent("tmp-\(ipa.lastPathComponent)")
+                let cfg = SignConfig(
+                    inputIpaPath: ipa.path,
+                    outputIpaPath: outURL.path,
+                    customBundleId: meta.bundleId,
+                    customDisplayName: nil,
+                    tweakPaths: [],
+                    mobileprovisionData: bundle.profileData,
+                    certPem: bundle.certPem,
+                    keyPem: bundle.keyPem,
+                    teamId: team.teamId
+                )
+                _ = try engine.signIpa(config: cfg)
+                try await engine.installIpa(
+                    pairingBytes: pairingBytes,
+                    loopbackIp: loopbackIP,
+                    ipaPath: outURL.path,
+                    callback: nil
+                )
+                try? FileManager.default.removeItem(at: ipa)
+                try? FileManager.default.moveItem(at: outURL, to: ipa)
+                refreshedCount += 1
+            } catch {
+                errorMessage = "Refresh failed for \(ipa.lastPathComponent): \(error.localizedDescription)"
+            }
+        }
+        await refreshInstalledAppsList()
+        return refreshedCount
+    }
+
+    private func stageFileInSandbox(_ source: URL) throws -> URL {
+        let accessed = source.startAccessingSecurityScopedResource()
+        defer { if accessed { source.stopAccessingSecurityScopedResource() } }
+        let stagingDir = FileManager.default.temporaryDirectory.appendingPathComponent("zerostore_staging", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let dest = stagingDir.appendingPathComponent("\(UUID().uuidString)-\(source.lastPathComponent)")
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try FileManager.default.removeItem(at: dest)
+        }
+        try FileManager.default.copyItem(at: source, to: dest)
+        return dest
+    }
+
+    private func refreshCacheDirectory() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let dir = docs.appendingPathComponent("SignedApps", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func persistArchiveForRefresh(signedIPA: URL, bundleID: String) {
+        let dest = refreshCacheDirectory().appendingPathComponent("\(bundleID).ipa")
+        try? FileManager.default.removeItem(at: dest)
+        try? FileManager.default.copyItem(at: signedIPA, to: dest)
+    }
+}
+
+private final class ProgressForwarder: InstallProgressCallback, @unchecked Sendable {
+    private let handler: (UInt32, String) -> Void
+
+    init(handler: @escaping (UInt32, String) -> Void) {
+        self.handler = handler
+    }
+
+    func onProgress(percent: UInt32, stage: String) {
+        handler(percent, stage)
+    }
+}

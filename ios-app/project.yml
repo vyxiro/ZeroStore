@@ -1,0 +1,64 @@
+name: ZeroStore
+options:
+  bundleIdPrefix: dev.zerostore
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    ENABLE_BITCODE: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+
+targets:
+  ZeroStore:
+    type: application
+    platform: iOS
+    sources:
+      - path: ZeroStore
+        excludes:
+          - "**/*.md"
+          - "CoreBridge/Generated/*.h"
+          - "CoreBridge/Generated/*.modulemap"
+    info:
+      path: ZeroStore/Resources/Info.plist
+    entitlements:
+      path: ZeroStore/Resources/ZeroStore.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.zerostore.app
+        PRODUCT_NAME: ZeroStore
+        SWIFT_OBJC_BRIDGING_HEADER: ""
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Frameworks/ZeroStoreCore.xcframework/ios-arm64/Headers"
+        SWIFT_INCLUDE_PATHS:
+          - "$(SRCROOT)/Frameworks/ZeroStoreCore.xcframework/ios-arm64/Headers"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lc++"
+          - "-framework Security"
+          - "-framework NetworkExtension"
+          - "-framework BackgroundTasks"
+    dependencies:
+      - target: TunnelExtension
+      - xcframework: Frameworks/ZeroStoreCore.xcframework
+        embed: false
+
+  TunnelExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: TunnelExtension
+    info:
+      path: TunnelExtension/Info.plist
+    entitlements:
+      path: TunnelExtension/TunnelExtension.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.zerostore.app.TunnelExtension
+        PRODUCT_NAME: TunnelExtension
+        SKIP_INSTALL: YES

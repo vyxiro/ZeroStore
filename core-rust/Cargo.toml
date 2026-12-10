@@ -1,0 +1,74 @@
+[package]
+name = "zerostore_core"
+version = "0.1.0"
+edition = "2021"
+description = "ZeroStore deterministic Apple auth, signing, and loopback device installation core"
+license = "MIT"
+
+[lib]
+name = "zerostore_core"
+crate-type = ["staticlib", "cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+# FFI & Async Runtime
+uniffi = { version = "0.33.0", features = ["tokio"] }
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
+
+# Networking & Serialization
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "cookies"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+plist = "1.7"
+url = "2.5"
+
+# iOS Device Communication & Signing
+idevice = { version = "0.1.68", default-features = false, features = ["ring", "tcp", "installation_proxy", "misagent", "remote_pairing", "rsd", "xpc", "pair", "afc", "application_listing", "tunnel_tcp_stack"] }
+idevice-srp = "0.6.0"
+apple-codesign = { version = "0.29.0", default-features = false }
+x509-certificate = "0.24"
+goblin = "0.9"
+
+# Cryptography (GSA SRP-6a, SPD decryption, CSR / X.509)
+aes = "0.8"
+aes-gcm = "0.10"
+base64 = "0.22"
+cbc = "0.1"
+hex = "0.4"
+hmac = "0.12"
+num-bigint = { version = "0.4", features = ["rand"] }
+pbkdf2 = "0.12"
+rand = "0.8"
+rcgen = { version = "0.13", features = ["x509-parser"] }
+rsa = { version = "0.9", features = ["sha2"] }
+sha1 = "0.10"
+sha2 = "0.10"
+x509-parser = "0.16"
+
+# IPA / Tweak Archive & Mach-O Handling
+ar = "0.9"
+flate2 = "1.0"
+lzma-rs = "0.3"
+tar = "0.4"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+# Utilities
+chrono = { version = "0.4", features = ["serde"] }
+once_cell = "1.20"
+thiserror = "2.0"
+tracing = "0.1"
+uuid = { version = "1.11", features = ["v4", "v5"] }
+
+[dev-dependencies]
+tempfile = "3.14"
+wiremock = "0.6"

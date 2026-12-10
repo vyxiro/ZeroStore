@@ -1,0 +1,5 @@
+[bindings.swift]
+module_name = "ZeroStoreCore"
+ffi_module_name = "ZeroStoreCoreFFI"
+cdylib_name = "zerostore_core"
+generate_immutable_records = true

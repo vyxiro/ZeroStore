@@ -1,0 +1,170 @@
+name: Build ZeroStore Unsigned IPA & Publish Pages
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages-and-ipa-${{ github.ref }}"
+  cancel-in-progress: false
+
+env:
+  IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+  RUST_TARGET: "aarch64-apple-ios"
+
+jobs:
+  rust-tests:
+    name: Rust Core Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core-rust
+      - name: Run cargo test
+        working-directory: core-rust
+        run: cargo test --locked --lib || cargo test --lib
+      - name: Check zerostore-cli builds
+        working-directory: core-rust
+        run: cargo check --bin zerostore-cli
+
+  build-ios-ipa:
+    name: Build XCFramework & Unsigned IPA
+    runs-on: macos-latest
+    needs: rust-tests
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      sha256: ${{ steps.meta.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core-rust
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build Rust staticlib, XCFramework & unsigned ZeroStore.ipa
+        run: |
+          # Prevent Homebrew OpenSSL/pkg-config env leakage during Apple Silicon -> iOS cross-compile
+          unset OPENSSL_DIR OPENSSL_LIB_DIR OPENSSL_INCLUDE_DIR PKG_CONFIG_PATH SDKROOT
+          export IPHONEOS_DEPLOYMENT_TARGET="16.0"
+          chmod +x scripts/build-ios-ipa.sh
+          ./scripts/build-ios-ipa.sh
+
+      - name: Prepare source.json & release metadata
+        id: meta
+        run: |
+          SHA256=$(shasum -a 256 dist/ZeroStore.ipa | awk '{print $1}')
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            DL_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/ZeroStore.ipa"
+            NOTES="ZeroStore ${TAG}"
+          else
+            TAG="nightly"
+            DL_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/ZeroStore.ipa"
+            NOTES="Automated build from ${GITHUB_SHA::7}"
+          fi
+          echo "version=${TAG}" >> "$GITHUB_OUTPUT"
+
+          python3 scripts/generate_source.py \
+            --ipa dist/ZeroStore.ipa \
+            --download-url "${DL_URL}" \
+            --notes "${NOTES}" \
+            --output dist/source.json
+
+      - name: Upload ZeroStore.ipa & source.json artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZeroStore-unsigned-ipa
+          path: |
+            dist/ZeroStore.ipa
+            dist/source.json
+
+      - name: Publish GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/ZeroStore.ipa
+            dist/source.json
+
+  deploy-pages:
+    name: Deploy client-config.json & source.json to GitHub Pages
+    runs-on: ubuntu-latest
+    needs: build-ios-ipa
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built IPA & source.json artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ZeroStore-unsigned-ipa
+          path: dist
+
+      - name: Assemble GitHub Pages site
+        run: |
+          mkdir -p pages
+          cp config/client-config.json pages/client-config.json
+          cp dist/source.json pages/source.json
+          cp dist/ZeroStore.ipa pages/ZeroStore.ipa
+
+          cat > pages/index.html << 'EOF'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width,initial-scale=1" />
+            <title>ZeroStore Repo & Config</title>
+            <style>
+              body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 680px; margin: 48px auto; padding: 0 20px; line-height: 1.6; }
+              code { background: #f2f4f7; padding: 2px 6px; border-radius: 4px; }
+              .btn { display: inline-block; padding: 10px 16px; background: #0A84FF; color: #fff; text-decoration: none; border-radius: 8px; margin: 6px 6px 6px 0; }
+            </style>
+          </head>
+          <body>
+            <h1>ZeroStore Distribution & Remote Config</h1>
+            <p>
+              <a class="btn" href="ZeroStore.ipa">Download Unsigned ZeroStore.ipa</a>
+              <a class="btn" href="source.json">View source.json</a>
+              <a class="btn" href="client-config.json">View client-config.json</a>
+            </p>
+            <p>SHA-256: <code>${{ needs.build-ios-ipa.outputs.sha256 }}</code></p>
+          </body>
+          </html>
+          EOF
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

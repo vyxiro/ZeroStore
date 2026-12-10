@@ -1,0 +1,788 @@
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::{Component, Path, PathBuf};
+
+use apple_codesign::{SettingsScope, SigningSettings, UnifiedSigner};
+use flate2::read::GzDecoder;
+use goblin::mach::header::{MH_MAGIC_64};
+use goblin::mach::Mach;
+use serde::{Deserialize, Serialize};
+use x509_certificate::{CapturedX509Certificate, InMemorySigningKeyPair};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::error::{Result, ZeroStoreError};
+
+const LC_LOAD_DYLIB: u32 = 0x0c;
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct IpaMetadata {
+    pub app_name: String,
+    pub bundle_id: String,
+    pub version: String,
+    pub build_version: String,
+    pub executable_name: String,
+    pub minimum_os_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct SignConfig {
+    pub input_ipa_path: String,
+    pub output_ipa_path: String,
+    pub custom_bundle_id: Option<String>,
+    pub custom_display_name: Option<String>,
+    pub tweak_paths: Vec<String>,
+    pub mobileprovision_data: Vec<u8>,
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub team_id: Option<String>,
+}
+
+/// Inspects an `.ipa` archive and returns `Info.plist` metadata without extracting the full bundle.
+pub fn inspect_ipa(ipa_path: &Path) -> Result<IpaMetadata> {
+    let file = fs::File::open(ipa_path)?;
+    let mut archive = ZipArchive::new(file).map_err(|e| ZeroStoreError::Signing {
+        message: format!("Failed to open IPA archive: {e}"),
+    })?;
+
+    let info_entry_name = find_main_info_plist_entry(&archive)?;
+    let mut entry = archive
+        .by_name(&info_entry_name)
+        .map_err(|e| ZeroStoreError::Signing {
+            message: format!("Failed reading Info.plist from IPA: {e}"),
+        })?;
+
+    let mut bytes = Vec::new();
+    entry.read_to_end(&mut bytes)?;
+    let dict = plist::Value::from_reader(Cursor::new(&bytes))?
+        .into_dictionary()
+        .ok_or_else(|| ZeroStoreError::Signing {
+            message: "Info.plist is not a dictionary".to_string(),
+        })?;
+
+    let app_name = dict
+        .get("CFBundleDisplayName")
+        .or_else(|| dict.get("CFBundleName"))
+        .and_then(|v| v.as_string())
+        .unwrap_or("Unknown App")
+        .to_string();
+    let bundle_id = dict
+        .get("CFBundleIdentifier")
+        .and_then(|v| v.as_string())
+        .ok_or_else(|| ZeroStoreError::Signing {
+            message: "Info.plist missing CFBundleIdentifier".to_string(),
+        })?
+        .to_string();
+    let version = dict
+        .get("CFBundleShortVersionString")
+        .and_then(|v| v.as_string())
+        .unwrap_or("1.0")
+        .to_string();
+    let build_version = dict
+        .get("CFBundleVersion")
+        .and_then(|v| v.as_string())
+        .unwrap_or("1")
+        .to_string();
+    let executable_name = dict
+        .get("CFBundleExecutable")
+        .and_then(|v| v.as_string())
+        .ok_or_else(|| ZeroStoreError::Signing {
+            message: "Info.plist missing CFBundleExecutable".to_string(),
+        })?
+        .to_string();
+    let minimum_os_version = dict
+        .get("MinimumOSVersion")
+        .and_then(|v| v.as_string())
+        .unwrap_or("16.0")
+        .to_string();
+
+    Ok(IpaMetadata {
+        app_name,
+        bundle_id,
+        version,
+        build_version,
+        executable_name,
+        minimum_os_version,
+    })
+}
+
+/// Unpacks an `.ipa`, rewrites Bundle IDs, injects `.dylib`/`.deb` tweaks into Mach-O binaries,
+/// embeds `.mobileprovision`, signs the bundle with `apple-codesign`, and repacks the signed `.ipa`.
+pub fn sign_and_repack_ipa(cfg: &SignConfig) -> Result<IpaMetadata> {
+    let input_path = Path::new(&cfg.input_ipa_path);
+    let output_path = Path::new(&cfg.output_ipa_path);
+
+    if !input_path.is_file() {
+        return Err(ZeroStoreError::InvalidInput {
+            message: format!("Input IPA not found: {}", cfg.input_ipa_path),
+        });
+    }
+
+    let work_dir = tempfile_work_dir()?;
+    let result = sign_in_workdir(input_path, output_path, cfg, &work_dir);
+    let _ = fs::remove_dir_all(&work_dir);
+    result
+}
+
+fn sign_in_workdir(
+    input_path: &Path,
+    output_path: &Path,
+    cfg: &SignConfig,
+    work_dir: &Path,
+) -> Result<IpaMetadata> {
+    extract_zip_safely(input_path, work_dir)?;
+
+    let payload_dir = work_dir.join("Payload");
+    let app_bundle_dir = find_app_bundle_dir(&payload_dir)?;
+    let info_plist_path = app_bundle_dir.join("Info.plist");
+
+    let mut info_dict = plist::Value::from_file(&info_plist_path)?
+        .into_dictionary()
+        .ok_or_else(|| ZeroStoreError::Signing {
+            message: "Bundle Info.plist is not a dictionary".to_string(),
+        })?;
+
+    let original_bundle_id = info_dict
+        .get("CFBundleIdentifier")
+        .and_then(|v| v.as_string())
+        .ok_or_else(|| ZeroStoreError::Signing {
+            message: "Bundle Info.plist missing CFBundleIdentifier".to_string(),
+        })?
+        .to_string();
+
+    let final_bundle_id = cfg
+        .custom_bundle_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&original_bundle_id)
+        .to_string();
+
+    if final_bundle_id != original_bundle_id {
+        info_dict.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String(final_bundle_id.clone()),
+        );
+        rewrite_nested_plugin_bundle_ids(&app_bundle_dir, &original_bundle_id, &final_bundle_id)?;
+    }
+
+    if let Some(custom_name) = cfg
+        .custom_display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        info_dict.insert(
+            "CFBundleDisplayName".into(),
+            plist::Value::String(custom_name.to_string()),
+        );
+    }
+
+    plist::Value::Dictionary(info_dict.clone()).to_file_xml(&info_plist_path)?;
+
+    let exec_name = info_dict
+        .get("CFBundleExecutable")
+        .and_then(|v| v.as_string())
+        .ok_or_else(|| ZeroStoreError::Signing {
+            message: "Bundle Info.plist missing CFBundleExecutable".to_string(),
+        })?
+        .to_string();
+    let exec_path = app_bundle_dir.join(&exec_name);
+
+    // Tweak injection (.dylib or .deb)
+    if !cfg.tweak_paths.is_empty() {
+        let frameworks_dir = app_bundle_dir.join("Frameworks");
+        fs::create_dir_all(&frameworks_dir)?;
+
+        let mut injected_dylib_names = Vec::new();
+        for raw_tweak_path in &cfg.tweak_paths {
+            let tweak_path = Path::new(raw_tweak_path);
+            if !tweak_path.is_file() {
+                return Err(ZeroStoreError::InvalidInput {
+                    message: format!("Tweak file not found: {raw_tweak_path}"),
+                });
+            }
+
+            let ext = tweak_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+
+            if ext == "deb" {
+                let extracted = extract_dylibs_from_deb(tweak_path, &frameworks_dir)?;
+                injected_dylib_names.extend(extracted);
+            } else if ext == "dylib" {
+                let file_name = tweak_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| ZeroStoreError::Signing {
+                        message: "Invalid dylib filename".to_string(),
+                    })?
+                    .to_string();
+                fs::copy(tweak_path, frameworks_dir.join(&file_name))?;
+                injected_dylib_names.push(file_name);
+            } else {
+                return Err(ZeroStoreError::InvalidInput {
+                    message: format!("Unsupported tweak format (expected .dylib or .deb): {raw_tweak_path}"),
+                });
+            }
+        }
+
+        if !injected_dylib_names.is_empty() && exec_path.is_file() {
+            let mut binary = fs::read(&exec_path)?;
+            for dylib_name in &injected_dylib_names {
+                let load_path = format!("@executable_path/Frameworks/{dylib_name}");
+                binary = inject_lc_load_dylib(&binary, &load_path)?;
+            }
+            fs::write(&exec_path, &binary)?;
+        }
+    }
+
+    // Embed provisioning profile & extract entitlements
+    let embedded_profile_path = app_bundle_dir.join("embedded.mobileprovision");
+    fs::write(&embedded_profile_path, &cfg.mobileprovision_data)?;
+
+    let entitlements_xml = extract_entitlements_xml_from_profile(&cfg.mobileprovision_data)?;
+
+    // Configure apple-codesign UnifiedSigner
+    let signing_key =
+        InMemorySigningKeyPair::from_pkcs8_pem(&cfg.key_pem).map_err(|e| ZeroStoreError::Signing {
+            message: format!("Invalid signing private key PEM: {e}"),
+        })?;
+    let signing_cert =
+        CapturedX509Certificate::from_pem(&cfg.cert_pem).map_err(|e| ZeroStoreError::Signing {
+            message: format!("Invalid signing certificate PEM: {e}"),
+        })?;
+
+    let mut settings = SigningSettings::default();
+    settings.set_signing_key(&signing_key, signing_cert);
+    if let Some(team_id) = &cfg.team_id {
+        settings.set_team_id(team_id);
+    } else {
+        settings.set_team_id_from_signing_certificate();
+    }
+    if let Some(ent_xml) = entitlements_xml {
+        settings
+            .set_entitlements_xml(SettingsScope::Main, ent_xml)
+            .map_err(|e| ZeroStoreError::Signing {
+                message: format!("Failed setting bundle entitlements: {e}"),
+            })?;
+    }
+
+    let signer = UnifiedSigner::new(settings);
+    signer
+        .sign_bundle(&app_bundle_dir, &app_bundle_dir)
+        .map_err(|e| ZeroStoreError::Signing {
+            message: format!("Bundle code signing failed: {e}"),
+        })?;
+
+    // Re-pack signed Payload/*.app into output IPA
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    pack_directory_to_zip(work_dir, output_path)?;
+
+    Ok(IpaMetadata {
+        app_name: info_dict
+            .get("CFBundleDisplayName")
+            .or_else(|| info_dict.get("CFBundleName"))
+            .and_then(|v| v.as_string())
+            .unwrap_or("Signed App")
+            .to_string(),
+        bundle_id: final_bundle_id,
+        version: info_dict
+            .get("CFBundleShortVersionString")
+            .and_then(|v| v.as_string())
+            .unwrap_or("1.0")
+            .to_string(),
+        build_version: info_dict
+            .get("CFBundleVersion")
+            .and_then(|v| v.as_string())
+            .unwrap_or("1")
+            .to_string(),
+        executable_name: exec_name,
+        minimum_os_version: info_dict
+            .get("MinimumOSVersion")
+            .and_then(|v| v.as_string())
+            .unwrap_or("16.0")
+            .to_string(),
+    })
+}
+
+/// Extracts `.dylib` payloads from a Debian `.deb` package (`ar` archive containing `data.tar.*`).
+pub fn extract_dylibs_from_deb(deb_path: &Path, dest_frameworks_dir: &Path) -> Result<Vec<String>> {
+    let deb_file = fs::File::open(deb_path)?;
+    let mut archive = ar::Archive::new(deb_file);
+    let mut extracted = Vec::new();
+
+    while let Some(entry_res) = archive.next_entry() {
+        let mut entry = entry_res.map_err(|e| ZeroStoreError::Signing {
+            message: format!("Invalid .deb ar archive: {e}"),
+        })?;
+        let name = String::from_utf8_lossy(entry.header().identifier()).to_string();
+
+        if !name.starts_with("data.tar") {
+            continue;
+        }
+
+        let mut raw_tar_data = Vec::new();
+        entry.read_to_end(&mut raw_tar_data)?;
+
+        let tar_bytes: Vec<u8> = if name.ends_with(".gz") {
+            let mut dec = GzDecoder::new(Cursor::new(&raw_tar_data));
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)?;
+            out
+        } else if name.ends_with(".xz") {
+            let mut out = Vec::new();
+            lzma_rs::xz_decompress(&mut Cursor::new(&raw_tar_data), &mut out).map_err(|e| {
+                ZeroStoreError::Signing {
+                    message: format!("Failed decompressing data.tar.xz in .deb: {e}"),
+                }
+            })?;
+            out
+        } else if name.ends_with(".tar") {
+            raw_tar_data
+        } else {
+            return Err(ZeroStoreError::Signing {
+                message: format!("Unsupported .deb payload compression: {name}"),
+            });
+        };
+
+        let mut tar_archive = tar::Archive::new(Cursor::new(tar_bytes));
+        for tar_entry_res in tar_archive.entries()? {
+            let mut tar_entry = tar_entry_res?;
+            let path = tar_entry.path()?.to_path_buf();
+            if path.extension().and_then(|e| e.to_str()) == Some("dylib") {
+                if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+                    let target = dest_frameworks_dir.join(file_name);
+                    let mut out_file = fs::File::create(&target)?;
+                    std::io::copy(&mut tar_entry, &mut out_file)?;
+                    extracted.push(file_name.to_string());
+                }
+            }
+        }
+    }
+
+    if extracted.is_empty() {
+        return Err(ZeroStoreError::Signing {
+            message: format!("No .dylib files found inside .deb archive: {}", deb_path.display()),
+        });
+    }
+    Ok(extracted)
+}
+
+/// Injects an `LC_LOAD_DYLIB` command into a 64-bit Mach-O binary (thin or FAT/Universal).
+/// Idempotent if `dylib_install_path` is already present in load commands.
+pub fn inject_lc_load_dylib(macho_bytes: &[u8], dylib_install_path: &str) -> Result<Vec<u8>> {
+    let mut out = macho_bytes.to_vec();
+    let parsed = Mach::parse(&out).map_err(|e| ZeroStoreError::Signing {
+        message: format!("Failed parsing Mach-O binary: {e}"),
+    })?;
+
+    match parsed {
+        Mach::Binary(_) => patch_single_macho_64(&mut out, 0, dylib_install_path)?,
+        Mach::Fat(fat) => {
+            let arches: Vec<_> = fat.arches().map_err(|e| ZeroStoreError::Signing {
+                message: format!("Failed reading FAT Mach-O arches: {e}"),
+            })?;
+            for arch in arches {
+                let start = arch.offset as usize;
+                let end = start + arch.size as usize;
+                if end > out.len() {
+                    return Err(ZeroStoreError::Signing {
+                        message: "FAT Mach-O slice out of bounds".to_string(),
+                    });
+                }
+                patch_single_macho_64(&mut out[start..end], 0, dylib_install_path)?;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn patch_single_macho_64(slice: &mut [u8], base: usize, dylib_path: &str) -> Result<()> {
+    if slice.len() < base + 32 {
+        return Err(ZeroStoreError::Signing {
+            message: "Mach-O slice too small for 64-bit header".to_string(),
+        });
+    }
+
+    let magic = u32::from_le_bytes(slice[base..base + 4].try_into().unwrap());
+    if magic != MH_MAGIC_64 {
+        return Err(ZeroStoreError::Signing {
+            message: format!("Expected 64-bit little-endian Mach-O (0xFEEDFACF), got 0x{magic:08x}"),
+        });
+    }
+
+    let ncmds = u32::from_le_bytes(slice[base + 16..base + 20].try_into().unwrap());
+    let sizeofcmds = u32::from_le_bytes(slice[base + 20..base + 24].try_into().unwrap());
+    let header_size = 32usize; // sizeof(mach_header_64)
+    let cmds_end = base + header_size + sizeofcmds as usize;
+
+    if cmds_end > slice.len() {
+        return Err(ZeroStoreError::Signing {
+            message: "Mach-O load commands extend past binary length".to_string(),
+        });
+    }
+
+    // Walk existing commands to check duplicates and locate earliest section offset (padding end)
+    let mut cursor = base + header_size;
+    let mut min_section_offset = slice.len();
+    for _ in 0..ncmds {
+        if cursor + 8 > cmds_end {
+            break;
+        }
+        let cmd = u32::from_le_bytes(slice[cursor..cursor + 4].try_into().unwrap());
+        let cmdsize = u32::from_le_bytes(slice[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+        if cmdsize < 8 || cursor + cmdsize > cmds_end {
+            break;
+        }
+        if cmd == LC_LOAD_DYLIB || cmd == 0x18 /* LC_LOAD_WEAK_DYLIB */ {
+            if cmdsize >= 24 {
+                let str_offset =
+                    u32::from_le_bytes(slice[cursor + 8..cursor + 12].try_into().unwrap()) as usize;
+                if str_offset < cmdsize {
+                    let raw_str = &slice[cursor + str_offset..cursor + cmdsize];
+                    let name = raw_str.split(|b| *b == 0).next().unwrap_or(&[]);
+                    if name == dylib_path.as_bytes() {
+                        return Ok(()); // Already injected
+                    }
+                }
+            }
+        } else if cmd == 0x19 /* LC_SEGMENT_64 */ && cmdsize >= 72 {
+            let nsects =
+                u32::from_le_bytes(slice[cursor + 64..cursor + 68].try_into().unwrap()) as usize;
+            let mut sect_off = cursor + 72;
+            for _ in 0..nsects {
+                if sect_off + 80 > cursor + cmdsize {
+                    break;
+                }
+                let file_off =
+                    u32::from_le_bytes(slice[sect_off + 48..sect_off + 52].try_into().unwrap())
+                        as usize;
+                if file_off > 0 && file_off < min_section_offset {
+                    min_section_offset = file_off;
+                }
+                sect_off += 80;
+            }
+        }
+        cursor += cmdsize;
+    }
+
+    // Build 8-byte aligned LC_LOAD_DYLIB (24-byte dylib_command + null-terminated path)
+    let path_bytes = dylib_path.as_bytes();
+    let raw_len = 24 + path_bytes.len() + 1;
+    let padded_len = (raw_len + 7) & !7;
+
+    if cmds_end + padded_len > base + min_section_offset {
+        return Err(ZeroStoreError::Signing {
+            message: format!(
+                "Insufficient Mach-O header padding ({} bytes free, need {} bytes) to inject {}",
+                (base + min_section_offset).saturating_sub(cmds_end),
+                padded_len,
+                dylib_path
+            ),
+        });
+    }
+
+    let mut lc = vec![0u8; padded_len];
+    lc[0..4].copy_from_slice(&LC_LOAD_DYLIB.to_le_bytes());
+    lc[4..8].copy_from_slice(&(padded_len as u32).to_le_bytes());
+    lc[8..12].copy_from_slice(&24u32.to_le_bytes()); // dylib.name.offset
+    lc[12..16].copy_from_slice(&2u32.to_le_bytes()); // timestamp
+    lc[16..20].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // current_version 1.0.0
+    lc[20..24].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // compatibility_version 1.0.0
+    lc[24..24 + path_bytes.len()].copy_from_slice(path_bytes);
+
+    slice[cmds_end..cmds_end + padded_len].copy_from_slice(&lc);
+    slice[base + 16..base + 20].copy_from_slice(&(ncmds + 1).to_le_bytes());
+    slice[base + 20..base + 24].copy_from_slice(&(sizeofcmds + padded_len as u32).to_le_bytes());
+    Ok(())
+}
+
+/// Extracts the `<plist>...</plist>` dictionary embedded in a CMS-signed `.mobileprovision`
+/// file and serializes its `Entitlements` dictionary as standalone XML plist.
+pub fn extract_entitlements_xml_from_profile(profile_bytes: &[u8]) -> Result<Option<String>> {
+    let text = String::from_utf8_lossy(profile_bytes);
+    let Some(start) = text.find("<?xml") .or_else(|| text.find("<plist")) else {
+        return Ok(None);
+    };
+    let Some(end_rel) = text[start..].find("</plist>") else {
+        return Ok(None);
+    };
+    let plist_slice = &text[start..start + end_rel + "</plist>".len()];
+    let value = plist::Value::from_reader(Cursor::new(plist_slice.as_bytes()))?;
+    let Some(entitlements) = value
+        .as_dictionary()
+        .and_then(|d| d.get("Entitlements"))
+        .cloned()
+    else {
+        return Ok(None);
+    };
+
+    let mut xml = Vec::new();
+    entitlements.to_writer_xml(&mut xml)?;
+    Ok(Some(String::from_utf8_lossy(&xml).into_owned()))
+}
+
+fn rewrite_nested_plugin_bundle_ids(
+    app_bundle_dir: &Path,
+    old_root_id: &str,
+    new_root_id: &str,
+) -> Result<()> {
+    let plugins_dir = app_bundle_dir.join("PlugIns");
+    if !plugins_dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&plugins_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("appex") {
+            let plist_path = path.join("Info.plist");
+            if plist_path.is_file() {
+                if let Ok(plist::Value::Dictionary(mut dict)) = plist::Value::from_file(&plist_path)
+                {
+                    if let Some(old_ext_id) = dict.get("CFBundleIdentifier").and_then(|v| v.as_string()) {
+                        let updated = if let Some(suffix) = old_ext_id.strip_prefix(old_root_id) {
+                            format!("{new_root_id}{suffix}")
+                        } else {
+                            let ext_name = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("extension");
+                            format!("{new_root_id}.{ext_name}")
+                        };
+                        dict.insert("CFBundleIdentifier".into(), plist::Value::String(updated));
+                        plist::Value::Dictionary(dict).to_file_xml(&plist_path)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find_main_info_plist_entry(archive: &ZipArchive<fs::File>) -> Result<String> {
+    for name in archive.file_names() {
+        if name.starts_with("Payload/") && name.ends_with(".app/Info.plist") {
+            let slash_count = name.matches('/').count();
+            if slash_count == 2 {
+                return Ok(name.to_string());
+            }
+        }
+    }
+    Err(ZeroStoreError::Signing {
+        message: "No Payload/*.app/Info.plist found inside IPA".to_string(),
+    })
+}
+
+fn find_app_bundle_dir(payload_dir: &Path) -> Result<PathBuf> {
+    if !payload_dir.is_dir() {
+        return Err(ZeroStoreError::Signing {
+            message: "IPA missing Payload directory".to_string(),
+        });
+    }
+    for entry in fs::read_dir(payload_dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if p.is_dir() && p.extension().and_then(|e| e.to_str()) == Some("app") {
+            return Ok(p);
+        }
+    }
+    Err(ZeroStoreError::Signing {
+        message: "No .app bundle found inside Payload/".to_string(),
+    })
+}
+
+fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
+    let file = fs::File::open(zip_path)?;
+    let mut archive = ZipArchive::new(file).map_err(|e| ZeroStoreError::Signing {
+        message: format!("Failed opening IPA zip: {e}"),
+    })?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| ZeroStoreError::Signing {
+            message: format!("Zip entry read error: {e}"),
+        })?;
+        let rel_path = Path::new(entry.name());
+        if rel_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            return Err(ZeroStoreError::Signing {
+                message: format!("Unsafe zip path traversal entry: {}", entry.name()),
+            });
+        }
+        let out_path = dest_dir.join(rel_path);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out_file = fs::File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out_file)?;
+        }
+    }
+    Ok(())
+}
+
+fn pack_directory_to_zip(src_dir: &Path, out_zip_path: &Path) -> Result<()> {
+    let out_file = fs::File::create(out_zip_path)?;
+    let mut writer = ZipWriter::new(out_file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let mut stack = vec![src_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(src_dir)
+                .map_err(|e| ZeroStoreError::Signing {
+                    message: e.to_string(),
+                })?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+
+            if path.is_dir() {
+                let dir_name = format!("{rel_str}/");
+                writer
+                    .add_directory(dir_name, options)
+                    .map_err(|e| ZeroStoreError::Signing {
+                        message: e.to_string(),
+                    })?;
+                stack.push(path);
+            } else {
+                writer
+                    .start_file(rel_str, options)
+                    .map_err(|e| ZeroStoreError::Signing {
+                        message: e.to_string(),
+                    })?;
+                let mut f = fs::File::open(&path)?;
+                std::io::copy(&mut f, &mut writer)?;
+            }
+        }
+    }
+
+    writer.finish().map_err(|e| ZeroStoreError::Signing {
+        message: e.to_string(),
+    })?;
+    Ok(())
+}
+
+fn tempfile_work_dir() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("zerostore_sign_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn minimal_arm64_macho_with_padding() -> Vec<u8> {
+        let mut buf = vec![0u8; 4096];
+        // mach_header_64 (32 bytes)
+        buf[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes()); // CPU_TYPE_ARM64
+        buf[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        buf[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
+        buf[20..24].copy_from_slice(&152u32.to_le_bytes()); // sizeofcmds = 72 + 80
+
+        // LC_SEGMENT_64 (72 bytes) + 1 section (80 bytes) at offset 32..184
+        let seg = 32;
+        buf[seg..seg + 4].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        buf[seg + 4..seg + 8].copy_from_slice(&152u32.to_le_bytes()); // cmdsize
+        buf[seg + 8..seg + 14].copy_from_slice(b"__TEXT");
+        buf[seg + 40..seg + 48].copy_from_slice(&4096u64.to_le_bytes()); // filesize
+        buf[seg + 64..seg + 68].copy_from_slice(&1u32.to_le_bytes()); // nsects = 1
+
+        let sect = seg + 72;
+        buf[sect..sect + 6].copy_from_slice(b"__text");
+        buf[sect + 48..sect + 52].copy_from_slice(&2048u32.to_le_bytes()); // section file offset
+        buf
+    }
+
+    #[test]
+    fn injects_lc_load_dylib_idempotently() {
+        let macho = minimal_arm64_macho_with_padding();
+        let dylib = "@executable_path/Frameworks/ZeroTweak.dylib";
+
+        let patched = inject_lc_load_dylib(&macho, dylib).unwrap();
+        let ncmds = u32::from_le_bytes(patched[16..20].try_into().unwrap());
+        assert_eq!(ncmds, 2);
+
+        // Injecting the same dylib twice is a no-op
+        let patched_twice = inject_lc_load_dylib(&patched, dylib).unwrap();
+        let ncmds_twice = u32::from_le_bytes(patched_twice[16..20].try_into().unwrap());
+        assert_eq!(ncmds_twice, 2);
+    }
+
+    #[test]
+    fn extracts_entitlements_from_cms_wrapped_mobileprovision() {
+        let fake_cms = b"\x30\x82\x01\x00SOME_CMS_HEADER<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\"><dict>
+<key>Name</key><string>iOS Team Provisioning Profile</string>
+<key>Entitlements</key><dict>
+<key>application-identifier</key><string>ABC123.dev.zerostore.test</string>
+</dict></dict></plist>\x00\x01CMS_SIG";
+
+        let xml = extract_entitlements_xml_from_profile(fake_cms)
+            .unwrap()
+            .unwrap();
+        assert!(xml.contains("application-identifier"));
+        assert!(xml.contains("ABC123.dev.zerostore.test"));
+    }
+
+    #[test]
+    fn extracts_dylib_from_deb_ar_tar_gz() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deb_path = tmp.path().join("tweak.deb");
+        let out_fw = tmp.path().join("Frameworks");
+        fs::create_dir_all(&out_fw).unwrap();
+
+        // Build tar.gz payload in memory
+        let mut tar_buf = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_buf);
+            let payload = b"FAKE_DYLIB_MACHO";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tb.append_data(
+                &mut header,
+                "Library/MobileSubstrate/DynamicLibraries/MyTweak.dylib",
+                &payload[..],
+            )
+            .unwrap();
+            tb.finish().unwrap();
+        }
+
+        let mut gz_buf = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz_buf, flate2::Compression::default());
+            enc.write_all(&tar_buf).unwrap();
+            enc.finish().unwrap();
+        }
+
+        {
+            let deb_file = fs::File::create(&deb_path).unwrap();
+            let mut ar_builder = ar::Builder::new(deb_file);
+            let header = ar::Header::new(b"data.tar.gz".to_vec(), gz_buf.len() as u64);
+            ar_builder.append(&header, &gz_buf[..]).unwrap();
+        }
+
+        let extracted = extract_dylibs_from_deb(&deb_path, &out_fw).unwrap();
+        assert_eq!(extracted, vec!["MyTweak.dylib"]);
+        assert_eq!(
+            fs::read(out_fw.join("MyTweak.dylib")).unwrap(),
+            b"FAKE_DYLIB_MACHO"
+        );
+    }
+}

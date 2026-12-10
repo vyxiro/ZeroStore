@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 2,
+  "updatedAt": "2026-12-01T00:00:00Z",
+  "ttlSeconds": 3600,
+  "defaultPlatform": "windows",
+  "failoverStatusCodes": [502, 503, 504],
+  "failoverAppleErrorCodes": [-80045, -22410, -22411, -36607],
+  "retryPolicy": {
+    "maxAttempts": 5,
+    "initialBackoffMs": 350,
+    "maxBackoffMs": 4000,
+    "jitterRatio": 0.2
+  },
+  "endpoints": {
+    "GsService2": {
+      "url": "https://gsa.apple.com/grandslam/GsService2",
+      "headers": {
+        "X-Apple-I-Client-Time": "{iso8601_utc}",
+        "Accept": "text/x-xml-plist",
+        "Accept-Language": "en-us",
+        "Content-Type": "text/x-xml-plist",
+        "Connection": "close"
+      }
+    },
+    "loginDelegates": {
+      "url": "https://idmsa.apple.com/appleauth/auth/signin",
+      "headers": {
+        "User-Agent": "Xcode",
+        "X-Mme-Client-Info": "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+        "X-Apple-App-Info": "com.apple.gs.xcode.auth",
+        "X-Xcode-Version": "16.2 (16C5032a)",
+        "Accept": "application/x-apple-plist",
+        "Accept-Language": "en-us",
+        "Content-Type": "text/x-xml-plist"
+      }
+    },
+    "developerPortal": {
+      "url": "https://developerservices2.apple.com/services/QH65B2",
+      "headers": {
+        "User-Agent": "Xcode",
+        "X-Mme-Client-Info": "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+        "X-Xcode-Version": "16.2 (16C5032a)",
+        "Accept": "text/x-xml-plist",
+        "Accept-Language": "en-us",
+        "Content-Type": "text/x-xml-plist"
+      }
+    }
+  },
+  "anisetteNodes": [
+    {
+      "id": "win-primary-jkcoxson",
+      "name": "jkcoxson ADI Primary",
+      "url": "https://ani.jkcoxson.com",
+      "platform": "windows",
+      "protocol": "v3",
+      "priority": 1,
+      "healthPath": "/v3/client_info",
+      "timeoutMs": 5000,
+      "enabled": true
+    },
+    {
+      "id": "win-secondary-sidestore",
+      "name": "SideStore Windows Primary",
+      "url": "https://ani.sidestore.io",
+      "platform": "windows",
+      "protocol": "v3",
+      "priority": 2,
+      "healthPath": "/v3/client_info",
+      "timeoutMs": 5000,
+      "enabled": true
+    },
+    {
+      "id": "community-uwucloud",
+      "name": "uwucloud Anisette V3",
+      "url": "https://ani.uwucloud.fun",
+      "platform": "macos",
+      "protocol": "v3",
+      "priority": 5,
+      "healthPath": "/v3/client_info",
+      "timeoutMs": 5000,
+      "enabled": true
+    },
+    {
+      "id": "community-koremi",
+      "name": "koremi Anisette V3",
+      "url": "https://ani.sjwon0368.dpdns.org",
+      "platform": "macos",
+      "protocol": "v3",
+      "priority": 6,
+      "healthPath": "/v3/client_info",
+      "timeoutMs": 5000,
+      "enabled": true
+    },
+    {
+      "id": "mac-fallback-jkcoxson",
+      "name": "jkcoxson Fallback",
+      "url": "https://mac-ani.jkcoxson.com",
+      "platform": "macos",
+      "protocol": "v3",
+      "priority": 2,
+      "healthPath": "/v3/client_info",
+      "timeoutMs": 5000,
+      "enabled": true
+    },
+    {
+      "id": "community-idh",
+      "name": "iDH Anisette V3",
+      "url": "https://ani.idevicehacked.com",
+      "platform": "macos",
+      "protocol": "v3",
+      "priority": 3,
+      "healthPath": "/v3/client_info",
+      "timeoutMs": 5000,
+      "enabled": true
+    },
+    {
+      "id": "community-wedotstudio",
+      "name": "WE Studio Anisette V3",
+      "url": "https://anisette.wedotstud.io",
+      "platform": "macos",
+      "protocol": "v3",
+      "priority": 4,
+      "healthPath": "/v3/client_info",
+      "timeoutMs": 5000,
+      "enabled": true
+    }
+  ]
+}
