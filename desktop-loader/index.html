@@ -8,125 +8,244 @@
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
-    <div class="window-shell">
-      <!-- Top Minimal Header -->
-      <header class="topbar">
-        <div class="brand">
-          <img class="brand-logo" src="/logo.png" alt="ZeroLoader" />
-          <span class="brand-title">ZeroLoader</span>
+    <div class="app-layout">
+      <!-- Slim Left Sidebar: Only 2 Simple Tabs -->
+      <aside class="sidebar">
+        <div class="sidebar-top">
+          <div class="brand">
+            <img class="brand-logo" src="/logo.png" alt="ZeroLoader" />
+            <span class="brand-title">ZeroLoader</span>
+          </div>
+
+          <nav class="nav-list">
+            <button id="nav-install" class="nav-item active">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span>Install</span>
+            </button>
+
+            <button id="nav-account" class="nav-item">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
+                <circle cx="12" cy="7" r="4"></circle>
+              </svg>
+              <span>Account &amp; Device</span>
+            </button>
+          </nav>
         </div>
 
-        <div class="header-controls">
-          <button id="pill-device" class="status-pill pill-muted" title="USB Diagnostics &amp; Devices">
+        <div class="sidebar-bottom">
+          <button id="pill-device" class="status-pill pill-muted sidebar-device-pill" title="View Connected iPhone Details">
             <span class="dot"></span>
             <span id="pill-device-text">Checking USB...</span>
           </button>
 
-          <button id="pill-auth" class="status-pill pill-accent-soft" title="Apple ID Account &amp; Team">
-            <span id="pill-auth-text">Sign In</span>
-          </button>
-
-          <label class="relay-switch" title="Private Wi-Fi Relay (0.0.0.0:6969)">
-            <input id="toggle-relay" type="checkbox" />
-            <span class="switch-track"><span class="switch-thumb"></span></span>
-            <span class="relay-label">Wi-Fi Relay</span>
-          </label>
-
-          <button id="btn-settings" class="icon-btn" title="Settings &amp; Feed URL">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <button id="btn-settings" class="nav-item nav-settings">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="12" cy="12" r="3"></circle>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.41 1H21a2 2 0 1 1 0 4h-.09c-.64 0-1.15.4-1.51 1z"></path>
             </svg>
+            <span>Settings</span>
           </button>
         </div>
-      </header>
+      </aside>
 
-      <!-- Subtle Toast / Status Strip -->
-      <div id="toast-bar" class="toast hidden"></div>
+      <!-- Main Column -->
+      <div class="main-column">
+        <!-- Toast Strip -->
+        <div id="toast-bar" class="toast hidden"></div>
 
-      <!-- Simplified 2-Card Center Workspace -->
-      <main class="workspace">
-        <!-- Hero Card: One-Click Install ZeroStore -->
-        <section class="glass-card hero-card">
-          <div class="hero-copy">
-            <h2>ZeroStore On-Device</h2>
-            <p>One click installs ZeroStore, pairs wirelessly &amp; auto-syncs login.</p>
+        <!-- VIEW 1: Guided 1 -> 2 -> 3 Install Screen -->
+        <main id="view-install" class="workspace">
+          <div class="page-head">
+            <h1>Install Apps to Your iPhone</h1>
+            <p>3 simple steps — connect your iPhone, sign in, and install in one click.</p>
           </div>
-          <button id="btn-install-zerostore" class="btn-gradient">Install ZeroStore</button>
-        </section>
 
-        <!-- Clean Drop Zone & Active Sideload Card -->
-        <section id="drop-zone" class="drop-card">
-          <div id="drop-empty" class="drop-empty">
-            <div class="upload-icon">
-              <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                <polyline points="17 8 12 3 7 8"></polyline>
-                <line x1="12" y1="3" x2="12" y2="15"></line>
-              </svg>
+          <!-- Step 1 & Step 2 Strip -->
+          <div class="step-pair">
+            <div class="step-card">
+              <div class="step-top">
+                <span class="step-num">1. iPhone</span>
+                <span id="install-device-badge" class="mini-pill">Checking...</span>
+              </div>
+              <div class="step-main-row">
+                <strong id="install-device-name">Plug in iPhone via USB</strong>
+                <button id="btn-quick-refresh-usb" class="btn-ghost-sm">Refresh</button>
+              </div>
             </div>
-            <p class="drop-title">Drop any <code>.ipa</code> or <code>.dylib</code> tweak here</p>
-            <button id="btn-browse-file" class="btn-glass">Browse File</button>
+
+            <div class="step-card">
+              <div class="step-top">
+                <span class="step-num">2. Apple ID</span>
+                <span id="pill-auth" class="status-pill pill-accent-soft"><span id="pill-auth-text">Sign In</span></span>
+              </div>
+              <div class="step-main-row">
+                <strong id="install-auth-email">Not signed in yet</strong>
+                <button id="btn-inline-auth" class="btn-glass-sm">Sign In</button>
+              </div>
+            </div>
           </div>
 
-          <div id="drop-loaded" class="drop-loaded hidden">
-            <div class="loaded-header">
-              <div>
-                <div class="loaded-title-row">
-                  <strong id="loaded-app-name">App.ipa</strong>
-                  <span id="loaded-app-version" class="mini-pill">v1.0</span>
+          <!-- Step 3a: Primary Hero CTA -->
+          <section class="glass-card hero-card">
+            <div class="hero-copy">
+              <span class="step-num">3. Recommended</span>
+              <h2>Install ZeroStore On-Device</h2>
+              <p>Installs ZeroStore, pairs wirelessly, and syncs your login in one click.</p>
+            </div>
+            <button id="btn-install-zerostore" class="btn-gradient">One-Click Install</button>
+          </section>
+
+          <!-- Step 3b: Minimal IPA Drop Card -->
+          <section id="drop-zone" class="drop-card">
+            <div id="drop-empty" class="drop-empty">
+              <div class="upload-icon">
+                <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+              </div>
+              <p class="drop-title">Or drop any <code>.ipa</code> file here to install directly</p>
+              <button id="btn-browse-file" class="btn-glass">Browse .ipa</button>
+            </div>
+
+            <div id="drop-loaded" class="drop-loaded hidden">
+              <div class="loaded-header">
+                <div>
+                  <div class="loaded-title-row">
+                    <strong id="loaded-app-name">App.ipa</strong>
+                    <span id="loaded-app-version" class="mini-pill">v1.0</span>
+                  </div>
+                  <div id="loaded-original-id" class="mono muted">com.example.app</div>
                 </div>
-                <div id="loaded-original-id" class="mono muted">com.example.app</div>
+                <div class="row-gap">
+                  <button id="btn-clear-ipa" class="btn-ghost-sm">Change</button>
+                  <button id="btn-sign-install" class="btn-gradient-sm">Sign &amp; Install</button>
+                </div>
               </div>
-              <button id="btn-clear-ipa" class="btn-ghost-sm">Change</button>
+
+              <details class="advanced-fold">
+                <summary>Optional: Tweaks, Custom Name &amp; Bundle ID</summary>
+                <div class="advanced-body">
+                  <div class="compact-fields">
+                    <div>
+                      <label class="field-label">Custom Bundle ID</label>
+                      <input id="input-bundle-id" class="field-input" type="text" placeholder="Keep original Bundle ID" />
+                    </div>
+                    <div>
+                      <label class="field-label">Display Name</label>
+                      <input id="input-display-name" class="field-input" type="text" placeholder="Keep original name" />
+                    </div>
+                  </div>
+                  <div class="tweaks-bar">
+                    <div id="tweak-chips" class="chips-row"></div>
+                    <button id="btn-add-tweak" class="btn-glass-sm">+ Add .dylib / .deb Tweak</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </section>
+        </main>
+
+        <!-- VIEW 2: Account & Device Management -->
+        <main id="view-account" class="workspace hidden">
+          <div class="page-head">
+            <h1>Account, Device &amp; Wireless Refresh</h1>
+            <p>Manage your Apple Developer Team, 365-day certificates, and Wi-Fi relay.</p>
+          </div>
+
+          <div class="drawer-grid">
+            <div class="drawer-col">
+              <div class="subcard">
+                <div class="subcard-head">
+                  <strong>Apple Account &amp; Team</strong>
+                  <button id="btn-account-signin" class="btn-glass-sm">Sign In / Switch</button>
+                </div>
+                <p id="account-status-copy" class="muted">Sign in to load your developer teams.</p>
+                <div id="team-picker-wrap" class="hidden">
+                  <label class="field-label">Active Team</label>
+                  <select id="team-select" class="field-input"></select>
+                </div>
+              </div>
+
+              <div class="subcard">
+                <div class="subcard-head">
+                  <strong>Connected iOS Device</strong>
+                  <button id="btn-refresh-usb" class="btn-ghost-sm">Refresh</button>
+                </div>
+                <p id="diag-summary" class="mono muted"></p>
+                <select id="device-select" class="field-input"></select>
+                <div class="row-gap">
+                  <span id="dev-mode-badge" class="mini-pill">Developer Mode: Checking</span>
+                  <button id="btn-reveal-devmode" class="btn-glass-sm">Reveal Dev Mode</button>
+                </div>
+              </div>
+
+              <div class="subcard">
+                <div class="subcard-head">
+                  <strong>Wireless Refresh Relay</strong>
+                  <span id="relay-badge" class="mini-pill">Stopped</span>
+                </div>
+                <label class="toggle-card">
+                  <input id="toggle-relay" type="checkbox" />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span class="toggle-copy">
+                    <strong>Enable Home Wi-Fi Refresh Relay</strong>
+                    <small id="relay-url-display">Lets ZeroStore on iPhone renew 7-day apps over your Wi-Fi</small>
+                  </span>
+                </label>
+              </div>
             </div>
 
-            <div class="compact-fields">
-              <div>
-                <label class="field-label">Bundle ID (Extensions &amp; Watch Auto-Rewritten)</label>
-                <input id="input-bundle-id" class="field-input" type="text" placeholder="Keep original Bundle ID" />
+            <div class="drawer-col">
+              <div class="subcard">
+                <div class="subcard-head">
+                  <strong>Saved 365-Day Certificates</strong>
+                  <button id="btn-refresh-portal" class="btn-ghost-sm">Reload</button>
+                </div>
+                <div id="certs-list" class="clean-list"></div>
               </div>
-              <div>
-                <label class="field-label">Display Name (optional)</label>
-                <input id="input-display-name" class="field-input" type="text" placeholder="Keep original name" />
-              </div>
-            </div>
 
-            <div class="tweaks-bar">
-              <div id="tweak-chips" class="chips-row"></div>
-              <div class="tweak-actions">
-                <button id="btn-add-tweak" class="btn-glass-sm">+ Add Tweak</button>
-                <button id="btn-sign-install" class="btn-gradient-sm">Sign &amp; Install</button>
+              <div class="subcard">
+                <div class="subcard-head">
+                  <strong>Registered App IDs (10/Week Limit)</strong>
+                  <span id="appid-count" class="mini-pill">0</span>
+                </div>
+                <div id="appids-list" class="clean-list"></div>
               </div>
             </div>
           </div>
-        </section>
-      </main>
+        </main>
 
-      <!-- Slim Bottom Footer + Gradient Progress Line -->
-      <footer class="footer-bar">
-        <div class="progress-track">
-          <div id="global-progress-fill" class="progress-fill" style="width: 100%"></div>
-        </div>
-        <div class="footer-inner">
-          <span id="footer-status" class="footer-status">Ready &bull; 365-Day Cert Active</span>
-          <button id="btn-apps-certs" class="btn-footer">Apps &amp; Certs &#x2303;</button>
-        </div>
-      </footer>
+        <!-- Slim Footer Progress Bar -->
+        <footer class="footer-bar">
+          <div class="progress-track">
+            <div id="global-progress-fill" class="progress-fill" style="width: 100%"></div>
+          </div>
+          <div class="footer-inner">
+            <span id="footer-status" class="footer-status">Ready • Guided Install Mode</span>
+          </div>
+        </footer>
+      </div>
     </div>
 
-    <!-- MODAL 1: Apple ID Login, Save Credentials & Team -->
+    <!-- MODAL 1: Apple ID Login -->
     <div id="modal-auth" class="modal-backdrop hidden">
       <div class="modal-glass">
         <div class="modal-head">
           <div>
             <h3>Sign In with Apple ID</h3>
-            <span id="adi-cluster-pill" class="mini-pill pill-ok">Windows ADI Cluster: Ready</span>
+            <span id="adi-cluster-pill" class="mini-pill pill-ok">Apple Login Service: Ready</span>
           </div>
           <button class="modal-close" data-close="modal-auth">&times;</button>
         </div>
 
-        <label class="field-label">Apple ID</label>
+        <label class="field-label">Apple ID Email</label>
         <input id="auth-email" class="field-input" type="email" placeholder="user@icloud.com" />
 
         <label class="field-label">Password</label>
@@ -136,34 +255,29 @@
           <input id="toggle-save-creds" type="checkbox" checked />
           <span class="switch-track"><span class="switch-thumb"></span></span>
           <span class="toggle-copy">
-            <strong>Remember &amp; Save Credentials in Keychain</strong>
-            <small>Syncs isolated adi.pb &amp; 365-Day Cert for one-tap refresh</small>
+            <strong>Save Credentials in Keychain</strong>
+            <small>Keeps your 365-day signing cert ready for 1-click installs</small>
           </span>
         </label>
 
-        <div id="team-picker-wrap" class="hidden">
-          <label class="field-label">Developer Team</label>
-          <select id="team-select" class="field-input"></select>
-        </div>
-
         <div class="modal-actions">
           <button id="btn-auth-signin" class="btn-gradient">Sign In</button>
-          <button id="btn-auth-repair" class="btn-glass">Repair Session</button>
+          <button id="btn-auth-repair" class="btn-glass">Reset Login</button>
         </div>
       </div>
     </div>
 
-    <!-- MODAL 2: Apple 2FA Verification (Trusted Device / SMS) -->
+    <!-- MODAL 2: Apple 2FA Verification -->
     <div id="modal-2fa" class="modal-backdrop hidden">
       <div class="modal-glass modal-compact">
         <div class="modal-head">
-          <h3>Apple 2FA Verification</h3>
+          <h3>Enter 6-Digit Apple 2FA Code</h3>
           <button class="modal-close" data-close="modal-2fa">&times;</button>
         </div>
 
         <div class="segmented-row">
           <button id="seg-trusted" class="seg-btn active">Trusted Device</button>
-          <button id="seg-sms" class="seg-btn">SMS Verification</button>
+          <button id="seg-sms" class="seg-btn">SMS Code</button>
         </div>
 
         <div id="sms-phone-row" class="sms-row hidden">
@@ -180,64 +294,11 @@
           <input class="otp-box" type="text" inputmode="numeric" maxlength="1" />
         </div>
 
-        <button id="btn-verify-2fa" class="btn-gradient full-width">Verify &amp; Save</button>
+        <button id="btn-verify-2fa" class="btn-gradient full-width">Verify &amp; Continue</button>
       </div>
     </div>
 
-    <!-- MODAL 3: Device, Apps & Certs & Private Wi-Fi Relay Drawer -->
-    <div id="modal-drawer" class="modal-backdrop hidden">
-      <div class="modal-glass modal-wide">
-        <div class="modal-head">
-          <h3>Device, Wi-Fi Relay &amp; Certs</h3>
-          <button class="modal-close" data-close="modal-drawer">&times;</button>
-        </div>
-
-        <div class="drawer-grid">
-          <div class="drawer-col">
-            <div class="subcard">
-              <div class="subcard-head">
-                <strong>Connected iOS Device</strong>
-                <button id="btn-refresh-usb" class="btn-ghost-sm">Refresh</button>
-              </div>
-              <p id="diag-summary" class="mono muted"></p>
-              <select id="device-select" class="field-input"></select>
-              <div class="row-gap">
-                <span id="dev-mode-badge" class="mini-pill">Developer Mode: Checking</span>
-                <button id="btn-reveal-devmode" class="btn-glass-sm">Reveal Dev Mode</button>
-              </div>
-            </div>
-
-            <div class="subcard">
-              <div class="subcard-head">
-                <strong>Private Wi-Fi Relay</strong>
-                <span id="relay-badge" class="mini-pill">Stopped</span>
-              </div>
-              <p id="relay-url-display" class="mono accent-text">Start relay to serve pairing &amp; Anisette over Wi-Fi</p>
-            </div>
-          </div>
-
-          <div class="drawer-col">
-            <div class="subcard">
-              <div class="subcard-head">
-                <strong>Saved 365-Day Certificates</strong>
-                <button id="btn-refresh-portal" class="btn-ghost-sm">Reload</button>
-              </div>
-              <div id="certs-list" class="clean-list"></div>
-            </div>
-
-            <div class="subcard">
-              <div class="subcard-head">
-                <strong>Registered App IDs</strong>
-                <span id="appid-count" class="mini-pill">0</span>
-              </div>
-              <div id="appids-list" class="clean-list"></div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- MODAL 4: Minimal Settings (Source Feed & Local IPA Override) -->
+    <!-- MODAL 3: Settings -->
     <div id="modal-settings" class="modal-backdrop hidden">
       <div class="modal-glass modal-compact">
         <div class="modal-head">
@@ -245,7 +306,7 @@
           <button class="modal-close" data-close="modal-settings">&times;</button>
         </div>
 
-        <label class="field-label">ZeroStore Repo Feed (source.json)</label>
+        <label class="field-label">ZeroStore Release Feed (source.json)</label>
         <input id="setting-source-url" class="field-input" type="url" placeholder="https://vyxiro.github.io/ZeroStore/source.json" />
 
         <label class="field-label">Optional Local ZeroStore.ipa Override</label>
@@ -254,7 +315,7 @@
           <button id="btn-pick-local-zerostore" class="btn-glass-sm">Browse</button>
         </div>
 
-        <label class="field-label">Anisette V3 Cluster Health</label>
+        <label class="field-label">Signing Server Health</label>
         <div id="anisette-health-list" class="clean-list"></div>
 
         <button id="btn-save-settings" class="btn-gradient full-width">Done</button>

@@ -9,6 +9,7 @@ struct SignerView: View {
     @State private var customBundleID = ""
     @State private var customDisplayName = ""
     @State private var tweakURLs: [URL] = []
+    @State private var showAdvanced = false
 
     @State private var showIPAPicker = false
     @State private var showTweakPicker = false
@@ -27,48 +28,66 @@ struct SignerView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("IPA Package") {
-                    if let ipa = selectedIPA {
-                        LabeledContent("Selected IPA", value: ipa.lastPathComponent)
-                    } else {
-                        Text("Pick an .ipa file from Files or share one directly into ZeroStore.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    ipaPickerCard
 
-                    Button("Choose .ipa File") {
-                        showIPAPicker = true
-                    }
-                }
+                    DisclosureGroup("Optional: Bundle ID, Name & Tweaks", isExpanded: $showAdvanced) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            TextField("Custom Bundle ID (optional)", text: $customBundleID)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .padding(12)
+                                .background(Color.white.opacity(0.06))
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
 
-                Section("Customization (Optional)") {
-                    TextField("Custom Bundle ID (avoids collisions)", text: $customBundleID)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("Custom Display Name", text: $customDisplayName)
-                }
+                            TextField("Custom App Name (optional)", text: $customDisplayName)
+                                .padding(12)
+                                .background(Color.white.opacity(0.06))
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
 
-                Section("Tweak Injection (.dylib / .deb)") {
-                    if tweakURLs.isEmpty {
-                        Text("No tweaks attached")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(tweakURLs, id: \.self) { url in
-                            Label(url.lastPathComponent, systemImage: "puzzlepiece.extension")
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("Tweaks (.dylib / .deb)")
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    Button("+ Add Tweak") {
+                                        showTweakPicker = true
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.purple)
+                                }
+
+                                if tweakURLs.isEmpty {
+                                    Text("None attached")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    ForEach(tweakURLs, id: \.self) { url in
+                                        HStack {
+                                            Label(url.lastPathComponent, systemImage: "puzzlepiece.extension")
+                                                .font(.caption)
+                                            Spacer()
+                                            Button {
+                                                tweakURLs.removeAll { $0 == url }
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .padding(8)
+                                        .background(Color.white.opacity(0.05))
+                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    }
+                                }
+                            }
                         }
-                        .onDelete { offsets in
-                            tweakURLs.remove(atOffsets: offsets)
-                        }
+                        .padding(.top, 10)
                     }
+                    .padding(14)
+                    .background(Color.white.opacity(0.05))
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                    Button("Add .dylib or .deb Tweak") {
-                        showTweakPicker = true
-                    }
-                }
-
-                Section {
                     Button {
                         guard let ipa = selectedIPA else { return }
                         Task {
@@ -81,38 +100,48 @@ struct SignerView: View {
                         }
                     } label: {
                         if service.isBusy {
-                            HStack {
+                            HStack(spacing: 8) {
                                 ProgressView()
                                 Text(service.progressStage)
                             }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
                         } else {
-                            Label("Sign & Install via Loopback", systemImage: "hammer.fill")
+                            Label("Sign & Install App", systemImage: "hammer.fill")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(.purple)
                     .disabled(selectedIPA == nil || service.isBusy || !service.isAuthenticated)
-                }
 
-                if service.isBusy && service.progressPercent > 0 {
-                    Section("Progress") {
+                    if !service.isAuthenticated {
+                        Text("Sign in with your Apple ID in Account before signing apps.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    if service.isBusy && service.progressPercent > 0 {
                         ProgressView(value: service.progressPercent) {
                             Text("\(Int(service.progressPercent * 100))% — \(service.progressStage)")
+                                .font(.caption)
                         }
+                        .tint(.purple)
                     }
-                }
 
-                if let msg = service.statusMessage {
-                    Section("Status") {
-                        Text(msg).foregroundStyle(.green)
+                    if let msg = service.statusMessage {
+                        Text(msg).font(.footnote).foregroundStyle(.green)
+                    }
+                    if let err = service.errorMessage {
+                        Text(err).font(.footnote).foregroundStyle(.red)
                     }
                 }
-                if let err = service.errorMessage {
-                    Section("Error") {
-                        Text(err).foregroundStyle(.red)
-                    }
-                }
+                .padding()
             }
-            .navigationTitle("IPA Signer")
+            .background(Color(red: 0.03, green: 0.04, blue: 0.06))
+            .navigationTitle("Quick Sign")
             .onChange(of: preselectedIPA) { newValue in
                 if let newValue {
                     selectedIPA = newValue
@@ -137,5 +166,45 @@ struct SignerView: View {
                 }
             }
         }
+    }
+
+    private var ipaPickerCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: selectedIPA == nil ? "arrow.up.doc.fill" : "checkmark.seal.fill")
+                .font(.system(size: 34))
+                .foregroundStyle(.purple)
+
+            if let ipa = selectedIPA {
+                Text(ipa.lastPathComponent)
+                    .font(.headline)
+                    .lineLimit(1)
+                Button("Choose Different .ipa") {
+                    showIPAPicker = true
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.purple)
+            } else {
+                Text("Select any .ipa to sign & install")
+                    .font(.headline)
+                Text("Or pick an app from the Store tab with 1 tap.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Browse .ipa File") {
+                    showIPAPicker = true
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.purple)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 26)
+        .padding(.horizontal, 16)
+        .background(Color.white.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [6]))
+                .foregroundStyle(Color.purple.opacity(0.45))
+        )
     }
 }

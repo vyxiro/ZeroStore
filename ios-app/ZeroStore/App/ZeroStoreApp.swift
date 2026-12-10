@@ -14,25 +14,25 @@ struct ZeroStoreApp: App {
             TabView(selection: $selectedTab) {
                 LibraryView()
                     .tabItem {
-                        Label("Library", systemImage: "square.stack.3d.up.fill")
+                        Label("My Apps", systemImage: "square.stack.3d.up.fill")
                     }
                     .tag(ZeroStoreTab.library)
 
                 SourcesView(pendingExternalIPA: $pendingExternalIPA, selectedTab: $selectedTab)
                     .tabItem {
-                        Label("Explore", systemImage: "bag.fill")
+                        Label("Store", systemImage: "bag.fill")
                     }
                     .tag(ZeroStoreTab.sources)
 
                 SignerView(preselectedIPA: $pendingExternalIPA)
                     .tabItem {
-                        Label("Signer", systemImage: "signature")
+                        Label("Signer", systemImage: "wand.and.stars")
                     }
                     .tag(ZeroStoreTab.signer)
 
                 AuthView()
                     .tabItem {
-                        Label("Account", systemImage: "person.badge.key.fill")
+                        Label("Account", systemImage: "person.crop.circle.fill")
                     }
                     .tag(ZeroStoreTab.auth)
 
@@ -42,6 +42,8 @@ struct ZeroStoreApp: App {
                     }
                     .tag(ZeroStoreTab.setup)
             }
+            .tint(.purple)
+            .preferredColorScheme(.dark)
             .environmentObject(service)
             .task {
                 registerBackgroundRefresh()

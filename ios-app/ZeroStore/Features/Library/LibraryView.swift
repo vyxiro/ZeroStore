@@ -5,78 +5,61 @@ struct LibraryView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                if service.isBusy && service.progressPercent > 0 {
-                    Section("Active Operation") {
-                        ProgressView(value: service.progressPercent) {
-                            Text(service.progressStage)
-                                .font(.subheadline)
-                        }
-                    }
-                }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    statusHeaderCard
 
-                Section("Sideloaded Apps") {
-                    if service.installedApps.isEmpty {
-                        VStack(spacing: 8) {
-                            Image(systemName: "square.stack.3d.up")
-                                .font(.largeTitle)
+                    if service.isBusy && service.progressPercent > 0 {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: service.progressPercent)
+                                .tint(.purple)
+                            Text(service.progressStage)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Text("No Apps Loaded")
-                                .font(.headline)
-                            Text("Connect the loopback tunnel in Setup and tap Refresh List, or sign an IPA in the Signer tab.")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 20)
-                    } else {
-                        ForEach(service.installedApps, id: \.bundleId) { app in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(app.name)
-                                        .font(.headline)
-                                    Text("\(app.bundleId) • v\(app.version)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if let days = app.daysRemaining {
-                                    Text("\(days)d left")
-                                        .font(.caption.bold())
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(badgeColor(days: days).opacity(0.18))
-                                        .foregroundStyle(badgeColor(days: days))
-                                        .clipShape(Capsule())
-                                }
+                        .padding(14)
+                        .background(Color.white.opacity(0.05))
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("My Apps")
+                                .font(.title3.weight(.bold))
+                            Spacer()
+                            if !service.installedApps.isEmpty {
+                                Text("\(service.installedApps.count) installed")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if service.installedApps.isEmpty {
+                            emptyAppsCard
+                        } else {
+                            ForEach(service.installedApps, id: \.bundleId) { app in
+                                appCard(app)
                             }
                         }
                     }
-                }
 
-                Section("7-Day Auto-Refresh") {
-                    Button {
-                        Task { _ = await service.refreshAllCachedApps() }
-                    } label: {
-                        Label("Refresh All Cached Apps Now", systemImage: "arrow.triangle.2.circlepath")
+                    if let msg = service.statusMessage {
+                        Text(msg)
+                            .font(.footnote)
+                            .foregroundStyle(.green)
                     }
-                    .disabled(service.isBusy || !service.isAuthenticated)
-
-                    Text("Tip: In Apple Shortcuts, create a Personal Automation ('When Charger Is Connected' -> 'Refresh All Sideloaded Apps') for zero-effort daily 7-day renewals.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
-                if let err = service.errorMessage {
-                    Section("Error") {
-                        Text(err).foregroundStyle(.red)
+                    if let err = service.errorMessage {
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
                     }
                 }
+                .padding()
             }
+            .background(Color(red: 0.03, green: 0.04, blue: 0.06))
             .navigationTitle("ZeroStore")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         Task { await service.refreshInstalledAppsList() }
                     } label: {
@@ -86,6 +69,120 @@ struct LibraryView: View {
                 }
             }
         }
+    }
+
+    private var statusHeaderCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label(
+                    service.tunnelConnected ? "Loopback Tunnel Active" : "Loopback Disconnected",
+                    systemImage: service.tunnelConnected ? "checkmark.shield.fill" : "shield.slash"
+                )
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background((service.tunnelConnected ? Color.green : Color.orange).opacity(0.16))
+                .foregroundStyle(service.tunnelConnected ? .green : .orange)
+                .clipShape(Capsule())
+
+                Spacer()
+
+                Text(service.isAuthenticated ? "Signed In" : "Sign In Needed")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(service.isAuthenticated ? .green : .secondary)
+            }
+
+            Button {
+                Task { _ = await service.refreshAllCachedApps() }
+            } label: {
+                Label("Refresh All 7-Day Apps", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.purple)
+            .disabled(service.isBusy || !service.isAuthenticated)
+
+            Text("Shortcuts tip: trigger 'Refresh All Sideloaded Apps' automatically when charging.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .background(
+            LinearGradient(
+                colors: [Color.purple.opacity(0.18), Color.white.opacity(0.05)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color.purple.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private var emptyAppsCard: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "square.stack.3d.up")
+                .font(.largeTitle)
+                .foregroundStyle(.purple)
+            Text("No Apps Loaded")
+                .font(.headline)
+            Text("Browse the Store tab to search & install IPAs from repos, or sign an IPA in Signer.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+        .padding(.horizontal, 16)
+        .background(Color.white.opacity(0.04))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private func appCard(_ app: InstalledAppInfo) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                LinearGradient(
+                    colors: [.purple.opacity(0.75), .indigo.opacity(0.75)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                Text(String(app.name.prefix(1)).uppercased())
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 48, height: 48)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(app.name)
+                    .font(.headline)
+                Text("\(app.bundleId) • v\(app.version)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if let days = app.daysRemaining {
+                Text("\(days)d left")
+                    .font(.caption.bold())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(badgeColor(days: days).opacity(0.18))
+                    .foregroundStyle(badgeColor(days: days))
+                    .clipShape(Capsule())
+            }
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.white.opacity(0.07), lineWidth: 1)
+        )
     }
 
     private func badgeColor(days: Int64) -> Color {

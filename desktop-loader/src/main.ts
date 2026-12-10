@@ -137,6 +137,20 @@ document.querySelectorAll<HTMLElement>("[data-close]").forEach((btn) => {
   btn.addEventListener("click", () => closeModal(btn.dataset.close!));
 });
 
+function switchTab(tab: "install" | "account") {
+  el("view-install").classList.toggle("hidden", tab !== "install");
+  el("view-account").classList.toggle("hidden", tab !== "account");
+  el("nav-install").classList.toggle("active", tab === "install");
+  el("nav-account").classList.toggle("active", tab === "account");
+  if (tab === "account") {
+    refreshDevices();
+    refreshPortalDrawer();
+  }
+}
+
+el("nav-install").addEventListener("click", () => switchTab("install"));
+el("nav-account").addEventListener("click", () => switchTab("account"));
+
 // USB & Device Discovery
 async function refreshDevices() {
   try {
@@ -147,10 +161,15 @@ async function refreshDevices() {
 
     const pill = el("pill-device");
     const pillText = el("pill-device-text");
+    const inlineName = el("install-device-name");
+    const inlineBadge = el("install-device-badge");
 
     if (!diag.usbmuxd.reachable) {
-      pill.className = "status-pill pill-warn";
-      pillText.textContent = "usbmuxd Offline";
+      pill.className = "status-pill pill-warn sidebar-device-pill";
+      pillText.textContent = "USB Driver Offline";
+      inlineName.textContent = "Start Apple Mobile Device Service";
+      inlineBadge.textContent = "Offline";
+      inlineBadge.className = "mini-pill pill-warn";
       el<HTMLSelectElement>("device-select").innerHTML = "";
       el("dev-mode-badge").textContent = "Start Apple Mobile Device Service / usbmuxd";
       return;
@@ -162,8 +181,11 @@ async function refreshDevices() {
 
     if (devices.length === 0) {
       selectedUdid = null;
-      pill.className = "status-pill pill-warn";
+      pill.className = "status-pill pill-warn sidebar-device-pill";
       pillText.textContent = "No iPhone";
+      inlineName.textContent = "Plug in iPhone via USB & tap Trust";
+      inlineBadge.textContent = "Waiting";
+      inlineBadge.className = "mini-pill pill-warn";
       el("dev-mode-badge").textContent = "Connect iPhone & Tap Trust";
       return;
     }
@@ -178,8 +200,11 @@ async function refreshDevices() {
     const current = devices.find((d) => d.udid === selectedUdid) ?? devices[0];
     selectedUdid = current.udid;
     sel.value = current.udid;
-    pill.className = "status-pill pill-ok";
-    pillText.textContent = `${current.device_name} • ${current.connection_type} Ready`;
+    pill.className = "status-pill pill-ok sidebar-device-pill";
+    pillText.textContent = `${current.device_name} • Ready`;
+    inlineName.textContent = `${current.device_name} (iOS ${current.ios_version})`;
+    inlineBadge.textContent = "Connected";
+    inlineBadge.className = "mini-pill pill-ok";
     el("dev-mode-badge").textContent =
       current.developer_mode_enabled === true
         ? "Developer Mode ON"
@@ -196,26 +221,45 @@ el<HTMLSelectElement>("device-select").addEventListener("change", (e) => {
   refreshDevices();
 });
 
+function syncAuthDisplay(email: string | null, signedIn: boolean) {
+  const pill = el("pill-auth");
+  const pillText = el("pill-auth-text");
+  const inlineEmail = el("install-auth-email");
+  const inlineBtn = el("btn-inline-auth");
+  const accountCopy = el("account-status-copy");
+
+  if (email && signedIn) {
+    el<HTMLInputElement>("auth-email").value = email;
+    pill.className = "status-pill pill-ok";
+    pillText.textContent = "Ready";
+    inlineEmail.textContent = email;
+    inlineBtn.textContent = "Switch";
+    accountCopy.textContent = `Signed in as ${email}`;
+  } else if (email) {
+    el<HTMLInputElement>("auth-email").value = email;
+    pill.className = "status-pill pill-warn";
+    pillText.textContent = "Sign In Needed";
+    inlineEmail.textContent = email;
+    inlineBtn.textContent = "Sign In";
+    accountCopy.textContent = `${email} requires re-authentication`;
+  } else {
+    pill.className = "status-pill pill-accent-soft";
+    pillText.textContent = "Sign In";
+    inlineEmail.textContent = "Not signed in yet";
+    inlineBtn.textContent = "Sign In";
+    accountCopy.textContent = "Sign in to load your developer teams.";
+  }
+}
+
 // Auth, Keychain Credentials & Teams
 async function refreshAuthAndCluster() {
   try {
     const auth = await invoke<{ active_apple_id: string | null; has_valid_session: boolean }>("get_auth_state");
     activeAppleId = auth.active_apple_id;
     hasValidSession = auth.has_valid_session;
-    const pill = el("pill-auth");
-    const pillText = el("pill-auth-text");
+    syncAuthDisplay(auth.active_apple_id, auth.has_valid_session);
     if (auth.active_apple_id && auth.has_valid_session) {
-      el<HTMLInputElement>("auth-email").value = auth.active_apple_id;
-      pill.className = "status-pill pill-ok";
-      pillText.textContent = "Apple ID Signed In";
       await loadTeams();
-    } else if (auth.active_apple_id) {
-      el<HTMLInputElement>("auth-email").value = auth.active_apple_id;
-      pill.className = "status-pill pill-warn";
-      pillText.textContent = "Sign In Needed";
-    } else {
-      pill.className = "status-pill pill-accent-soft";
-      pillText.textContent = "Sign In";
     }
 
     const nodes = await invoke<AnisetteNodeStatus[]>("refresh_anisette_health");
@@ -346,12 +390,11 @@ el("btn-auth-signin").addEventListener("click", async () => {
       setFooter("Enter 6-digit Apple 2FA verification code", 50);
     } else {
       hasValidSession = res.available_apps.includes("com.apple.gs.xcode.auth");
-      el("pill-auth").className = hasValidSession ? "status-pill pill-ok" : "status-pill pill-warn";
-      el("pill-auth-text").textContent = hasValidSession ? "Apple ID Signed In" : "Sign In Needed";
+      syncAuthDisplay(res.apple_id, hasValidSession);
       closeModal("modal-auth");
       await loadTeams();
-      notify(`Signed in via ${res.active_anisette_node} • Keychain & 365-Day Cert Ready`);
-      setFooter("Ready • 365-Day Cert Active", 100);
+      notify(`Signed in via ${res.active_anisette_node} • 365-Day Cert Ready`);
+      setFooter("Ready • Signed In & Guided Install Active", 100);
     }
   } catch (err) {
     notify(String(err), true);
@@ -382,11 +425,10 @@ el("btn-verify-2fa").addEventListener("click", async () => {
     activeAppleId = res.apple_id;
     hasValidSession = res.available_apps.includes("com.apple.gs.xcode.auth");
     closeModal("modal-2fa");
-    el("pill-auth").className = hasValidSession ? "status-pill pill-ok" : "status-pill pill-warn";
-    el("pill-auth-text").textContent = hasValidSession ? "Apple ID Signed In" : "Sign In Needed";
+    syncAuthDisplay(res.apple_id, hasValidSession);
     await loadTeams();
-    notify(`2FA Verified • Credentials & adi.pb saved in Keychain`);
-    setFooter("Ready • 365-Day Cert Active", 100);
+    notify(`2FA Verified • Credentials & Cert saved in Keychain`);
+    setFooter("Ready • Signed In & Guided Install Active", 100);
   } catch (err) {
     notify(String(err), true);
   }
@@ -397,9 +439,8 @@ el("btn-auth-repair").addEventListener("click", async () => {
   try {
     const ok = await invoke<boolean>("repair_session", { appleId: activeAppleId });
     hasValidSession = false;
-    el("pill-auth").className = "status-pill pill-warn";
-    el("pill-auth-text").textContent = "Sign In Needed";
-    notify(`Session repaired cleanly (adi.pb preserved: ${ok}). Enter password & Sign In again.`);
+    syncAuthDisplay(activeAppleId, false);
+    notify(`Login reset cleanly (device identity preserved: ${ok}). Enter password & Sign In again.`);
   } catch (err) {
     notify(String(err), true);
   }
@@ -412,7 +453,7 @@ el("btn-install-zerostore").addEventListener("click", async () => {
     return notify("Enter your Apple ID password and click Sign In first.", true);
   }
   if (!selectedUdid) {
-    openModal("modal-drawer");
+    switchTab("account");
     return notify("Connect your iPhone via USB and tap Trust.", true);
   }
 
@@ -508,7 +549,7 @@ el("btn-sign-install").addEventListener("click", async () => {
     return notify("Enter your Apple ID password and click Sign In first.", true);
   }
   if (!selectedUdid) {
-    openModal("modal-drawer");
+    switchTab("account");
     return notify("Connect your iPhone via USB first.", true);
   }
   if (!currentIpaPath) return;
@@ -629,20 +670,14 @@ el<HTMLInputElement>("toggle-relay").addEventListener("change", async (e) => {
   }
 });
 
-// Header triggers & drawer actions
-el("pill-device").addEventListener("click", () => {
-  refreshDevices();
-  refreshPortalDrawer();
-  openModal("modal-drawer");
-});
+// Navigation, Quick Step Actions & Account Controls
+el("pill-device").addEventListener("click", () => switchTab("account"));
 el("pill-auth").addEventListener("click", () => openModal("modal-auth"));
+el("btn-inline-auth").addEventListener("click", () => openModal("modal-auth"));
+el("btn-account-signin").addEventListener("click", () => openModal("modal-auth"));
+el("btn-quick-refresh-usb").addEventListener("click", refreshDevices);
 el("btn-settings").addEventListener("click", () => openModal("modal-settings"));
 el("btn-save-settings").addEventListener("click", () => closeModal("modal-settings"));
-el("btn-apps-certs").addEventListener("click", () => {
-  refreshDevices();
-  refreshPortalDrawer();
-  openModal("modal-drawer");
-});
 el("btn-refresh-usb").addEventListener("click", refreshDevices);
 el("btn-refresh-portal").addEventListener("click", refreshPortalDrawer);
 el("btn-reveal-devmode").addEventListener("click", async () => {
