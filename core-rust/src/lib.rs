@@ -20,9 +20,13 @@ use auth::keychain::{
 };
 use developer::portal::{
     AppIdRecord, DeveloperPortalClient, DeveloperTeam, DevelopmentCertificateInfo,
-    ProvisioningBundle,
+    ExtensionTarget, ProvisioningBundle,
 };
-use developer::signer::{inspect_ipa as signer_inspect_ipa, sign_and_repack_ipa, IpaMetadata, SignConfig};
+use developer::signer::{
+    inspect_ipa as signer_inspect_ipa, inspect_ipa_extensions as signer_inspect_ipa_extensions,
+    sign_and_repack_ipa, sign_and_repack_ipa_with_extensions, IpaMetadata, NestedExtensionInfo,
+    SignConfig,
+};
 use device::installer::{
     inspect_pairing_bytes as installer_inspect_pairing, install_ipa_over_loopback,
     list_installed_apps_with_expiry, pair_wireless_with_pin, query_device_details, DeviceDetails,
@@ -323,12 +327,45 @@ impl ZeroStoreEngine {
             .await
     }
 
+    pub async fn prepare_extension_profiles(
+        &self,
+        apple_id: String,
+        team_id: String,
+        udid: String,
+        device_name: String,
+        extensions: Vec<ExtensionTarget>,
+    ) -> Result<HashMap<String, Vec<u8>>> {
+        self.ensure_xcode_gs_token_if_available(&apple_id).await?;
+        let profiles = self
+            .portal
+            .prepare_extension_profiles(&apple_id, &team_id, &udid, &device_name, &extensions)
+            .await?;
+        Ok(profiles.into_iter().collect())
+    }
+
     pub fn inspect_ipa(&self, ipa_path: String) -> Result<IpaMetadata> {
         signer_inspect_ipa(Path::new(&ipa_path))
     }
 
+    pub fn inspect_ipa_extensions(
+        &self,
+        ipa_path: String,
+        target_root_bundle_id: Option<String>,
+    ) -> Result<Vec<NestedExtensionInfo>> {
+        signer_inspect_ipa_extensions(Path::new(&ipa_path), target_root_bundle_id.as_deref())
+    }
+
     pub fn sign_ipa(&self, config: SignConfig) -> Result<IpaMetadata> {
         sign_and_repack_ipa(&config)
+    }
+
+    pub fn sign_ipa_with_extensions(
+        &self,
+        config: SignConfig,
+        extension_profiles: HashMap<String, Vec<u8>>,
+    ) -> Result<IpaMetadata> {
+        let map = extension_profiles.into_iter().collect();
+        sign_and_repack_ipa_with_extensions(&config, &map)
     }
 
     pub fn inspect_pairing_file(&self, pairing_bytes: Vec<u8>) -> Result<PairingSummary> {

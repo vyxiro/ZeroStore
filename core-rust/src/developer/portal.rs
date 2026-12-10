@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -52,6 +53,12 @@ pub struct DevelopmentCertificate {
     pub serial: String,
     pub team_id: String,
     pub expiry_epoch: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct ExtensionTarget {
+    pub bundle_id: String,
+    pub app_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
@@ -736,6 +743,32 @@ impl DeveloperPortalClient {
             key_pem: cert.key_pem,
             reused_cached_cert: reused,
         })
+    }
+
+    pub async fn prepare_extension_profiles(
+        &self,
+        apple_id: &str,
+        team_id: &str,
+        udid: &str,
+        device_name: &str,
+        extensions: &[ExtensionTarget],
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        if extensions.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.ensure_device_registered(apple_id, team_id, udid, device_name)
+            .await?;
+        let mut profiles = BTreeMap::new();
+        for ext in extensions {
+            let app_id = self
+                .ensure_app_id(apple_id, team_id, &ext.bundle_id, &ext.app_name)
+                .await?;
+            let profile_data = self
+                .download_provisioning_profile(apple_id, team_id, &app_id.app_id_id)
+                .await?;
+            profiles.insert(ext.bundle_id.clone(), profile_data);
+        }
+        Ok(profiles)
     }
 
     async fn post_portal(

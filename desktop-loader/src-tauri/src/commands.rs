@@ -9,7 +9,9 @@ use uuid::Uuid;
 
 use zerostore_core::auth::anisette::AnisetteNodeStatus;
 use zerostore_core::auth::grandslam::AuthResult;
-use zerostore_core::developer::portal::{AppIdRecord, DeveloperTeam, DevelopmentCertificateInfo};
+use zerostore_core::developer::portal::{
+    AppIdRecord, DeveloperTeam, DevelopmentCertificateInfo, ExtensionTarget,
+};
 use zerostore_core::developer::signer::{IpaMetadata, SignConfig};
 use zerostore_core::device::installer::{
     check_usbmuxd_health, ensure_usb_pairing_bundle, install_ipa_over_usbmux,
@@ -222,19 +224,42 @@ pub async fn sideload_ipa(
         25,
         "Preparing provisioning profile & reconciling certificate...",
     );
+    let display_name = custom_display_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&meta.app_name)
+        .to_string();
     let bundle = state
         .engine
         .prepare_signing_bundle(
+            apple_id.clone(),
+            resolved_team.clone(),
+            udid.clone(),
+            dev_name.clone(),
+            target_bundle_id.clone(),
+            display_name,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let ext_targets: Vec<ExtensionTarget> = state
+        .engine
+        .inspect_ipa_extensions(ipa_path.clone(), Some(target_bundle_id.clone()))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ext| ExtensionTarget {
+            bundle_id: ext.bundle_id,
+            app_name: ext.display_name,
+        })
+        .collect();
+    let ext_profiles = state
+        .engine
+        .prepare_extension_profiles(
             apple_id,
             resolved_team.clone(),
             udid.clone(),
             dev_name,
-            target_bundle_id.clone(),
-            custom_display_name
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&meta.app_name)
-                .to_string(),
+            ext_targets,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -248,17 +273,20 @@ pub async fn sideload_ipa(
     );
     let signed_meta = state
         .engine
-        .sign_ipa(SignConfig {
-            input_ipa_path: ipa_path,
-            output_ipa_path: signed_out.to_string_lossy().into_owned(),
-            custom_bundle_id: Some(target_bundle_id),
-            custom_display_name,
-            tweak_paths,
-            mobileprovision_data: bundle.profile_data,
-            cert_pem: bundle.cert_pem,
-            key_pem: bundle.key_pem,
-            team_id: Some(resolved_team),
-        })
+        .sign_ipa_with_extensions(
+            SignConfig {
+                input_ipa_path: ipa_path,
+                output_ipa_path: signed_out.to_string_lossy().into_owned(),
+                custom_bundle_id: Some(target_bundle_id),
+                custom_display_name,
+                tweak_paths,
+                mobileprovision_data: bundle.profile_data,
+                cert_pem: bundle.cert_pem,
+                key_pem: bundle.key_pem,
+                team_id: Some(resolved_team),
+            },
+            ext_profiles,
+        )
         .map_err(|e| e.to_string())?;
 
     let cb: Arc<dyn InstallProgressCallback> = Arc::new(TauriInstallProgress {
@@ -314,29 +342,71 @@ pub async fn bootstrap_zerostore(
         .engine
         .inspect_ipa(ipa_path.to_string_lossy().into_owned())
         .map_err(|e| e.to_string())?;
-    let target_bundle_id = custom_bundle_id
+    let explicit_bundle_id = custom_bundle_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&meta.bundle_id)
-        .to_string();
+        .map(str::to_string);
+    let mut target_bundle_id = explicit_bundle_id
+        .clone()
+        .unwrap_or_else(|| meta.bundle_id.clone());
 
     emit_progress(&app, "bootstrap-progress", 25, "Selecting Personal Free Team & reconciling cert...");
     let resolved_team = resolve_team_id(&state, &apple_id, team_id).await?;
     let dev_name = resolve_device_name(&udid).await;
 
-    let bundle = state
-        .engine
-        .prepare_signing_bundle(
-            apple_id.clone(),
-            resolved_team.clone(),
-            udid.clone(),
-            dev_name,
-            target_bundle_id.clone(),
-            meta.app_name.clone(),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    let ipa_str = ipa_path.to_string_lossy().into_owned();
+    let mut attempt_bundle = async |bid: String| -> Result<_, String> {
+        let b = state
+            .engine
+            .prepare_signing_bundle(
+                apple_id.clone(),
+                resolved_team.clone(),
+                udid.clone(),
+                dev_name.clone(),
+                bid.clone(),
+                meta.app_name.clone(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let exts: Vec<ExtensionTarget> = state
+            .engine
+            .inspect_ipa_extensions(ipa_str.clone(), Some(bid))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|ext| ExtensionTarget {
+                bundle_id: ext.bundle_id,
+                app_name: ext.display_name,
+            })
+            .collect();
+        let ext_profiles = state
+            .engine
+            .prepare_extension_profiles(
+                apple_id.clone(),
+                resolved_team.clone(),
+                udid.clone(),
+                dev_name.clone(),
+                exts,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((b, ext_profiles))
+    };
+
+    let (bundle, ext_profiles) = match attempt_bundle(target_bundle_id.clone()).await {
+        Ok(pair) => pair,
+        Err(err)
+            if explicit_bundle_id.is_none()
+                && (err.contains("9401")
+                    || err.to_ascii_lowercase().contains("not available")
+                    || err.to_ascii_lowercase().contains("identifier")) =>
+        {
+            target_bundle_id = format!("{}.{}", meta.bundle_id, resolved_team.to_ascii_lowercase());
+            attempt_bundle(target_bundle_id.clone())
+                .await?
+        }
+        Err(err) => return Err(err),
+    };
 
     let signed_out = temp_ipa_path("zerostore-bootstrap");
     emit_progress(
@@ -347,17 +417,20 @@ pub async fn bootstrap_zerostore(
     );
     let signed_meta = state
         .engine
-        .sign_ipa(SignConfig {
-            input_ipa_path: ipa_path.to_string_lossy().into_owned(),
-            output_ipa_path: signed_out.to_string_lossy().into_owned(),
-            custom_bundle_id: Some(target_bundle_id.clone()),
-            custom_display_name: None,
-            tweak_paths: vec![],
-            mobileprovision_data: bundle.profile_data,
-            cert_pem: bundle.cert_pem,
-            key_pem: bundle.key_pem,
-            team_id: Some(resolved_team.clone()),
-        })
+        .sign_ipa_with_extensions(
+            SignConfig {
+                input_ipa_path: ipa_str,
+                output_ipa_path: signed_out.to_string_lossy().into_owned(),
+                custom_bundle_id: Some(target_bundle_id.clone()),
+                custom_display_name: None,
+                tweak_paths: vec![],
+                mobileprovision_data: bundle.profile_data,
+                cert_pem: bundle.cert_pem,
+                key_pem: bundle.key_pem,
+                team_id: Some(resolved_team.clone()),
+            },
+            ext_profiles,
+        )
         .map_err(|e| e.to_string())?;
 
     let cb: Arc<dyn InstallProgressCallback> = Arc::new(TauriInstallProgress {

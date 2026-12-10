@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
@@ -23,6 +24,13 @@ pub struct IpaMetadata {
     pub build_version: String,
     pub executable_name: String,
     pub minimum_os_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct NestedExtensionInfo {
+    pub relative_path: String,
+    pub bundle_id: String,
+    pub display_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
@@ -106,9 +114,100 @@ pub fn inspect_ipa(ipa_path: &Path) -> Result<IpaMetadata> {
     })
 }
 
+/// Lists nested `.appex` and Watch `.app` extensions inside an `.ipa`, computing the target
+/// child Bundle IDs if `target_root_bundle_id` rewrites the parent `CFBundleIdentifier`.
+pub fn inspect_ipa_extensions(
+    ipa_path: &Path,
+    target_root_bundle_id: Option<&str>,
+) -> Result<Vec<NestedExtensionInfo>> {
+    let meta = inspect_ipa(ipa_path)?;
+    let file = fs::File::open(ipa_path)?;
+    let mut archive = ZipArchive::new(file).map_err(|e| ZeroStoreError::Signing {
+        message: format!("Failed to open IPA archive: {e}"),
+    })?;
+
+    let main_info_entry = find_main_info_plist_entry(&archive)?;
+    let app_prefix = main_info_entry
+        .strip_suffix("Info.plist")
+        .unwrap_or("Payload/App.app/");
+    let final_root_id = target_root_bundle_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&meta.bundle_id);
+
+    let candidate_names: Vec<String> = archive
+        .file_names()
+        .filter(|name| {
+            name.starts_with(app_prefix)
+                && *name != main_info_entry
+                && name.ends_with("/Info.plist")
+        })
+        .map(str::to_string)
+        .collect();
+
+    let mut extensions = Vec::new();
+    for entry_name in candidate_names {
+        let Some(rel_plist) = entry_name.strip_prefix(app_prefix) else {
+            continue;
+        };
+        let Some(rel_bundle) = rel_plist.strip_suffix("/Info.plist") else {
+            continue;
+        };
+        if !(rel_bundle.starts_with("PlugIns/")
+            || rel_bundle.starts_with("Extensions/")
+            || rel_bundle.starts_with("Watch/"))
+            || !(rel_bundle.ends_with(".appex") || rel_bundle.ends_with(".app"))
+        {
+            continue;
+        }
+
+        let mut bytes = Vec::new();
+        if let Ok(mut entry) = archive.by_name(&entry_name) {
+            let _ = entry.read_to_end(&mut bytes);
+        }
+        let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_reader(Cursor::new(&bytes)) else {
+            continue;
+        };
+        let Some(orig_child_id) = dict.get("CFBundleIdentifier").and_then(|v| v.as_string()) else {
+            continue;
+        };
+        let computed_id = if final_root_id != meta.bundle_id {
+            compute_rewritten_child_bundle_id(
+                orig_child_id,
+                &meta.bundle_id,
+                final_root_id,
+                Path::new(rel_bundle),
+            )
+        } else {
+            orig_child_id.to_string()
+        };
+        let display_name = dict
+            .get("CFBundleDisplayName")
+            .or_else(|| dict.get("CFBundleName"))
+            .and_then(|v| v.as_string())
+            .unwrap_or(&computed_id)
+            .to_string();
+
+        extensions.push(NestedExtensionInfo {
+            relative_path: rel_bundle.to_string(),
+            bundle_id: computed_id,
+            display_name,
+        });
+    }
+
+    Ok(extensions)
+}
+
 /// Unpacks an `.ipa`, rewrites Bundle IDs, injects `.dylib`/`.deb` tweaks into Mach-O binaries,
 /// embeds `.mobileprovision`, signs the bundle with `apple-codesign`, and repacks the signed `.ipa`.
 pub fn sign_and_repack_ipa(cfg: &SignConfig) -> Result<IpaMetadata> {
+    sign_and_repack_ipa_with_extensions(cfg, &BTreeMap::new())
+}
+
+pub fn sign_and_repack_ipa_with_extensions(
+    cfg: &SignConfig,
+    extension_profiles: &BTreeMap<String, Vec<u8>>,
+) -> Result<IpaMetadata> {
     let input_path = Path::new(&cfg.input_ipa_path);
     let output_path = Path::new(&cfg.output_ipa_path);
 
@@ -119,7 +218,7 @@ pub fn sign_and_repack_ipa(cfg: &SignConfig) -> Result<IpaMetadata> {
     }
 
     let work_dir = tempfile_work_dir()?;
-    let result = sign_in_workdir(input_path, output_path, cfg, &work_dir);
+    let result = sign_in_workdir(input_path, output_path, cfg, extension_profiles, &work_dir);
     let _ = fs::remove_dir_all(&work_dir);
     result
 }
@@ -128,6 +227,7 @@ fn sign_in_workdir(
     input_path: &Path,
     output_path: &Path,
     cfg: &SignConfig,
+    extension_profiles: &BTreeMap<String, Vec<u8>>,
     work_dir: &Path,
 ) -> Result<IpaMetadata> {
     extract_zip_safely(input_path, work_dir)?;
@@ -273,6 +373,13 @@ fn sign_in_workdir(
                 message: format!("Failed setting bundle entitlements: {e}"),
             })?;
     }
+
+    embed_extension_profiles_recursive(
+        &app_bundle_dir,
+        &app_bundle_dir,
+        extension_profiles,
+        &mut settings,
+    )?;
 
     let signer = UnifiedSigner::new(settings);
     signer
@@ -559,23 +666,12 @@ fn rewrite_nested_bundle_ids_recursive(
                     if let Some(old_child_id) =
                         dict.get("CFBundleIdentifier").and_then(|v| v.as_string())
                     {
-                        let updated = if let Some(suffix) = old_child_id.strip_prefix(old_root_id) {
-                            format!("{new_root_id}{suffix}")
-                        } else {
-                            let child_stem: String = path
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("extension")
-                                .chars()
-                                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                                .collect();
-                            let safe_stem = if child_stem.is_empty() {
-                                "extension"
-                            } else {
-                                &child_stem
-                            };
-                            format!("{new_root_id}.{safe_stem}")
-                        };
+                        let updated = compute_rewritten_child_bundle_id(
+                            old_child_id,
+                            old_root_id,
+                            new_root_id,
+                            &path,
+                        );
                         dict.insert("CFBundleIdentifier".into(), plist::Value::String(updated));
                     }
 
@@ -625,6 +721,93 @@ fn rewrite_nested_bundle_ids_recursive(
             }
 
             rewrite_nested_bundle_ids_recursive(&path, old_root_id, new_root_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn compute_rewritten_child_bundle_id(
+    old_child_id: &str,
+    old_root_id: &str,
+    new_root_id: &str,
+    child_path: &Path,
+) -> String {
+    if let Some(suffix) = old_child_id.strip_prefix(old_root_id) {
+        format!("{new_root_id}{suffix}")
+    } else {
+        let child_stem: String = child_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("extension")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let safe_stem = if child_stem.is_empty() {
+            "extension"
+        } else {
+            &child_stem
+        };
+        format!("{new_root_id}.{safe_stem}")
+    }
+}
+
+fn embed_extension_profiles_recursive(
+    root_bundle_dir: &Path,
+    current_bundle_dir: &Path,
+    extension_profiles: &BTreeMap<String, Vec<u8>>,
+    settings: &mut SigningSettings,
+) -> Result<()> {
+    for sub in ["PlugIns", "Extensions", "Watch"] {
+        let sub_dir = current_bundle_dir.join(sub);
+        if !sub_dir.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&sub_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+            if ext != "appex" && ext != "app" {
+                continue;
+            }
+
+            if let Ok(rel) = path.strip_prefix(root_bundle_dir) {
+                let rel_unix = rel.to_string_lossy().replace('\\', "/");
+                let child_id = fs::read(path.join("Info.plist"))
+                    .ok()
+                    .and_then(|bytes| plist::Value::from_reader(Cursor::new(&bytes)).ok())
+                    .and_then(|v| v.into_dictionary())
+                    .and_then(|d| {
+                        d.get("CFBundleIdentifier")
+                            .and_then(|s| s.as_string())
+                            .map(str::to_string)
+                    });
+
+                let matched_profile = child_id
+                    .as_deref()
+                    .and_then(|id| extension_profiles.get(id))
+                    .or_else(|| extension_profiles.get(&rel_unix));
+
+                if let Some(profile_bytes) = matched_profile {
+                    fs::write(path.join("embedded.mobileprovision"), profile_bytes)?;
+                    if let Some(child_ent) = extract_entitlements_xml_from_profile(profile_bytes)? {
+                        settings
+                            .set_entitlements_xml(SettingsScope::Path(rel_unix), child_ent)
+                            .map_err(|e| ZeroStoreError::Signing {
+                                message: format!("Failed setting extension entitlements: {e}"),
+                            })?;
+                    }
+                }
+            }
+
+            embed_extension_profiles_recursive(
+                root_bundle_dir,
+                &path,
+                extension_profiles,
+                settings,
+            )?;
         }
     }
     Ok(())
@@ -952,5 +1135,52 @@ mod tests {
             .and_then(|d| d.get("WKAppBundleIdentifier"))
             .and_then(|v| v.as_string());
         assert_eq!(wk_app, Some("dev.zerostore.custom.watchkitapp"));
+    }
+
+    #[test]
+    fn inspects_nested_extensions_and_rewrites_ids() {
+        let tmp = tempfile_work_dir().unwrap();
+        let app_dir = tmp.join("Payload").join("ZeroStore.app");
+        let ext_dir = app_dir.join("PlugIns").join("TunnelExtension.appex");
+        fs::create_dir_all(&ext_dir).unwrap();
+
+        let mut root_plist = plist::Dictionary::new();
+        root_plist.insert("CFBundleIdentifier".into(), plist::Value::String("dev.zerostore.app".into()));
+        root_plist.insert("CFBundleExecutable".into(), plist::Value::String("ZeroStore".into()));
+        root_plist.insert("CFBundleName".into(), plist::Value::String("ZeroStore".into()));
+        plist::Value::Dictionary(root_plist)
+            .to_file_xml(app_dir.join("Info.plist"))
+            .unwrap();
+
+        let mut ext_plist = plist::Dictionary::new();
+        ext_plist.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String("dev.zerostore.app.TunnelExtension".into()),
+        );
+        ext_plist.insert(
+            "CFBundleDisplayName".into(),
+            plist::Value::String("ZeroStore Loopback Tunnel".into()),
+        );
+        plist::Value::Dictionary(ext_plist)
+            .to_file_xml(ext_dir.join("Info.plist"))
+            .unwrap();
+
+        let ipa_path = tmp.join("ZeroStore.ipa");
+        pack_directory_to_zip(&tmp, &ipa_path).unwrap();
+
+        let exts_orig = inspect_ipa_extensions(&ipa_path, None).unwrap();
+        assert_eq!(exts_orig.len(), 1);
+        assert_eq!(exts_orig[0].relative_path, "PlugIns/TunnelExtension.appex");
+        assert_eq!(exts_orig[0].bundle_id, "dev.zerostore.app.TunnelExtension");
+
+        let exts_rewritten =
+            inspect_ipa_extensions(&ipa_path, Some("dev.zerostore.app.m867dgwaj8")).unwrap();
+        assert_eq!(exts_rewritten.len(), 1);
+        assert_eq!(
+            exts_rewritten[0].bundle_id,
+            "dev.zerostore.app.m867dgwaj8.TunnelExtension"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
