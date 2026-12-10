@@ -33,10 +33,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.zerostore.app
         PRODUCT_NAME: ZeroStore
         SWIFT_OBJC_BRIDGING_HEADER: ""
-        HEADER_SEARCH_PATHS:
-          - "$(SRCROOT)/Frameworks/ZeroStoreCore.xcframework/ios-arm64/Headers"
-        SWIFT_INCLUDE_PATHS:
-          - "$(SRCROOT)/Frameworks/ZeroStoreCore.xcframework/ios-arm64/Headers"
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lc++"
