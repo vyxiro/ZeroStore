@@ -60,6 +60,11 @@ APP_PATH="${IOS_DIR}/build/Build/Products/Release-iphoneos/ZeroStore.app"
 test -f "${APP_PATH}/ZeroStore"
 test -f "${APP_PATH}/Info.plist"
 test -d "${APP_PATH}/PlugIns/TunnelExtension.appex"
+test -f "${APP_PATH}/PlugIns/TunnelExtension.appex/Info.plist"
+
+# Fail fast if Xcode ignored our custom Info.plist (e.g., missing NSExtension causes IXErrorDomain Code=17)
+plutil -p "${APP_PATH}/PlugIns/TunnelExtension.appex/Info.plist" | grep -q "NSExtensionPointIdentifier"
+plutil -p "${APP_PATH}/Info.plist" | grep -q "BGTaskSchedulerPermittedIdentifiers"
 
 rm -rf "${DIST_DIR}/Payload"
 mkdir -p "${DIST_DIR}/Payload"

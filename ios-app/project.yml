@@ -13,6 +13,7 @@ settings:
     ENABLE_BITCODE: NO
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
+    GENERATE_INFOPLIST_FILE: NO
 
 targets:
   ZeroStore:
@@ -24,12 +25,12 @@ targets:
           - "**/*.md"
           - "CoreBridge/Generated/*.h"
           - "CoreBridge/Generated/*.modulemap"
-    info:
-      path: ZeroStore/Resources/Info.plist
+          - "Resources/Info.plist"
     entitlements:
       path: ZeroStore/Resources/ZeroStore.entitlements
     settings:
       base:
+        INFOPLIST_FILE: ZeroStore/Resources/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: dev.zerostore.app
         PRODUCT_NAME: ZeroStore
         SWIFT_OBJC_BRIDGING_HEADER: ""
@@ -49,12 +50,14 @@ targets:
     platform: iOS
     sources:
       - path: TunnelExtension
-    info:
-      path: TunnelExtension/Info.plist
+        excludes:
+          - "Info.plist"
     entitlements:
       path: TunnelExtension/TunnelExtension.entitlements
     settings:
       base:
+        INFOPLIST_FILE: TunnelExtension/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
         PRODUCT_BUNDLE_IDENTIFIER: dev.zerostore.app.TunnelExtension
         PRODUCT_NAME: TunnelExtension
         SKIP_INSTALL: YES
