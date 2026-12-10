@@ -45,7 +45,7 @@ targets:
           - "-framework BackgroundTasks"
     dependencies:
       - target: TunnelExtension
-      - xcframework: Frameworks/ZeroStoreCore.xcframework
+      - framework: Frameworks/ZeroStoreCore.xcframework
         embed: false
 
   TunnelExtension:

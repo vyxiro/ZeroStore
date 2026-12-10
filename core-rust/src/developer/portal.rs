@@ -11,7 +11,7 @@ use uuid::Uuid;
 use x509_parser::prelude::*;
 
 use crate::auth::anisette::{build_apple_http_client, AnisetteClient};
-use crate::auth::grandslam::GS_APP_XCODE;
+use crate::auth::grandslam::{looks_like_html, parse_apple_http_or_plist_error, GS_APP_XCODE};
 use crate::auth::keychain::{load_or_create_user_state, save_user_state, KeychainStore};
 use crate::error::{Result, ZeroStoreError};
 
@@ -23,6 +23,19 @@ pub struct DeveloperTeam {
     pub team_id: String,
     pub name: String,
     pub team_type: String,
+    pub status: String,
+    pub is_free_personal: bool,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct DevelopmentCertificateInfo {
+    pub serial_number: String,
+    pub name: String,
+    pub machine_name: String,
+    pub expiration_date: String,
+    pub status_code: i64,
+    pub is_zerostore: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
@@ -73,6 +86,9 @@ impl DeveloperPortalClient {
     }
 
     pub async fn list_teams(&self, apple_id: &str) -> Result<Vec<DeveloperTeam>> {
+        let state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
+        let selected_id = state.selected_team_id.clone();
+
         let resp = self
             .post_portal(apple_id, "listTeams.action", plist::Dictionary::new())
             .await?;
@@ -85,7 +101,7 @@ impl DeveloperPortalClient {
                 message: "No 'teams' array in listTeams response".to_string(),
             })?;
 
-        let mut teams = Vec::new();
+        let mut all_teams = Vec::new();
         for item in teams_arr {
             if let Some(d) = item.as_dictionary() {
                 let team_id = d
@@ -93,6 +109,9 @@ impl DeveloperPortalClient {
                     .and_then(|v| v.as_string())
                     .unwrap_or_default()
                     .to_string();
+                if team_id.is_empty() {
+                    continue;
+                }
                 let name = d
                     .get("name")
                     .and_then(|v| v.as_string())
@@ -103,16 +122,211 @@ impl DeveloperPortalClient {
                     .and_then(|v| v.as_string())
                     .unwrap_or("Individual")
                     .to_string();
-                if !team_id.is_empty() {
-                    teams.push(DeveloperTeam {
-                        team_id,
-                        name,
-                        team_type,
-                    });
+                let status = d
+                    .get("status")
+                    .and_then(|v| v.as_string())
+                    .unwrap_or("active")
+                    .to_string();
+                let has_pending_pla = d
+                    .get("currentTeamMember")
+                    .and_then(|v| v.as_dictionary())
+                    .and_then(|m| m.get("needsLicenseAgreement"))
+                    .and_then(|v| v.as_boolean())
+                    .unwrap_or(false);
+
+                let is_free_personal = team_type.eq_ignore_ascii_case("Individual")
+                    || name.to_ascii_lowercase().contains("personal team")
+                    || d.get("freeProvisioning")
+                        .and_then(|v| v.as_boolean())
+                        .unwrap_or(false);
+                let normalized_status = if has_pending_pla {
+                    "pla_pending".to_string()
+                } else {
+                    status
+                };
+                let selected = selected_id.as_deref() == Some(team_id.as_str());
+
+                all_teams.push(DeveloperTeam {
+                    team_id,
+                    name,
+                    team_type,
+                    status: normalized_status,
+                    is_free_personal,
+                    selected,
+                });
+            }
+        }
+
+        // Filter out expired/inactive/PLA-blocked external teams when active usable teams exist
+        let active_teams: Vec<DeveloperTeam> = all_teams
+            .iter()
+            .filter(|t| is_team_usable(t))
+            .cloned()
+            .collect();
+        let mut teams = if active_teams.is_empty() {
+            all_teams
+        } else {
+            active_teams
+        };
+
+        // Prioritize explicitly selected team, then active Personal/Individual Free Team
+        teams.sort_by(|a, b| {
+            b.selected
+                .cmp(&a.selected)
+                .then_with(|| is_team_usable(b).cmp(&is_team_usable(a)))
+                .then_with(|| b.is_free_personal.cmp(&a.is_free_personal))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        Ok(teams)
+    }
+
+    pub fn select_team(&self, apple_id: &str, team_id: &str) -> Result<()> {
+        let mut state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
+        state.selected_team_id = if team_id.trim().is_empty() {
+            None
+        } else {
+            Some(team_id.trim().to_string())
+        };
+        save_user_state(self.keychain.as_ref(), &state)
+    }
+
+    pub async fn list_development_certificates(
+        &self,
+        apple_id: &str,
+        team_id: &str,
+    ) -> Result<Vec<DevelopmentCertificateInfo>> {
+        let mut params = plist::Dictionary::new();
+        params.insert("teamId".into(), plist::Value::String(team_id.to_string()));
+        let resp = self
+            .post_portal(apple_id, "ios/listAllDevelopmentCerts.action", params)
+            .await?;
+        let mut out = Vec::new();
+        if let Some(certs) = resp.get("certificates").and_then(|v| v.as_array()) {
+            for cert in certs {
+                let Some(d) = cert.as_dictionary() else {
+                    continue;
+                };
+                let serial_number = d
+                    .get("serialNumber")
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default()
+                    .to_string();
+                if serial_number.is_empty() {
+                    continue;
+                }
+                let name = d
+                    .get("name")
+                    .and_then(|v| v.as_string())
+                    .unwrap_or("Apple Development")
+                    .to_string();
+                let machine_name = d
+                    .get("machineName")
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default()
+                    .to_string();
+                let expiration_date = d
+                    .get("expirationDate")
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default()
+                    .to_string();
+                let status_code = d
+                    .get("statusCode")
+                    .and_then(|v| v.as_signed_integer())
+                    .unwrap_or(0);
+                out.push(DevelopmentCertificateInfo {
+                    serial_number,
+                    name,
+                    is_zerostore: machine_name == "ZeroStore" || machine_name == "ZeroLoader",
+                    machine_name,
+                    expiration_date,
+                    status_code,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn revoke_development_certificate(
+        &self,
+        apple_id: &str,
+        team_id: &str,
+        serial_number: &str,
+    ) -> Result<()> {
+        let mut params = plist::Dictionary::new();
+        params.insert("teamId".into(), plist::Value::String(team_id.to_string()));
+        params.insert(
+            "serialNumber".into(),
+            plist::Value::String(serial_number.to_string()),
+        );
+        let _ = self
+            .post_portal(apple_id, "ios/revokeDevelopmentCert.action", params)
+            .await?;
+
+        let mut state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
+        if state
+            .cert_serial
+            .as_deref()
+            .map(|s| normalize_serial(s) == normalize_serial(serial_number))
+            .unwrap_or(false)
+        {
+            clear_cached_cert(&mut state);
+            save_user_state(self.keychain.as_ref(), &state)?;
+        }
+        Ok(())
+    }
+
+    pub async fn list_app_ids(&self, apple_id: &str, team_id: &str) -> Result<Vec<AppIdRecord>> {
+        let mut params = plist::Dictionary::new();
+        params.insert("teamId".into(), plist::Value::String(team_id.to_string()));
+        let resp = self
+            .post_portal(apple_id, "ios/listAppIds.action", params)
+            .await?;
+        let mut out = Vec::new();
+        if let Some(arr) = resp.get("appIds").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(d) = item.as_dictionary() {
+                    let identifier = d
+                        .get("identifier")
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default()
+                        .to_string();
+                    let app_id_id = d
+                        .get("appIdId")
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default()
+                        .to_string();
+                    let name = d
+                        .get("name")
+                        .and_then(|v| v.as_string())
+                        .unwrap_or(&identifier)
+                        .to_string();
+                    if !app_id_id.is_empty() {
+                        out.push(AppIdRecord {
+                            app_id_id,
+                            identifier,
+                            name,
+                        });
+                    }
                 }
             }
         }
-        Ok(teams)
+        Ok(out)
+    }
+
+    pub async fn delete_app_id(
+        &self,
+        apple_id: &str,
+        team_id: &str,
+        app_id_id: &str,
+    ) -> Result<()> {
+        let mut params = plist::Dictionary::new();
+        params.insert("teamId".into(), plist::Value::String(team_id.to_string()));
+        params.insert("appIdId".into(), plist::Value::String(app_id_id.to_string()));
+        let _ = self
+            .post_portal(apple_id, "ios/deleteAppId.action", params)
+            .await?;
+        Ok(())
     }
 
     pub async fn ensure_device_registered(
@@ -232,8 +446,9 @@ impl DeveloperPortalClient {
         })
     }
 
-    /// Returns a valid cached 365-day certificate from Keychain if present, or requests a new
-    /// RSA-2048 certificate via `submitDevelopmentCSR.action` and caches it for 365 days.
+    /// Returns a valid cached 365-day certificate after reconciling its serial against Apple's live
+    /// certificate list (fixing Developer error 7252 on stale/revoked local serials), or requests a
+    /// new RSA-2048 certificate via `submitDevelopmentCSR.action` and caches it for 365 days.
     pub async fn ensure_development_certificate(
         &self,
         apple_id: &str,
@@ -241,59 +456,67 @@ impl DeveloperPortalClient {
     ) -> Result<(DevelopmentCertificate, bool)> {
         let now = Utc::now().timestamp();
         let mut state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
+        let has_live_session = state.gs_tokens.contains_key(GS_APP_XCODE) && state.adsid.is_some();
+
+        let live_certs = if has_live_session {
+            self.list_development_certificates(apple_id, team_id)
+                .await
+                .ok()
+        } else {
+            None
+        };
 
         if state.has_valid_cached_cert(team_id, now) {
-            return Ok((
-                DevelopmentCertificate {
-                    cert_pem: state.cached_cert_pem.clone().unwrap(),
-                    key_pem: state.cached_key_pem.clone().unwrap(),
-                    serial: state.cert_serial.clone().unwrap_or_default(),
-                    team_id: team_id.to_string(),
-                    expiry_epoch: state.cert_expiry_epoch.unwrap_or(now + 365 * 86_400),
-                },
-                true,
-            ));
+            let cached_serial = state.cert_serial.clone().unwrap_or_default();
+            let confirmed_live = match &live_certs {
+                Some(certs) if !cached_serial.is_empty() => certs.iter().any(|c| {
+                    normalize_serial(&c.serial_number) == normalize_serial(&cached_serial)
+                        && c.status_code == 0
+                }),
+                // Offline/unauthenticated test fallback: keep local cache when portal isn't queried
+                None => true,
+                Some(_) => false,
+            };
+
+            if confirmed_live {
+                return Ok((
+                    DevelopmentCertificate {
+                        cert_pem: state.cached_cert_pem.clone().unwrap(),
+                        key_pem: state.cached_key_pem.clone().unwrap(),
+                        serial: cached_serial,
+                        team_id: team_id.to_string(),
+                        expiry_epoch: state.cert_expiry_epoch.unwrap_or(now + 365 * 86_400),
+                    },
+                    true,
+                ));
+            }
+
+            // Stale local cert no longer exists on Apple's servers (fixes Error 7252):
+            // purge local cache cleanly instead of blindly calling revokeDevelopmentCert.
+            tracing::warn!(
+                "Cached certificate serial '{cached_serial}' missing on Apple servers; purging stale cache"
+            );
+            clear_cached_cert(&mut state);
+            save_user_state(self.keychain.as_ref(), &state)?;
         }
 
         // Generate 2048-bit RSA keypair & CSR
         let (key_pem, csr_pem) = generate_rsa_csr("ZeroStore")?;
 
-        // Check existing certs; revoke ZeroStore-owned certs on free accounts to avoid slot limits
-        let mut list_params = plist::Dictionary::new();
-        list_params.insert("teamId".into(), plist::Value::String(team_id.to_string()));
-        if let Ok(certs_resp) = self
-            .post_portal(apple_id, "ios/listAllDevelopmentCerts.action", list_params)
-            .await
-        {
-            if let Some(certs) = certs_resp.get("certificates").and_then(|v| v.as_array()) {
-                for cert in certs {
-                    if let Some(d) = cert.as_dictionary() {
-                        let machine_name = d
-                            .get("machineName")
-                            .and_then(|v| v.as_string())
-                            .unwrap_or_default();
-                        let serial = d
-                            .get("serialNumber")
-                            .and_then(|v| v.as_string())
-                            .unwrap_or_default();
-                        if machine_name == "ZeroStore" && !serial.is_empty() {
-                            let mut rev_params = plist::Dictionary::new();
-                            rev_params
-                                .insert("teamId".into(), plist::Value::String(team_id.to_string()));
-                            rev_params.insert(
-                                "serialNumber".into(),
-                                plist::Value::String(serial.to_string()),
-                            );
-                            let _ = self
-                                .post_portal(
-                                    apple_id,
-                                    "ios/revokeDevelopmentCert.action",
-                                    rev_params,
-                                )
-                                .await;
-                        }
-                    }
-                }
+        // Reconcile against live server certs; revoke only confirmed live ZeroStore-owned certs
+        // if needed so free accounts stay within active certificate limits without triggering 7252.
+        let certs_to_check = match live_certs {
+            Some(c) => c,
+            None => self
+                .list_development_certificates(apple_id, team_id)
+                .await
+                .unwrap_or_default(),
+        };
+        for cert in certs_to_check {
+            if cert.is_zerostore && !cert.serial_number.is_empty() && cert.status_code == 0 {
+                let _ = self
+                    .revoke_development_certificate(apple_id, team_id, &cert.serial_number)
+                    .await;
             }
         }
 
@@ -488,14 +711,12 @@ impl DeveloperPortalClient {
 
         let status = resp.status();
         let bytes = resp.bytes().await?;
-        if !status.is_success() {
-            return Err(ZeroStoreError::HttpStatus {
-                status: status.as_u16(),
-                message: String::from_utf8_lossy(&bytes).into_owned(),
-            });
+        if !status.is_success() || looks_like_html(&bytes) {
+            return Err(parse_apple_http_or_plist_error(status.as_u16(), &bytes));
         }
 
-        let dict = plist::Value::from_reader(Cursor::new(&bytes))?
+        let dict = plist::Value::from_reader(Cursor::new(&bytes))
+            .map_err(|_| parse_apple_http_or_plist_error(status.as_u16(), &bytes))?
             .into_dictionary()
             .ok_or_else(|| ZeroStoreError::Portal {
                 code: -10,
@@ -507,6 +728,21 @@ impl DeveloperPortalClient {
             .and_then(|v| v.as_signed_integer())
             .unwrap_or(0);
         if result_code != 0 {
+            if result_code == 4550 || result_code == -4550 {
+                return Err(ZeroStoreError::Portal {
+                    code: 4550,
+                    message: "Apple Developer Program License Agreement (PLA) acceptance required (Error 4550). Sign in at developer.apple.com/account to accept, or select your Personal Free Team.".to_string(),
+                });
+            }
+            if result_code == 7252 || result_code == -7252 {
+                let mut state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
+                clear_cached_cert(&mut state);
+                let _ = save_user_state(self.keychain.as_ref(), &state);
+                return Err(ZeroStoreError::Portal {
+                    code: 7252,
+                    message: "Apple rejected certificate operation because the cached serial no longer exists (Error 7252). Stale local certificate cache has been cleared; please retry.".to_string(),
+                });
+            }
             let msg = dict
                 .get("userString")
                 .or_else(|| dict.get("resultString"))
@@ -578,6 +814,34 @@ fn der_to_pem(label: &str, der: &[u8]) -> String {
     out
 }
 
+fn is_team_usable(team: &DeveloperTeam) -> bool {
+    let st = team.status.to_ascii_lowercase();
+    st != "expired" && st != "inactive" && st != "revoked" && st != "pla_pending"
+}
+
+fn normalize_serial(serial: &str) -> String {
+    let stripped: String = serial
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let trimmed = stripped.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn clear_cached_cert(state: &mut crate::auth::keychain::UserAccountState) {
+    state.cached_cert_pem = None;
+    state.cached_key_pem = None;
+    state.cert_serial = None;
+    state.cert_team_id = None;
+    state.cert_expiry_epoch = None;
+}
+
 fn sanitize_app_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -622,5 +886,210 @@ mod tests {
             .unwrap();
         assert!(reused);
         assert_eq!(cert.serial, "SER001");
+    }
+
+    #[tokio::test]
+    async fn reconciles_stale_cached_cert_and_prevents_7252() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        use crate::auth::anisette::{AnisetteNodeConfig, ClientConfig, EMBEDDED_CLIENT_CONFIG_JSON};
+        use crate::auth::keychain::CLIENT_CONFIG_CACHE_KEY;
+
+        let portal_server = MockServer::start().await;
+        let anisette_server = MockServer::start().await;
+        let revoked_stale_called = Arc::new(AtomicBool::new(false));
+        let revoked_flag = revoked_stale_called.clone();
+
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "X-Apple-I-MD": "OTP",
+                "X-Apple-I-MD-M": "MID"
+            })))
+            .mount(&anisette_server)
+            .await;
+
+        // Live server says NO certificates exist -> cached STALE999 is gone!
+        Mock::given(method("POST"))
+            .and(path_regex(".*listAllDevelopmentCerts\\.action"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes({
+                let mut d = plist::Dictionary::new();
+                d.insert("resultCode".into(), plist::Value::Integer(0.into()));
+                d.insert("certificates".into(), plist::Value::Array(vec![]));
+                let mut buf = Vec::new();
+                plist::Value::Dictionary(d).to_writer_xml(&mut buf).unwrap();
+                buf
+            }))
+            .mount(&portal_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path_regex(".*revokeDevelopmentCert\\.action"))
+            .respond_with(move |_req: &Request| {
+                revoked_flag.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(500)
+            })
+            .mount(&portal_server)
+            .await;
+
+        // Fresh cert DER from rcgen
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let cert_der = rcgen::CertificateParams::new(vec!["zerostore".into()])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap()
+            .der()
+            .to_vec();
+
+        Mock::given(method("POST"))
+            .and(path_regex(".*submitDevelopmentCSR\\.action"))
+            .respond_with(move |_req: &Request| {
+                let mut cert_req = plist::Dictionary::new();
+                cert_req.insert("certContent".into(), plist::Value::Data(cert_der.clone()));
+                let mut d = plist::Dictionary::new();
+                d.insert("resultCode".into(), plist::Value::Integer(0.into()));
+                d.insert("certRequest".into(), plist::Value::Dictionary(cert_req));
+                let mut buf = Vec::new();
+                plist::Value::Dictionary(d).to_writer_xml(&mut buf).unwrap();
+                ResponseTemplate::new(200).set_body_bytes(buf)
+            })
+            .mount(&portal_server)
+            .await;
+
+        let mut cfg: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON).unwrap();
+        cfg.endpoints.get_mut("developerPortal").unwrap().url =
+            format!("{}/services/QH65B2", portal_server.uri());
+        cfg.anisette_nodes = vec![AnisetteNodeConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            url: anisette_server.uri(),
+            platform: "windows".into(),
+            protocol: "v1".into(),
+            priority: 1,
+            health_path: "/".into(),
+            timeout_ms: 2000,
+            enabled: true,
+        }];
+
+        let keychain = Arc::new(MemoryKeychainStore::new());
+        keychain
+            .set_bytes(CLIENT_CONFIG_CACHE_KEY.to_string(), serde_json::to_vec(&cfg).unwrap())
+            .unwrap();
+        let anisette = Arc::new(AnisetteClient::new(keychain.clone(), None).unwrap());
+        let portal = DeveloperPortalClient::new(anisette, keychain.clone()).unwrap();
+
+        let mut state = UserAccountState::new_isolated("dev@example.com");
+        state.adsid = Some("adsid".into());
+        state.gs_tokens.insert(GS_APP_XCODE.into(), "tok".into());
+        state.cached_cert_pem = Some("STALE".into());
+        state.cached_key_pem = Some("STALEKEY".into());
+        state.cert_team_id = Some("TEAM99".into());
+        state.cert_serial = Some("STALE999".into());
+        state.cert_expiry_epoch = Some(Utc::now().timestamp() + 300 * 86_400);
+        save_user_state(keychain.as_ref(), &state).unwrap();
+
+        let (cert, reused) = portal
+            .ensure_development_certificate("dev@example.com", "TEAM99")
+            .await
+            .unwrap();
+        assert!(!reused);
+        assert!(!revoked_stale_called.load(Ordering::SeqCst));
+        assert!(cert.cert_pem.contains("BEGIN CERTIFICATE"));
+    }
+
+    #[tokio::test]
+    async fn prioritizes_personal_free_team_and_maps_4550_pla_error() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use crate::auth::anisette::{AnisetteNodeConfig, ClientConfig, EMBEDDED_CLIENT_CONFIG_JSON};
+        use crate::auth::keychain::CLIENT_CONFIG_CACHE_KEY;
+
+        let portal_server = MockServer::start().await;
+        let anisette_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "X-Apple-I-MD": "OTP",
+                "X-Apple-I-MD-M": "MID"
+            })))
+            .mount(&anisette_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path_regex(".*listTeams\\.action"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes({
+                let mut expired_ent = plist::Dictionary::new();
+                expired_ent.insert("teamId".into(), plist::Value::String("ENT_OLD".into()));
+                expired_ent.insert("name".into(), plist::Value::String("Acme Enterprise".into()));
+                expired_ent.insert("type".into(), plist::Value::String("In-House".into()));
+                expired_ent.insert("status".into(), plist::Value::String("expired".into()));
+
+                let mut paid = plist::Dictionary::new();
+                paid.insert("teamId".into(), plist::Value::String("ORG_PAID".into()));
+                paid.insert("name".into(), plist::Value::String("Studio LLC".into()));
+                paid.insert("type".into(), plist::Value::String("Company/Organization".into()));
+                paid.insert("status".into(), plist::Value::String("active".into()));
+
+                let mut free = plist::Dictionary::new();
+                free.insert("teamId".into(), plist::Value::String("FREE_PERS".into()));
+                free.insert("name".into(), plist::Value::String("Personal Team".into()));
+                free.insert("type".into(), plist::Value::String("Individual".into()));
+                free.insert("status".into(), plist::Value::String("active".into()));
+
+                let mut d = plist::Dictionary::new();
+                d.insert("resultCode".into(), plist::Value::Integer(0.into()));
+                d.insert(
+                    "teams".into(),
+                    plist::Value::Array(vec![
+                        plist::Value::Dictionary(expired_ent),
+                        plist::Value::Dictionary(paid),
+                        plist::Value::Dictionary(free),
+                    ]),
+                );
+                let mut buf = Vec::new();
+                plist::Value::Dictionary(d).to_writer_xml(&mut buf).unwrap();
+                buf
+            }))
+            .mount(&portal_server)
+            .await;
+
+        let mut cfg: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON).unwrap();
+        cfg.endpoints.get_mut("developerPortal").unwrap().url =
+            format!("{}/services/QH65B2", portal_server.uri());
+        cfg.anisette_nodes = vec![AnisetteNodeConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            url: anisette_server.uri(),
+            platform: "windows".into(),
+            protocol: "v1".into(),
+            priority: 1,
+            health_path: "/".into(),
+            timeout_ms: 2000,
+            enabled: true,
+        }];
+
+        let keychain = Arc::new(MemoryKeychainStore::new());
+        keychain
+            .set_bytes(CLIENT_CONFIG_CACHE_KEY.to_string(), serde_json::to_vec(&cfg).unwrap())
+            .unwrap();
+        let mut state = UserAccountState::new_isolated("dev@example.com");
+        state.adsid = Some("adsid".into());
+        state.gs_tokens.insert(GS_APP_XCODE.into(), "tok".into());
+        save_user_state(keychain.as_ref(), &state).unwrap();
+
+        let anisette = Arc::new(AnisetteClient::new(keychain.clone(), None).unwrap());
+        let portal = DeveloperPortalClient::new(anisette, keychain.clone()).unwrap();
+
+        let teams = portal.list_teams("dev@example.com").await.unwrap();
+        // Expired team filtered out; Personal Team sorted first
+        assert_eq!(teams.len(), 2);
+        assert_eq!(teams[0].team_id, "FREE_PERS");
+        assert!(teams[0].is_free_personal);
+
+        // Selecting Studio LLC makes it top priority
+        portal.select_team("dev@example.com", "ORG_PAID").unwrap();
+        let updated = portal.list_teams("dev@example.com").await.unwrap();
+        assert_eq!(updated[0].team_id, "ORG_PAID");
+        assert!(updated[0].selected);
     }
 }

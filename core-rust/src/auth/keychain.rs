@@ -95,6 +95,9 @@ pub struct UserAccountState {
     pub cert_expiry_epoch: Option<i64>,
     /// Unix timestamp (seconds) of the last successful GrandSlam authentication.
     pub last_auth_epoch: Option<i64>,
+    /// User-selected Apple Developer team ID (prioritized over defaults).
+    #[serde(default)]
+    pub selected_team_id: Option<String>,
 }
 
 impl UserAccountState {
@@ -128,6 +131,7 @@ impl UserAccountState {
             cert_team_id: None,
             cert_expiry_epoch: None,
             last_auth_epoch: None,
+            selected_team_id: None,
         }
     }
 
@@ -186,6 +190,29 @@ pub fn adi_pb_key(apple_id: &str) -> String {
 pub const CLIENT_CONFIG_CACHE_KEY: &str = "zerostore.client_config.json";
 pub const CLIENT_CONFIG_ETAG_KEY: &str = "zerostore.client_config.etag";
 pub const ACTIVE_APPLE_ID_KEY: &str = "zerostore.active_apple_id";
+
+/// Portable, unified ZeroStore session payload bridging ZeroLoader desktop and ZeroStore iOS.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZeroStoreSessionBundle {
+    pub version: u32,
+    pub exported_at_epoch: i64,
+    pub apple_id: String,
+    pub account_state: UserAccountState,
+    pub pkcs12_base64: Option<String>,
+    pub mobiledevicepairing_base64: Option<String>,
+    pub rppairing_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct ImportedSessionSummary {
+    pub apple_id: String,
+    pub has_adi_pb: bool,
+    pub has_cached_cert: bool,
+    pub has_session_tokens: bool,
+    pub selected_team_id: Option<String>,
+    pub mobiledevicepairing_bytes: Option<Vec<u8>>,
+    pub rppairing_bytes: Option<Vec<u8>>,
+}
 
 pub fn load_or_create_user_state(
     store: &dyn KeychainStore,

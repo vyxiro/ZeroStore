@@ -5088,6 +5088,7 @@ dependencies = [
  "lzma-rs",
  "num-bigint",
  "once_cell",
+ "p12",
  "pbkdf2",
  "plist",
  "rand 0.8.8",

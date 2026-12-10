@@ -1,0 +1,32 @@
+[package]
+name = "zeroloader"
+version = "0.1.0"
+description = "ZeroLoader — Cross-platform Tauri v2 companion sideloader for ZeroStore"
+authors = ["ZeroStore Contributors"]
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "zeroloader_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.0", features = [] }
+
+[dependencies]
+zerostore_core = { path = "../../core-rust" }
+tauri = { version = "2.2", features = [] }
+tauri-plugin-dialog = "2.2"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+uuid = { version = "1.11", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.14"

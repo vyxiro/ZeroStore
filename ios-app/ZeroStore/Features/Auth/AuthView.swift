@@ -45,6 +45,20 @@ struct AuthView: View {
                     if service.isAuthenticated, let active = service.activeAppleID {
                         Label("Signed in as \(active)", systemImage: "checkmark.seal.fill")
                             .foregroundStyle(.green)
+
+                        if !service.developerTeams.isEmpty {
+                            Picker("Developer Team", selection: Binding(
+                                get: { service.selectedTeamID ?? service.developerTeams.first?.teamId ?? "" },
+                                set: { newTeam in
+                                    Task { await service.selectDeveloperTeam(teamID: newTeam) }
+                                }
+                            )) {
+                                ForEach(service.developerTeams, id: \.teamId) { team in
+                                    Text("\(team.name) (\(team.isFreePersonal ? "Personal Free" : team.teamType))")
+                                        .tag(team.teamId)
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -118,18 +132,32 @@ struct AuthView: View {
                             TextField("6-Digit Verification Code", text: $twoFactorCode)
                                 .keyboardType(.numberPad)
                             Toggle("Use SMS Code", isOn: $useSMS)
+                            if useSMS && !service.trustedPhoneNumbers.isEmpty {
+                                Picker("Trusted Phone", selection: Binding(
+                                    get: { service.selectedPhoneID ?? service.trustedPhoneNumbers.first?.id ?? 1 },
+                                    set: { service.selectedPhoneID = $0 }
+                                )) {
+                                    ForEach(service.trustedPhoneNumbers, id: \.id) { phone in
+                                        Text("\(phone.numberWithDialCode)").tag(phone.id)
+                                    }
+                                }
+                            }
                         }
                         Section {
                             Button("Verify Code") {
                                 Task {
-                                    await service.submitTwoFactor(code: twoFactorCode, isSMS: useSMS)
+                                    await service.submitTwoFactor(
+                                        code: twoFactorCode,
+                                        isSMS: useSMS,
+                                        phoneID: service.selectedPhoneID
+                                    )
                                 }
                             }
                             .disabled(twoFactorCode.count != 6 || service.isBusy)
 
                             Button("Send SMS Code Instead") {
                                 useSMS = true
-                                Task { await service.requestSMSCode() }
+                                Task { await service.requestSMSCode(phoneID: service.selectedPhoneID) }
                             }
                         }
                     }

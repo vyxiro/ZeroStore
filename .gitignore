@@ -1,5 +1,11 @@
 # Rust
 core-rust/target/
+desktop-loader/src-tauri/target/
+desktop-loader/src-tauri/gen/
+
+# Desktop Frontend
+desktop-loader/node_modules/
+desktop-loader/dist/
 
 # Xcode / iOS build artifacts
 ios-app/ZeroStore.xcodeproj/

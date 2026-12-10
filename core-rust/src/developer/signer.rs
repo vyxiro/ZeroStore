@@ -163,7 +163,11 @@ fn sign_in_workdir(
             "CFBundleIdentifier".into(),
             plist::Value::String(final_bundle_id.clone()),
         );
-        rewrite_nested_plugin_bundle_ids(&app_bundle_dir, &original_bundle_id, &final_bundle_id)?;
+        rewrite_nested_bundle_ids_recursive(
+            &app_bundle_dir,
+            &original_bundle_id,
+            &final_bundle_id,
+        )?;
     }
 
     if let Some(custom_name) = cfg
@@ -528,38 +532,99 @@ pub fn extract_entitlements_xml_from_profile(profile_bytes: &[u8]) -> Result<Opt
     Ok(Some(String::from_utf8_lossy(&xml).into_owned()))
 }
 
-fn rewrite_nested_plugin_bundle_ids(
-    app_bundle_dir: &Path,
+fn rewrite_nested_bundle_ids_recursive(
+    bundle_dir: &Path,
     old_root_id: &str,
     new_root_id: &str,
 ) -> Result<()> {
-    let plugins_dir = app_bundle_dir.join("PlugIns");
-    if !plugins_dir.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(&plugins_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("appex") {
+    for sub in ["PlugIns", "Extensions", "Watch"] {
+        let sub_dir = bundle_dir.join(sub);
+        if !sub_dir.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&sub_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+            if ext != "appex" && ext != "app" {
+                continue;
+            }
+
             let plist_path = path.join("Info.plist");
             if plist_path.is_file() {
-                if let Ok(plist::Value::Dictionary(mut dict)) = plist::Value::from_file(&plist_path)
-                {
-                    if let Some(old_ext_id) = dict.get("CFBundleIdentifier").and_then(|v| v.as_string()) {
-                        let updated = if let Some(suffix) = old_ext_id.strip_prefix(old_root_id) {
+                if let Ok(plist::Value::Dictionary(mut dict)) = plist::Value::from_file(&plist_path) {
+                    if let Some(old_child_id) =
+                        dict.get("CFBundleIdentifier").and_then(|v| v.as_string())
+                    {
+                        let updated = if let Some(suffix) = old_child_id.strip_prefix(old_root_id) {
                             format!("{new_root_id}{suffix}")
                         } else {
-                            let ext_name = path
+                            let child_stem: String = path
                                 .file_stem()
                                 .and_then(|s| s.to_str())
-                                .unwrap_or("extension");
-                            format!("{new_root_id}.{ext_name}")
+                                .unwrap_or("extension")
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                                .collect();
+                            let safe_stem = if child_stem.is_empty() {
+                                "extension"
+                            } else {
+                                &child_stem
+                            };
+                            format!("{new_root_id}.{safe_stem}")
                         };
                         dict.insert("CFBundleIdentifier".into(), plist::Value::String(updated));
-                        plist::Value::Dictionary(dict).to_file_xml(&plist_path)?;
                     }
+
+                    if dict.contains_key("WKCompanionAppBundleIdentifier") {
+                        dict.insert(
+                            "WKCompanionAppBundleIdentifier".into(),
+                            plist::Value::String(new_root_id.to_string()),
+                        );
+                    }
+
+                    if let Some(plist::Value::Dictionary(mut ns_ext)) =
+                        dict.get("NSExtension").cloned()
+                    {
+                        if let Some(plist::Value::Dictionary(mut attrs)) =
+                            ns_ext.get("NSExtensionAttributes").cloned()
+                        {
+                            if let Some(old_wk_app) = attrs
+                                .get("WKAppBundleIdentifier")
+                                .and_then(|v| v.as_string())
+                                .map(|s| s.to_string())
+                            {
+                                let new_wk_app = if let Some(suffix) =
+                                    old_wk_app.strip_prefix(old_root_id)
+                                {
+                                    format!("{new_root_id}{suffix}")
+                                } else {
+                                    format!("{new_root_id}.watchkitapp")
+                                };
+                                attrs.insert(
+                                    "WKAppBundleIdentifier".into(),
+                                    plist::Value::String(new_wk_app),
+                                );
+                                ns_ext.insert(
+                                    "NSExtensionAttributes".into(),
+                                    plist::Value::Dictionary(attrs),
+                                );
+                                dict.insert(
+                                    "NSExtension".into(),
+                                    plist::Value::Dictionary(ns_ext),
+                                );
+                            }
+                        }
+                    }
+
+                    plist::Value::Dictionary(dict).to_file_xml(&plist_path)?;
                 }
             }
+
+            rewrite_nested_bundle_ids_recursive(&path, old_root_id, new_root_id)?;
         }
     }
     Ok(())
@@ -784,5 +849,108 @@ mod tests {
             fs::read(out_fw.join("MyTweak.dylib")).unwrap(),
             b"FAKE_DYLIB_MACHO"
         );
+    }
+
+    #[test]
+    fn rewrites_nested_appex_and_watch_bundle_ids_recursively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_dir = tmp.path().join("Example.app");
+        let ext_dir = app_dir.join("PlugIns").join("Widget.appex");
+        let watch_app_dir = app_dir.join("Watch").join("WatchApp.app");
+        let watch_ext_dir = watch_app_dir.join("PlugIns").join("WatchExtension.appex");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::create_dir_all(&watch_ext_dir).unwrap();
+
+        let mut ext_plist = plist::Dictionary::new();
+        ext_plist.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String("com.orig.app.widget".into()),
+        );
+        plist::Value::Dictionary(ext_plist)
+            .to_file_xml(ext_dir.join("Info.plist"))
+            .unwrap();
+
+        let mut watch_plist = plist::Dictionary::new();
+        watch_plist.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String("com.orig.app.watchkitapp".into()),
+        );
+        watch_plist.insert(
+            "WKCompanionAppBundleIdentifier".into(),
+            plist::Value::String("com.orig.app".into()),
+        );
+        plist::Value::Dictionary(watch_plist)
+            .to_file_xml(watch_app_dir.join("Info.plist"))
+            .unwrap();
+
+        let mut watch_ext_attrs = plist::Dictionary::new();
+        watch_ext_attrs.insert(
+            "WKAppBundleIdentifier".into(),
+            plist::Value::String("com.orig.app.watchkitapp".into()),
+        );
+        let mut watch_ns_ext = plist::Dictionary::new();
+        watch_ns_ext.insert(
+            "NSExtensionAttributes".into(),
+            plist::Value::Dictionary(watch_ext_attrs),
+        );
+        let mut watch_ext_plist = plist::Dictionary::new();
+        watch_ext_plist.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String("com.orig.app.watchkitapp.watchkitextension".into()),
+        );
+        watch_ext_plist.insert(
+            "WKCompanionAppBundleIdentifier".into(),
+            plist::Value::String("com.orig.app".into()),
+        );
+        watch_ext_plist.insert("NSExtension".into(), plist::Value::Dictionary(watch_ns_ext));
+        plist::Value::Dictionary(watch_ext_plist)
+            .to_file_xml(watch_ext_dir.join("Info.plist"))
+            .unwrap();
+
+        rewrite_nested_bundle_ids_recursive(&app_dir, "com.orig.app", "dev.zerostore.custom")
+            .unwrap();
+
+        let ext_after = plist::Value::from_file(ext_dir.join("Info.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            ext_after.get("CFBundleIdentifier").and_then(|v| v.as_string()),
+            Some("dev.zerostore.custom.widget")
+        );
+
+        let watch_after = plist::Value::from_file(watch_app_dir.join("Info.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            watch_after.get("CFBundleIdentifier").and_then(|v| v.as_string()),
+            Some("dev.zerostore.custom.watchkitapp")
+        );
+        assert_eq!(
+            watch_after
+                .get("WKCompanionAppBundleIdentifier")
+                .and_then(|v| v.as_string()),
+            Some("dev.zerostore.custom")
+        );
+
+        let watch_ext_after = plist::Value::from_file(watch_ext_dir.join("Info.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            watch_ext_after
+                .get("CFBundleIdentifier")
+                .and_then(|v| v.as_string()),
+            Some("dev.zerostore.custom.watchkitapp.watchkitextension")
+        );
+        let wk_app = watch_ext_after
+            .get("NSExtension")
+            .and_then(|v| v.as_dictionary())
+            .and_then(|d| d.get("NSExtensionAttributes"))
+            .and_then(|v| v.as_dictionary())
+            .and_then(|d| d.get("WKAppBundleIdentifier"))
+            .and_then(|v| v.as_string());
+        assert_eq!(wk_app, Some("dev.zerostore.custom.watchkitapp"));
     }
 }

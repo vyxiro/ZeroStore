@@ -30,7 +30,11 @@ final class ZeroStoreService: ObservableObject {
     @Published var isAuthenticated = false
     @Published var requiresTwoFactor = false
     @Published var twoFactorMethod = "trustedDeviceSecondaryAuth"
-    @Published var activeAnisetteNode = "windows-primary"
+    @Published var trustedPhoneNumbers: [TrustedPhoneNumber] = []
+    @Published var selectedPhoneID: UInt32?
+    @Published var developerTeams: [DeveloperTeam] = []
+    @Published var selectedTeamID: String?
+    @Published var activeAnisetteNode = "win-primary-jkcoxson"
     @Published var anisetteNodes: [AnisetteNodeStatus] = []
 
     @Published var pairingSummary: PairingSummary?
@@ -96,11 +100,15 @@ final class ZeroStoreService: ObservableObject {
             case .authenticated:
                 isAuthenticated = true
                 requiresTwoFactor = false
+                trustedPhoneNumbers = []
                 statusMessage = "Signed in via \(result.activeAnisetteNode)"
+                await refreshDeveloperTeams()
             case .twoFactorRequired:
                 isAuthenticated = false
                 requiresTwoFactor = true
                 twoFactorMethod = result.twoFactorMethod ?? "trustedDeviceSecondaryAuth"
+                trustedPhoneNumbers = result.trustedPhoneNumbers
+                selectedPhoneID = result.trustedPhoneNumbers.first?.id
                 statusMessage = "Enter 6-digit Apple 2FA verification code"
             }
         } catch {
@@ -108,29 +116,60 @@ final class ZeroStoreService: ObservableObject {
         }
     }
 
-    func submitTwoFactor(code: String, isSMS: Bool) async {
+    func submitTwoFactor(code: String, isSMS: Bool, phoneID: UInt32? = nil) async {
         guard let engine else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
 
         do {
-            let result = try await engine.submitTwoFactorCode(code: code, isSms: isSMS)
+            let result = try await engine.submitTwoFactorCodeForPhone(
+                code: code,
+                isSms: isSMS,
+                phoneId: phoneID ?? selectedPhoneID
+            )
             activeAppleID = result.appleId
             isAuthenticated = result.status == .authenticated
             requiresTwoFactor = false
+            trustedPhoneNumbers = []
             statusMessage = "2FA verified via \(result.activeAnisetteNode)"
+            await refreshDeveloperTeams()
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    func requestSMSCode() async {
+    func requestSMSCode(phoneID: UInt32? = nil) async {
         guard let engine else { return }
         errorMessage = nil
         do {
-            try await engine.requestSmsTwoFactor()
+            try await engine.requestSmsTwoFactorForPhone(phoneId: phoneID ?? selectedPhoneID)
             statusMessage = "SMS verification code requested"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func refreshDeveloperTeams() async {
+        guard let engine, let appleID = activeAppleID else { return }
+        do {
+            let teams = try await engine.listTeams(appleId: appleID)
+            developerTeams = teams
+            if let current = teams.first(where: { $0.selected })?.teamId ?? teams.first?.teamId {
+                selectedTeamID = current
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func selectDeveloperTeam(teamID: String) async {
+        guard let engine, let appleID = activeAppleID else { return }
+        do {
+            try engine.selectTeam(appleId: appleID, teamId: teamID)
+            selectedTeamID = teamID
+            await refreshDeveloperTeams()
+            statusMessage = "Selected team \(teamID)"
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -166,6 +205,29 @@ final class ZeroStoreService: ObservableObject {
             at: docs,
             includingPropertiesForKeys: nil
         ) else { return }
+
+        for url in entries where url.pathExtension.lowercased() == "zsbundle" {
+            if let data = try? Data(contentsOf: url),
+               let summary = try? engine.importSessionBundle(bundleBytes: data) {
+                activeAppleID = summary.appleId
+                isAuthenticated = summary.hasSessionTokens
+                selectedTeamID = summary.selectedTeamId
+                if let mdp = summary.mobiledevicepairingBytes {
+                    try? keychain.setBytes(key: "zerostore.pairing_file", value: mdp)
+                    UserDefaults.standard.set("zerostore.mobiledevicepairing", forKey: "zerostore.pairing_filename")
+                    pairingBytes = mdp
+                    pairingSummary = try? engine.inspectPairingFile(pairingBytes: mdp)
+                    pairingFileName = "zerostore.mobiledevicepairing"
+                } else if let rp = summary.rppairingBytes {
+                    try? keychain.setBytes(key: "zerostore.pairing_file", value: rp)
+                    UserDefaults.standard.set("zerostore.rppairing", forKey: "zerostore.pairing_filename")
+                    pairingBytes = rp
+                    pairingSummary = try? engine.inspectPairingFile(pairingBytes: rp)
+                    pairingFileName = "zerostore.rppairing"
+                }
+                statusMessage = "Imported ZeroLoader session bundle for \(summary.appleId)"
+            }
+        }
 
         let candidates = entries.filter { url in
             let ext = url.pathExtension.lowercased()

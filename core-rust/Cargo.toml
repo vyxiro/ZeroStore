@@ -33,7 +33,7 @@ plist = "1.7"
 url = "2.5"
 
 # iOS Device Communication & Signing
-idevice = { version = "0.1.68", default-features = false, features = ["ring", "tcp", "installation_proxy", "misagent", "remote_pairing", "rsd", "xpc", "pair", "afc", "application_listing", "tunnel_tcp_stack"] }
+idevice = { version = "0.1.68", default-features = false, features = ["ring", "tcp", "installation_proxy", "misagent", "remote_pairing", "rsd", "xpc", "pair", "afc", "application_listing", "tunnel_tcp_stack", "usbmuxd", "house_arrest", "amfi"] }
 idevice-srp = "0.6.0"
 apple-codesign = { version = "0.29.0", default-features = false }
 x509-certificate = "0.24"
@@ -47,6 +47,7 @@ cbc = "0.1"
 hex = "0.4"
 hmac = "0.12"
 num-bigint = { version = "0.4", features = ["rand"] }
+p12 = "0.6.3"
 pbkdf2 = "0.12"
 rand = "0.8"
 rcgen = { version = "0.13", features = ["x509-parser"] }

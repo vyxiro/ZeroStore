@@ -9,10 +9,19 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use chrono::Utc;
+
 use auth::anisette::{AnisetteClient, AnisetteNodeStatus, LocalAdiProvider};
 use auth::grandslam::{AuthResult, GrandSlamClient, PendingTwoFactorSession};
-use auth::keychain::{load_or_create_user_state, KeychainStore, UserAccountState, ACTIVE_APPLE_ID_KEY};
-use developer::portal::{DeveloperPortalClient, DeveloperTeam, ProvisioningBundle};
+use auth::keychain::{
+    load_or_create_user_state, save_user_state, ImportedSessionSummary, KeychainStore,
+    UserAccountState, ZeroStoreSessionBundle, ACTIVE_APPLE_ID_KEY,
+};
+use developer::portal::{
+    AppIdRecord, DeveloperPortalClient, DeveloperTeam, DevelopmentCertificateInfo,
+    ProvisioningBundle,
+};
 use developer::signer::{inspect_ipa as signer_inspect_ipa, sign_and_repack_ipa, IpaMetadata, SignConfig};
 use device::installer::{
     inspect_pairing_bytes as installer_inspect_pairing, install_ipa_over_loopback,
@@ -86,6 +95,16 @@ impl ZeroStoreEngine {
     }
 
     pub async fn submit_two_factor_code(&self, code: String, is_sms: bool) -> Result<AuthResult> {
+        self.submit_two_factor_code_for_phone(code, is_sms, None)
+            .await
+    }
+
+    pub async fn submit_two_factor_code_for_phone(
+        &self,
+        code: String,
+        is_sms: bool,
+        phone_id: Option<u32>,
+    ) -> Result<AuthResult> {
         let pending = self
             .pending_2fa
             .read()
@@ -96,7 +115,7 @@ impl ZeroStoreEngine {
             })?;
         let res = self
             .grandslam
-            .submit_two_factor_code(&pending, &code, is_sms)
+            .submit_two_factor_code(&pending, &code, is_sms, phone_id)
             .await?;
         if let Ok(mut guard) = self.pending_2fa.write() {
             *guard = None;
@@ -105,6 +124,10 @@ impl ZeroStoreEngine {
     }
 
     pub async fn request_sms_two_factor(&self) -> Result<()> {
+        self.request_sms_two_factor_for_phone(None).await
+    }
+
+    pub async fn request_sms_two_factor_for_phone(&self, phone_id: Option<u32>) -> Result<()> {
         let pending = self
             .pending_2fa
             .read()
@@ -113,7 +136,7 @@ impl ZeroStoreEngine {
             .ok_or_else(|| ZeroStoreError::InvalidInput {
                 message: "No pending 2FA session".to_string(),
             })?;
-        self.grandslam.request_sms_code(&pending).await
+        self.grandslam.request_sms_code(&pending, phone_id).await
     }
 
     /// One-tap session recovery: purges stale GS auth tokens while preserving `adi.pb`,
@@ -139,6 +162,108 @@ impl ZeroStoreEngine {
 
     pub async fn list_teams(&self, apple_id: String) -> Result<Vec<DeveloperTeam>> {
         self.portal.list_teams(&apple_id).await
+    }
+
+    pub fn select_team(&self, apple_id: String, team_id: String) -> Result<()> {
+        self.portal.select_team(&apple_id, &team_id)
+    }
+
+    pub async fn list_development_certificates(
+        &self,
+        apple_id: String,
+        team_id: String,
+    ) -> Result<Vec<DevelopmentCertificateInfo>> {
+        self.portal
+            .list_development_certificates(&apple_id, &team_id)
+            .await
+    }
+
+    pub async fn revoke_development_certificate(
+        &self,
+        apple_id: String,
+        team_id: String,
+        serial_number: String,
+    ) -> Result<()> {
+        self.portal
+            .revoke_development_certificate(&apple_id, &team_id, &serial_number)
+            .await
+    }
+
+    pub async fn list_app_ids(
+        &self,
+        apple_id: String,
+        team_id: String,
+    ) -> Result<Vec<AppIdRecord>> {
+        self.portal.list_app_ids(&apple_id, &team_id).await
+    }
+
+    pub async fn delete_app_id(
+        &self,
+        apple_id: String,
+        team_id: String,
+        app_id_id: String,
+    ) -> Result<()> {
+        self.portal.delete_app_id(&apple_id, &team_id, &app_id_id).await
+    }
+
+    /// Exports a unified JSON session bundle containing `adi.pb`, `X-Mme-Device-Id`,
+    /// 365-day `.p12` signing certificate + private key, and device pairing files.
+    pub fn export_session_bundle(
+        &self,
+        apple_id: String,
+        mobiledevicepairing_bytes: Option<Vec<u8>>,
+        rppairing_bytes: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let state = load_or_create_user_state(self.keychain.as_ref(), &apple_id)?;
+        let pkcs12_base64 = match (&state.cached_cert_pem, &state.cached_key_pem) {
+            (Some(cert_pem), Some(key_pem)) => {
+                build_pkcs12_der(cert_pem, key_pem).map(|der| B64.encode(der))
+            }
+            _ => None,
+        };
+        let bundle = ZeroStoreSessionBundle {
+            version: 1,
+            exported_at_epoch: Utc::now().timestamp(),
+            apple_id: state.apple_id.clone(),
+            account_state: state,
+            pkcs12_base64,
+            mobiledevicepairing_base64: mobiledevicepairing_bytes.map(|b| B64.encode(b)),
+            rppairing_base64: rppairing_bytes.map(|b| B64.encode(b)),
+        };
+        Ok(serde_json::to_vec_pretty(&bundle)?)
+    }
+
+    /// Imports a unified ZeroStore session bundle exported from ZeroLoader (or another device),
+    /// persisting `adi.pb`, `X-Mme-Device-Id`, cached 365-day certs, and tokens into Keychain.
+    pub fn import_session_bundle(&self, bundle_bytes: Vec<u8>) -> Result<ImportedSessionSummary> {
+        let bundle: ZeroStoreSessionBundle = serde_json::from_slice(&bundle_bytes)?;
+        let state = bundle.account_state;
+        let has_adi_pb = state.adi_pb.as_ref().map(|b| !b.is_empty()).unwrap_or(false);
+        let has_cached_cert = state.cached_cert_pem.is_some() && state.cached_key_pem.is_some();
+        let has_session_tokens = state.adsid.is_some() && !state.gs_tokens.is_empty();
+        let selected_team_id = state.selected_team_id.clone();
+        let apple_id = state.apple_id.clone();
+
+        save_user_state(self.keychain.as_ref(), &state)?;
+
+        let mobiledevicepairing_bytes = bundle
+            .mobiledevicepairing_base64
+            .as_deref()
+            .and_then(|s| B64.decode(s).ok());
+        let rppairing_bytes = bundle
+            .rppairing_base64
+            .as_deref()
+            .and_then(|s| B64.decode(s).ok());
+
+        Ok(ImportedSessionSummary {
+            apple_id,
+            has_adi_pb,
+            has_cached_cert,
+            has_session_tokens,
+            selected_team_id,
+            mobiledevicepairing_bytes,
+            rppairing_bytes,
+        })
     }
 
     pub async fn prepare_signing_bundle(
@@ -214,5 +339,85 @@ impl ZeroStoreEngine {
         six_digit_pin: String,
     ) -> Result<Vec<u8>> {
         pair_wireless_with_pin(&host_ip, port, &sending_host, &six_digit_pin).await
+    }
+}
+
+fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
+    let body: String = pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("-----BEGIN ") && !l.starts_with("-----END "))
+        .collect();
+    B64.decode(body).map_err(|e| ZeroStoreError::Signing {
+        message: format!("Failed decoding PEM body: {e}"),
+    })
+}
+
+fn build_pkcs12_der(cert_pem: &str, key_pem: &str) -> Option<Vec<u8>> {
+    let cert_der = pem_to_der(cert_pem).ok()?;
+    let key_der = pem_to_der(key_pem).ok()?;
+    p12::PFX::new(&cert_der, &key_der, None, "zerostore", "ZeroStore").map(|pfx| pfx.to_der())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use auth::keychain::MemoryKeychainStore;
+
+    #[test]
+    fn exports_and_imports_unified_session_bundle_with_p12() {
+        let kc_src = Box::new(MemoryKeychainStore::new());
+        let engine_src = ZeroStoreEngine::new(kc_src, None).unwrap();
+
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["ZeroStore".into()])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap();
+
+        let mut state = UserAccountState::new_isolated("bundle@example.com");
+        state.adi_pb = Some(vec![9, 8, 7, 6]);
+        state.adsid = Some("ADSID-BUNDLE".into());
+        state
+            .gs_tokens
+            .insert(auth::grandslam::GS_APP_XCODE.into(), "TOK".into());
+        state.cached_cert_pem = Some(cert.pem());
+        state.cached_key_pem = Some(kp.serialize_pem());
+        state.selected_team_id = Some("TEAMFREE".into());
+        save_user_state(engine_src.keychain.as_ref(), &state).unwrap();
+
+        let exported = engine_src
+            .export_session_bundle(
+                "bundle@example.com".into(),
+                Some(b"<plist>mdp</plist>".to_vec()),
+                Some(b"<plist>rp</plist>".to_vec()),
+            )
+            .unwrap();
+
+        let parsed: ZeroStoreSessionBundle = serde_json::from_slice(&exported).unwrap();
+        let p12_bytes = B64.decode(parsed.pkcs12_base64.unwrap()).unwrap();
+        assert!(!p12_bytes.is_empty());
+        assert!(p12::PFX::parse(&p12_bytes).is_ok());
+
+        let kc_dst = Box::new(MemoryKeychainStore::new());
+        let engine_dst = ZeroStoreEngine::new(kc_dst, None).unwrap();
+        let summary = engine_dst.import_session_bundle(exported).unwrap();
+
+        assert_eq!(summary.apple_id, "bundle@example.com");
+        assert!(summary.has_adi_pb);
+        assert!(summary.has_cached_cert);
+        assert!(summary.has_session_tokens);
+        assert_eq!(summary.selected_team_id.as_deref(), Some("TEAMFREE"));
+        assert_eq!(
+            summary.mobiledevicepairing_bytes.as_deref(),
+            Some(&b"<plist>mdp</plist>"[..])
+        );
+        assert_eq!(
+            summary.rppairing_bytes.as_deref(),
+            Some(&b"<plist>rp</plist>"[..])
+        );
+        assert!(engine_dst
+            .has_valid_cached_session("bundle@example.com".into())
+            .unwrap());
     }
 }

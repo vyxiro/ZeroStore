@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ZeroLoader — ZeroStore Desktop Companion</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-badge">ZS</div>
+          <div>
+            <h1>ZeroLoader</h1>
+            <p>ZeroStore Desktop v0.1.0</p>
+          </div>
+        </div>
+
+        <nav class="nav-list">
+          <button class="nav-btn active" data-tab="dashboard">Diagnostics &amp; Devices</button>
+          <button class="nav-btn" data-tab="bootstrap">Bootstrap ZeroStore</button>
+          <button class="nav-btn" data-tab="auth">Apple Account &amp; Teams</button>
+          <button class="nav-btn" data-tab="sideload">IPA Sideloader &amp; Tweaks</button>
+          <button class="nav-btn" data-tab="manager">Certs, App IDs &amp; Relay</button>
+        </nav>
+
+        <div class="sidebar-status">
+          <div class="status-row">
+            <span>usbmuxd</span>
+            <span id="pill-usbmuxd" class="pill pill-warn">Checking...</span>
+          </div>
+          <div class="status-row">
+            <span>Apple ID</span>
+            <span id="pill-auth" class="pill pill-muted">Signed Out</span>
+          </div>
+          <div class="status-row">
+            <span>Target Device</span>
+            <span id="pill-device" class="pill pill-muted">None</span>
+          </div>
+          <div class="status-row">
+            <span>LAN Relay</span>
+            <span id="pill-relay" class="pill pill-muted">Stopped</span>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <div id="global-banner" class="banner hidden"></div>
+
+        <!-- TAB 1: Diagnostics & Devices -->
+        <section id="tab-dashboard" class="tab-panel active">
+          <div class="panel-header">
+            <div>
+              <h2>USB &amp; usbmuxd Pre-Flight Diagnostics</h2>
+              <p class="sub">Detect iOS devices over USB/Wi-Fi, inspect pairing &amp; Developer Mode status.</p>
+            </div>
+            <button id="btn-refresh-devices" class="btn btn-primary">Refresh USB &amp; Diagnostics</button>
+          </div>
+
+          <div class="card">
+            <h3>Host &amp; usbmuxd Status</h3>
+            <p id="diag-host" class="mono muted"></p>
+            <p id="diag-guidance" class="callout"></p>
+          </div>
+
+          <div class="card">
+            <div class="card-row">
+              <h3>Connected iOS Devices</h3>
+              <select id="device-select" class="input select-inline"></select>
+            </div>
+            <div id="devices-list" class="stack"></div>
+          </div>
+        </section>
+
+        <!-- TAB 2: One-Click Bootstrap ZeroStore -->
+        <section id="tab-bootstrap" class="tab-panel">
+          <div class="panel-header">
+            <div>
+              <h2>One-Click Bootstrap ZeroStore</h2>
+              <p class="sub">Sign ZeroStore.ipa, install over USB, and inject pairing + adi.pb + .p12 directly into ZeroStore Documents.</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <label class="label">Source Feed URL (default GitHub Pages <code>source.json</code>)</label>
+            <input id="bootstrap-source-url" class="input" type="url" placeholder="https://vyxiro.github.io/ZeroStore/source.json" />
+
+            <div class="split">
+              <div>
+                <label class="label">Optional Local ZeroStore.ipa Override</label>
+                <div class="row">
+                  <input id="bootstrap-local-ipa" class="input" type="text" placeholder="Leave blank to download latest GitHub release" />
+                  <button id="btn-pick-bootstrap-ipa" class="btn btn-secondary">Browse IPA</button>
+                </div>
+              </div>
+              <div>
+                <label class="label">Custom Bundle ID (optional)</label>
+                <input id="bootstrap-bundle-id" class="input" type="text" placeholder="Leave blank to use default dev.zerostore.app" />
+              </div>
+            </div>
+
+            <div class="actions">
+              <button id="btn-run-bootstrap" class="btn btn-primary btn-lg">Bootstrap ZeroStore onto iPhone</button>
+            </div>
+
+            <div id="bootstrap-progress-wrap" class="progress-wrap hidden">
+              <div class="progress-bar"><div id="bootstrap-progress-fill" class="progress-fill" style="width: 0%"></div></div>
+              <p id="bootstrap-progress-label" class="mono muted"></p>
+            </div>
+            <pre id="bootstrap-result" class="code-box hidden"></pre>
+          </div>
+        </section>
+
+        <!-- TAB 3: Apple Account & Teams -->
+        <section id="tab-auth" class="tab-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Apple Account (Zero-Lottery Engine) &amp; Team Selector</h2>
+              <p class="sub">Windows-first ADI cluster + live certificate reconciliation + Personal Free Team priority.</p>
+            </div>
+            <button id="btn-repair-session" class="btn btn-danger">Repair Login Session</button>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <h3>Sign In to Apple ID</h3>
+              <label class="label">Apple ID Email</label>
+              <input id="auth-email" class="input" type="email" placeholder="you@icloud.com" />
+              <label class="label">Password</label>
+              <input id="auth-password" class="input" type="password" placeholder="Apple ID Password" />
+              <div class="actions">
+                <button id="btn-signin" class="btn btn-primary">Sign In</button>
+                <button id="btn-load-teams" class="btn btn-secondary">Load Developer Teams</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-row">
+                <h3>Anisette V3 Cluster</h3>
+                <button id="btn-check-anisette" class="btn btn-secondary">Check Health</button>
+              </div>
+              <div id="anisette-list" class="stack"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Apple Developer Teams (PLA &amp; Error 4550 Safe)</h3>
+            <p class="sub">Personal / Individual Free Teams are prioritized automatically.</p>
+            <div id="teams-list" class="stack"></div>
+          </div>
+        </section>
+
+        <!-- TAB 4: Drag-and-Drop IPA Sideloader & Tweak Injector -->
+        <section id="tab-sideload" class="tab-panel">
+          <div class="panel-header">
+            <div>
+              <h2>IPA Sideloader &amp; Mach-O Tweak Injector</h2>
+              <p class="sub">Recursive <code>PlugIns/*.appex</code> &amp; <code>Watch/*.app</code> Bundle ID rewriting prevents <code>IXErrorDomain Code=8</code>.</p>
+            </div>
+          </div>
+
+          <div id="drop-zone" class="drop-zone">
+            <p class="drop-title">Drag &amp; Drop <code>.ipa</code>, <code>.dylib</code>, or <code>.deb</code> files here</p>
+            <div class="actions">
+              <button id="btn-pick-ipa" class="btn btn-primary">Choose .ipa File</button>
+              <button id="btn-pick-tweaks" class="btn btn-secondary">Add .dylib / .deb Tweaks</button>
+              <button id="btn-clear-tweaks" class="btn btn-ghost">Clear Tweaks</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="split">
+              <div>
+                <label class="label">Selected IPA</label>
+                <input id="sideload-ipa-path" class="input" type="text" readonly placeholder="No IPA selected" />
+              </div>
+              <div>
+                <label class="label">App Metadata</label>
+                <p id="sideload-ipa-meta" class="mono muted">Inspect an IPA to view metadata</p>
+              </div>
+            </div>
+            <div class="split">
+              <div>
+                <label class="label">Custom Bundle ID (rewrites child extensions &amp; Watch apps recursively)</label>
+                <input id="sideload-bundle-id" class="input" type="text" placeholder="com.example.custom" />
+              </div>
+              <div>
+                <label class="label">Custom Display Name (optional)</label>
+                <input id="sideload-display-name" class="input" type="text" placeholder="Keep original name" />
+              </div>
+            </div>
+            <div>
+              <label class="label">Queued Tweaks (.dylib / .deb)</label>
+              <div id="tweaks-list" class="chips"></div>
+            </div>
+            <div class="actions">
+              <button id="btn-sideload-install" class="btn btn-primary btn-lg">Sign &amp; Install onto Device</button>
+            </div>
+            <div id="sideload-progress-wrap" class="progress-wrap hidden">
+              <div class="progress-bar"><div id="sideload-progress-fill" class="progress-fill" style="width: 0%"></div></div>
+              <p id="sideload-progress-label" class="mono muted"></p>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: Certs, App IDs & LAN Relay -->
+        <section id="tab-manager" class="tab-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Certificates, App IDs &amp; Local LAN Relay (0.0.0.0:6969)</h2>
+              <p class="sub">Manage Apple Developer portal slots &amp; run a private Anisette + Pairing Wi-Fi relay for ZeroStore iOS.</p>
+            </div>
+            <button id="btn-refresh-portal" class="btn btn-primary">Refresh Certs &amp; App IDs</button>
+          </div>
+
+          <div class="card">
+            <div class="card-row">
+              <div>
+                <h3>Local LAN Anisette &amp; Pairing Relay (0.0.0.0:6969)</h3>
+                <p id="relay-url-text" class="mono muted">Relay stopped. Start to serve /v3/get_headers, /pairing, and /session-bundle over Wi-Fi.</p>
+              </div>
+              <div class="actions">
+                <button id="btn-start-relay" class="btn btn-primary">Start Relay</button>
+                <button id="btn-stop-relay" class="btn btn-danger hidden">Stop Relay</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <h3>Active Development Certificates (Live Server Reconciled)</h3>
+              <div id="certs-list" class="stack"></div>
+            </div>
+            <div class="card">
+              <h3>Registered App IDs</h3>
+              <div id="appids-list" class="stack"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- 2FA Modal -->
+    <div id="modal-2fa" class="modal hidden">
+      <div class="modal-card">
+        <h3>Apple Two-Factor Authentication</h3>
+        <p id="tfa-method-label" class="sub"></p>
+
+        <label class="label">Trusted Phone (SMS Fallback)</label>
+        <div class="row">
+          <select id="tfa-phone-select" class="input"></select>
+          <button id="btn-send-sms" class="btn btn-secondary">Send SMS</button>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="tfa-is-sms" type="checkbox" />
+          <span>Verify as SMS Code</span>
+        </label>
+
+        <label class="label">6-Digit Verification Code</label>
+        <input id="tfa-code" class="input" type="text" maxlength="6" placeholder="123456" />
+
+        <div class="actions">
+          <button id="btn-submit-2fa" class="btn btn-primary">Verify Code</button>
+          <button id="btn-cancel-2fa" class="btn btn-ghost">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

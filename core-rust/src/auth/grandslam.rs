@@ -30,6 +30,14 @@ pub enum AuthStatus {
     TwoFactorRequired,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct TrustedPhoneNumber {
+    pub id: u32,
+    pub number_with_dial_code: String,
+    pub push_mode: String,
+    pub last_two_digits: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 pub struct AuthResult {
     pub status: AuthStatus,
@@ -38,6 +46,7 @@ pub struct AuthResult {
     pub two_factor_method: Option<String>,
     pub active_anisette_node: String,
     pub available_apps: Vec<String>,
+    pub trusted_phone_numbers: Vec<TrustedPhoneNumber>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +55,7 @@ pub struct PendingTwoFactorSession {
     pub adsid: String,
     pub idms_token: String,
     pub anisette: AnisetteData,
+    pub trusted_phone_numbers: Vec<TrustedPhoneNumber>,
 }
 
 /// Deterministic Apple GrandSlam (`GsService2`) SRP-6a + 2FA authentication engine.
@@ -252,13 +262,22 @@ impl GrandSlamClient {
             .or_else(|| spd_dict.get("au").and_then(|v| v.as_string()));
 
         if let Some(method) = au {
-            if method == "trustedDeviceSecondaryAuth" || method == "sms" {
+            if method == "trustedDeviceSecondaryAuth" || method == "secondaryAuth" || method == "sms" {
+                let trusted_phone_numbers = match (&adsid, &idms_token) {
+                    (Some(a), Some(t)) => {
+                        self.fetch_trusted_phone_numbers(a, t, anisette)
+                            .await
+                            .unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
                 let pending = match (adsid.clone(), idms_token.clone()) {
                     (Some(a), Some(t)) => Some(PendingTwoFactorSession {
                         apple_id: state.apple_id.clone(),
                         adsid: a,
                         idms_token: t,
                         anisette: anisette.clone(),
+                        trusted_phone_numbers: trusted_phone_numbers.clone(),
                     }),
                     _ => None,
                 };
@@ -270,6 +289,7 @@ impl GrandSlamClient {
                         two_factor_method: Some(method.to_string()),
                         active_anisette_node: anisette.source_node_id.clone(),
                         available_apps: state.gs_tokens.keys().cloned().collect(),
+                        trusted_phone_numbers,
                     },
                     pending,
                 ));
@@ -284,9 +304,89 @@ impl GrandSlamClient {
                 two_factor_method: None,
                 active_anisette_node: anisette.source_node_id.clone(),
                 available_apps: state.gs_tokens.keys().cloned().collect(),
+                trusted_phone_numbers: Vec::new(),
             },
             None,
         ))
+    }
+
+    fn gsa_origin(&self) -> String {
+        let cfg = self.anisette.current_config();
+        let raw = cfg
+            .endpoints
+            .get("GsService2")
+            .map(|e| e.url.as_str())
+            .unwrap_or("https://gsa.apple.com/grandslam/GsService2");
+        if let Ok(parsed) = url::Url::parse(raw) {
+            if let Some(host) = parsed.host_str() {
+                return match parsed.port() {
+                    Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+                    None => format!("{}://{}", parsed.scheme(), host),
+                };
+            }
+        }
+        "https://gsa.apple.com".to_string()
+    }
+
+    async fn fetch_trusted_phone_numbers(
+        &self,
+        adsid: &str,
+        idms_token: &str,
+        anisette: &AnisetteData,
+    ) -> Result<Vec<TrustedPhoneNumber>> {
+        let identity_token = B64.encode(format!("{adsid}:{idms_token}"));
+        let mut headers_map = self
+            .anisette
+            .build_headers_for_endpoint("GsService2", anisette);
+        headers_map.insert("X-Apple-Identity-Session".to_string(), identity_token);
+        headers_map.insert("Accept".to_string(), "application/json".to_string());
+        headers_map.insert("Content-Type".to_string(), "application/json".to_string());
+
+        let url = format!("{}/auth", self.gsa_origin());
+        let req_headers = AnisetteClient::to_reqwest_headers(&headers_map)?;
+        let resp = self.http.get(&url).headers(req_headers).send().await?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        if !status.is_success() {
+            return Err(parse_apple_http_or_plist_error(status.as_u16(), &bytes));
+        }
+        let val: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let mut list = Vec::new();
+        if let Some(arr) = val
+            .get("trustedPhoneNumbers")
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                let Some(id) = item.get("id").and_then(|v| v.as_u64()).map(|v| v as u32) else {
+                    continue;
+                };
+                let number_with_dial_code = item
+                    .get("numberWithDialCode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Trusted Phone")
+                    .to_string();
+                let push_mode = item
+                    .get("pushMode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("sms")
+                    .to_string();
+                let last_two_digits = item
+                    .get("lastTwoDigits")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                list.push(TrustedPhoneNumber {
+                    id,
+                    number_with_dial_code,
+                    push_mode,
+                    last_two_digits,
+                });
+            }
+        }
+        Ok(list)
     }
 
     /// Submits a 6-digit Apple 2FA verification code (trusted device push or SMS) and then
@@ -296,6 +396,7 @@ impl GrandSlamClient {
         pending: &PendingTwoFactorSession,
         code: &str,
         is_sms: bool,
+        phone_id: Option<u32>,
     ) -> Result<AuthResult> {
         let trimmed = code.trim();
         if trimmed.len() != 6 || !trimmed.chars().all(|c| c.is_ascii_digit()) {
@@ -303,6 +404,10 @@ impl GrandSlamClient {
                 message: "2FA verification code must be 6 digits".to_string(),
             });
         }
+
+        let resolved_phone_id = phone_id
+            .or_else(|| pending.trusted_phone_numbers.first().map(|p| p.id))
+            .unwrap_or(1);
 
         let identity_token = B64.encode(format!("{}:{}", pending.adsid, pending.idms_token));
         let mut headers_map = self
@@ -312,15 +417,16 @@ impl GrandSlamClient {
         headers_map.insert("Accept".to_string(), "application/json".to_string());
         headers_map.insert("Content-Type".to_string(), "application/json".to_string());
 
+        let origin = self.gsa_origin();
         let url = if is_sms {
-            "https://gsa.apple.com/auth/verify/phone/securitycode"
+            format!("{origin}/auth/verify/phone/securitycode")
         } else {
-            "https://gsa.apple.com/auth/verify/trusteddevice/securitycode"
+            format!("{origin}/auth/verify/trusteddevice/securitycode")
         };
 
         let body = if is_sms {
             serde_json::json!({
-                "phoneNumber": { "id": 1 },
+                "phoneNumber": { "id": resolved_phone_id },
                 "securityCode": { "code": trimmed },
                 "mode": "sms"
             })
@@ -333,19 +439,16 @@ impl GrandSlamClient {
         let req_headers = AnisetteClient::to_reqwest_headers(&headers_map)?;
         let resp = self
             .http
-            .post(url)
+            .post(&url)
             .headers(req_headers)
             .json(&body)
             .send()
             .await?;
 
         let status = resp.status();
+        let bytes = resp.bytes().await?;
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ZeroStoreError::HttpStatus {
-                status: status.as_u16(),
-                message: format!("2FA verification failed: {text}"),
-            });
+            return Err(parse_apple_http_or_plist_error(status.as_u16(), &bytes));
         }
 
         let mut state = load_or_create_user_state(self.keychain.as_ref(), &pending.apple_id)?;
@@ -359,10 +462,18 @@ impl GrandSlamClient {
             two_factor_method: None,
             active_anisette_node: pending.anisette.source_node_id.clone(),
             available_apps: state.gs_tokens.keys().cloned().collect(),
+            trusted_phone_numbers: pending.trusted_phone_numbers.clone(),
         })
     }
 
-    pub async fn request_sms_code(&self, pending: &PendingTwoFactorSession) -> Result<()> {
+    pub async fn request_sms_code(
+        &self,
+        pending: &PendingTwoFactorSession,
+        phone_id: Option<u32>,
+    ) -> Result<()> {
+        let resolved_phone_id = phone_id
+            .or_else(|| pending.trusted_phone_numbers.first().map(|p| p.id))
+            .unwrap_or(1);
         let identity_token = B64.encode(format!("{}:{}", pending.adsid, pending.idms_token));
         let mut headers_map = self
             .anisette
@@ -371,23 +482,23 @@ impl GrandSlamClient {
         headers_map.insert("Accept".to_string(), "application/json".to_string());
         headers_map.insert("Content-Type".to_string(), "application/json".to_string());
 
+        let url = format!("{}/auth/verify/phone", self.gsa_origin());
         let req_headers = AnisetteClient::to_reqwest_headers(&headers_map)?;
         let resp = self
             .http
-            .put("https://gsa.apple.com/auth/verify/phone")
+            .put(&url)
             .headers(req_headers)
             .json(&serde_json::json!({
-                "phoneNumber": { "id": 1 },
+                "phoneNumber": { "id": resolved_phone_id },
                 "mode": "sms"
             }))
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            return Err(ZeroStoreError::HttpStatus {
-                status: resp.status().as_u16(),
-                message: "Failed to request SMS 2FA challenge".to_string(),
-            });
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        if !status.is_success() {
+            return Err(parse_apple_http_or_plist_error(status.as_u16(), &bytes));
         }
         Ok(())
     }
@@ -431,13 +542,18 @@ impl GrandSlamClient {
         }
         let bytes = resp.bytes().await?;
         if !status.is_success() {
-            return Err(ZeroStoreError::HttpStatus {
-                status: status.as_u16(),
-                message: String::from_utf8_lossy(&bytes).into_owned(),
-            });
+            return Err(parse_apple_http_or_plist_error(status.as_u16(), &bytes));
         }
 
-        let parsed = plist::Value::from_reader(Cursor::new(&bytes))?
+        if looks_like_html(&bytes) {
+            return Err(parse_apple_http_or_plist_error(
+                if status.is_success() { 502 } else { status.as_u16() },
+                &bytes,
+            ));
+        }
+
+        let parsed = plist::Value::from_reader(Cursor::new(&bytes))
+            .map_err(|_| parse_apple_http_or_plist_error(status.as_u16(), &bytes))?
             .into_dictionary()
             .ok_or_else(|| ZeroStoreError::AppleError {
                 code: -10,
@@ -978,4 +1094,228 @@ mod tests {
         assert_eq!(repaired.device_id, state.device_id);
         assert!(repaired.gs_tokens.is_empty());
     }
+
+    #[test]
+    fn parses_html_and_412_errors_without_panicking() {
+        let html_412 = b"<!DOCTYPE html><html><head><title>412 Precondition Failed</title></head><body>Please accept terms at appleid.apple.com</body></html>";
+        let err = parse_apple_http_or_plist_error(412, html_412);
+        let msg = err.to_string();
+        assert!(msg.contains("412"));
+        assert!(msg.contains("appleid.apple.com"));
+
+        let json_err = br#"{"serviceErrors":[{"code":"-21669","message":"Incorrect verification code."}]}"#;
+        let err2 = parse_apple_http_or_plist_error(400, json_err);
+        assert!(err2.to_string().contains("-21669"));
+        assert!(err2.to_string().contains("Incorrect verification code"));
+    }
+
+    #[tokio::test]
+    async fn sms_2fa_fetches_trusted_numbers_and_submits_selected_phone_id() {
+        let gsa_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "trustedPhoneNumbers": [
+                    { "id": 1, "numberWithDialCode": "+1 (•••) •••-1111", "pushMode": "sms", "lastTwoDigits": "11" },
+                    { "id": 2, "numberWithDialCode": "+1 (•••) •••-4242", "pushMode": "sms", "lastTwoDigits": "42" }
+                ]
+            })))
+            .mount(&gsa_server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/auth/verify/phone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&gsa_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/auth/verify/phone/securitycode"))
+            .respond_with(|req: &Request| {
+                let parsed: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                if parsed["phoneNumber"]["id"] == 2 && parsed["securityCode"]["code"] == "654321" {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({}))
+                } else {
+                    ResponseTemplate::new(400).set_body_string("wrong phone id")
+                }
+            })
+            .mount(&gsa_server)
+            .await;
+
+        let mut cfg: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON).unwrap();
+        cfg.endpoints.get_mut("GsService2").unwrap().url =
+            format!("{}/grandslam/GsService2", gsa_server.uri());
+        let keychain = Arc::new(MemoryKeychainStore::new());
+        keychain
+            .set_bytes(
+                CLIENT_CONFIG_CACHE_KEY.to_string(),
+                serde_json::to_vec(&cfg).unwrap(),
+            )
+            .unwrap();
+        let anisette = Arc::new(AnisetteClient::new(keychain.clone(), None).unwrap());
+        let gs = GrandSlamClient::new(anisette.clone(), keychain.clone()).unwrap();
+
+        let dummy_ani = AnisetteData {
+            machine_id: "M".into(),
+            one_time_password: "OTP".into(),
+            routing_info: "17106176".into(),
+            local_user_id: "LU".into(),
+            device_id: "DEV".into(),
+            client_time: "2026-12-10T00:00:00Z".into(),
+            serial_no: "0".into(),
+            client_info: Some("<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.akd/1.0)>".into()),
+            user_agent: Some("akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0".into()),
+            adi_pb: None,
+            source_node_id: "win-primary".into(),
+        };
+
+        let numbers = gs
+            .fetch_trusted_phone_numbers("adsid", "idms", &dummy_ani)
+            .await
+            .unwrap();
+        assert_eq!(numbers.len(), 2);
+        assert_eq!(numbers[1].id, 2);
+
+        let pending = PendingTwoFactorSession {
+            apple_id: "sms@example.com".into(),
+            adsid: "adsid".into(),
+            idms_token: "idms".into(),
+            anisette: dummy_ani,
+            trusted_phone_numbers: numbers,
+        };
+        gs.request_sms_code(&pending, Some(2)).await.unwrap();
+        let verified = gs
+            .submit_two_factor_code(&pending, "654321", true, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(verified.status, AuthStatus::Authenticated);
+    }
+}
+
+pub(crate) fn looks_like_html(bytes: &[u8]) -> bool {
+    let sample = String::from_utf8_lossy(&bytes[..bytes.len().min(768)]).to_ascii_lowercase();
+    let trimmed = sample.trim_start();
+    if trimmed.contains("<plist") || trimmed.contains("<!doctype plist") {
+        return false;
+    }
+    trimmed.starts_with('<')
+        && (trimmed.contains("<html")
+            || trimmed.contains("<!doctype html")
+            || trimmed.contains("<head>")
+            || trimmed.contains("<title>")
+            || trimmed.contains("<body"))
+}
+
+pub(crate) fn parse_apple_http_or_plist_error(status: u16, bytes: &[u8]) -> ZeroStoreError {
+    if status == 412 {
+        return ZeroStoreError::HttpStatus {
+            status: 412,
+            message: "Apple requires accepting updated Apple ID Terms / Privacy Notice (HTTP 412). Sign in once at appleid.apple.com to accept, then retry.".to_string(),
+        };
+    }
+
+    if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        if let Some(first) = json_val
+            .get("serviceErrors")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+        {
+            let code_i64 = first
+                .get("code")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64()))
+                .unwrap_or(-1);
+            let msg = first
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Apple service error")
+                .to_string();
+            return ZeroStoreError::AppleError {
+                code: code_i64,
+                message: format!("[HTTP {status}] {msg}"),
+            };
+        }
+        if let Some(msg) = json_val.get("error").and_then(|v| v.as_str()) {
+            return ZeroStoreError::HttpStatus {
+                status,
+                message: msg.to_string(),
+            };
+        }
+    }
+
+    if looks_like_html(bytes) {
+        let raw = String::from_utf8_lossy(bytes);
+        let summary = extract_html_summary(&raw);
+        let hint = if status == 503 || status == 502 {
+            " (Apple edge unavailable or rate-limited; try failover or wait briefly)"
+        } else {
+            ""
+        };
+        return ZeroStoreError::HttpStatus {
+            status,
+            message: format!("Apple returned HTML page (HTTP {status}): {summary}{hint}"),
+        };
+    }
+
+    if let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_reader(Cursor::new(bytes)) {
+        let st = dict
+            .get("Response")
+            .and_then(|v| v.as_dictionary())
+            .and_then(|d| d.get("Status"))
+            .and_then(|v| v.as_dictionary())
+            .or_else(|| dict.get("Status").and_then(|v| v.as_dictionary()));
+        if let Some(st) = st {
+            let ec = st.get("ec").and_then(|v| v.as_signed_integer()).unwrap_or(-1);
+            let em = st
+                .get("em")
+                .and_then(|v| v.as_string())
+                .unwrap_or("Apple error")
+                .to_string();
+            return ZeroStoreError::AppleError {
+                code: ec,
+                message: em,
+            };
+        }
+    }
+
+    let text = String::from_utf8_lossy(bytes).trim().to_string();
+    let snippet: String = text.chars().take(240).collect();
+    ZeroStoreError::HttpStatus {
+        status,
+        message: if snippet.is_empty() {
+            format!("HTTP {status} with empty body")
+        } else {
+            snippet
+        },
+    }
+}
+
+fn extract_html_summary(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    if let (Some(start), Some(end)) = (lower.find("<title>"), lower.find("</title>")) {
+        if end > start + 7 {
+            let title = html[start + 7..end].trim();
+            if !title.is_empty() {
+                return title.chars().take(160).collect();
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+            }
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+        if out.len() >= 180 {
+            break;
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }

@@ -19,7 +19,6 @@ echo "==> 2. Generating Swift UniFFI bindings..."
 mkdir -p "${CORE_DIR}/target/bindings" "${CORE_DIR}/target/xcframework-headers" "${GENERATED_DIR}"
 (cd "${CORE_DIR}" && cargo run --bin uniffi-bindgen --features bindgen-cli -- generate \
   --library "${CORE_DIR}/target/aarch64-apple-ios/release/libzerostore_core.a" \
-  --config "${CORE_DIR}/uniffi.toml" \
   --language swift \
   --out-dir "${CORE_DIR}/target/bindings")
 

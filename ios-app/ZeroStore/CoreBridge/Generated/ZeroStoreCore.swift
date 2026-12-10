@@ -649,17 +649,35 @@ public protocol ZeroStoreEngineProtocol: AnyObject, Sendable {
     
     func checkAnisetteNodesHealth() async  -> [AnisetteNodeStatus]
     
+    func deleteAppId(appleId: String, teamId: String, appIdId: String) async throws 
+    
+    /**
+     * Exports a unified JSON session bundle containing `adi.pb`, `X-Mme-Device-Id`,
+     * 365-day `.p12` signing certificate + private key, and device pairing files.
+     */
+    func exportSessionBundle(appleId: String, mobiledevicepairingBytes: Data?, rppairingBytes: Data?) throws  -> Data
+    
     func getActiveAppleId() throws  -> String?
     
     func getAnisetteNodeStatuses()  -> [AnisetteNodeStatus]
     
     func hasValidCachedSession(appleId: String) throws  -> Bool
     
+    /**
+     * Imports a unified ZeroStore session bundle exported from ZeroLoader (or another device),
+     * persisting `adi.pb`, `X-Mme-Device-Id`, cached 365-day certs, and tokens into Keychain.
+     */
+    func importSessionBundle(bundleBytes: Data) throws  -> ImportedSessionSummary
+    
     func inspectIpa(ipaPath: String) throws  -> IpaMetadata
     
     func inspectPairingFile(pairingBytes: Data) throws  -> PairingSummary
     
     func installIpa(pairingBytes: Data, loopbackIp: String, ipaPath: String, callback: InstallProgressCallback?) async throws 
+    
+    func listAppIds(appleId: String, teamId: String) async throws  -> [AppIdRecord]
+    
+    func listDevelopmentCertificates(appleId: String, teamId: String) async throws  -> [DevelopmentCertificateInfo]
     
     func listInstalledApps(pairingBytes: Data, loopbackIp: String) async throws  -> [InstalledAppInfo]
     
@@ -681,6 +699,12 @@ public protocol ZeroStoreEngineProtocol: AnyObject, Sendable {
     
     func requestSmsTwoFactor() async throws 
     
+    func requestSmsTwoFactorForPhone(phoneId: UInt32?) async throws 
+    
+    func revokeDevelopmentCertificate(appleId: String, teamId: String, serialNumber: String) async throws 
+    
+    func selectTeam(appleId: String, teamId: String) throws 
+    
     func setLocalAdiProvider(provider: LocalAdiProvider?) 
     
     func setRemoteConfigUrl(url: String?) 
@@ -692,6 +716,8 @@ public protocol ZeroStoreEngineProtocol: AnyObject, Sendable {
     func signIpa(config: SignConfig) throws  -> IpaMetadata
     
     func submitTwoFactorCode(code: String, isSms: Bool) async throws  -> AuthResult
+    
+    func submitTwoFactorCodeForPhone(code: String, isSms: Bool, phoneId: UInt32?) async throws  -> AuthResult
     
 }
 open class ZeroStoreEngine: ZeroStoreEngineProtocol, @unchecked Sendable {
@@ -774,6 +800,38 @@ open func checkAnisetteNodesHealth()async  -> [AnisetteNodeStatus]  {
         )
 }
     
+open func deleteAppId(appleId: String, teamId: String, appIdId: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zerostore_core_fn_method_zerostoreengine_delete_app_id(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(appleId),FfiConverterString.lower(teamId),FfiConverterString.lower(appIdId)
+                )
+            },
+            pollFunc: ffi_zerostore_core_rust_future_poll_void,
+            completeFunc: ffi_zerostore_core_rust_future_complete_void,
+            freeFunc: ffi_zerostore_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeZeroStoreError_lift
+        )
+}
+    
+    /**
+     * Exports a unified JSON session bundle containing `adi.pb`, `X-Mme-Device-Id`,
+     * 365-day `.p12` signing certificate + private key, and device pairing files.
+     */
+open func exportSessionBundle(appleId: String, mobiledevicepairingBytes: Data?, rppairingBytes: Data?)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeZeroStoreError_lift) {
+        uniffiCallStatus in
+    uniffi_zerostore_core_fn_method_zerostoreengine_export_session_bundle(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(appleId),
+        FfiConverterOptionData.lower(mobiledevicepairingBytes),
+        FfiConverterOptionData.lower(rppairingBytes),uniffiCallStatus
+    )
+})
+}
+    
 open func getActiveAppleId()throws  -> String?  {
     return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeZeroStoreError_lift) {
         uniffiCallStatus in
@@ -798,6 +856,20 @@ open func hasValidCachedSession(appleId: String)throws  -> Bool  {
     uniffi_zerostore_core_fn_method_zerostoreengine_has_valid_cached_session(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(appleId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Imports a unified ZeroStore session bundle exported from ZeroLoader (or another device),
+     * persisting `adi.pb`, `X-Mme-Device-Id`, cached 365-day certs, and tokens into Keychain.
+     */
+open func importSessionBundle(bundleBytes: Data)throws  -> ImportedSessionSummary  {
+    return try  FfiConverterTypeImportedSessionSummary_lift(try rustCallWithError(FfiConverterTypeZeroStoreError_lift) {
+        uniffiCallStatus in
+    uniffi_zerostore_core_fn_method_zerostoreengine_import_session_bundle(
+            self.uniffiCloneHandle(),
+        FfiConverterData.lower(bundleBytes),uniffiCallStatus
     )
 })
 }
@@ -834,6 +906,38 @@ open func installIpa(pairingBytes: Data, loopbackIp: String, ipaPath: String, ca
             completeFunc: ffi_zerostore_core_rust_future_complete_void,
             freeFunc: ffi_zerostore_core_rust_future_free_void,
             liftFunc: { $0 },
+            errorHandler: FfiConverterTypeZeroStoreError_lift
+        )
+}
+    
+open func listAppIds(appleId: String, teamId: String)async throws  -> [AppIdRecord]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zerostore_core_fn_method_zerostoreengine_list_app_ids(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(appleId),FfiConverterString.lower(teamId)
+                )
+            },
+            pollFunc: ffi_zerostore_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zerostore_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zerostore_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeAppIdRecord.lift,
+            errorHandler: FfiConverterTypeZeroStoreError_lift
+        )
+}
+    
+open func listDevelopmentCertificates(appleId: String, teamId: String)async throws  -> [DevelopmentCertificateInfo]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zerostore_core_fn_method_zerostoreengine_list_development_certificates(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(appleId),FfiConverterString.lower(teamId)
+                )
+            },
+            pollFunc: ffi_zerostore_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zerostore_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zerostore_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeDevelopmentCertificateInfo.lift,
             errorHandler: FfiConverterTypeZeroStoreError_lift
         )
 }
@@ -964,6 +1068,48 @@ open func requestSmsTwoFactor()async throws   {
         )
 }
     
+open func requestSmsTwoFactorForPhone(phoneId: UInt32?)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zerostore_core_fn_method_zerostoreengine_request_sms_two_factor_for_phone(
+                        self.uniffiCloneHandle(),FfiConverterOptionUInt32.lower(phoneId)
+                )
+            },
+            pollFunc: ffi_zerostore_core_rust_future_poll_void,
+            completeFunc: ffi_zerostore_core_rust_future_complete_void,
+            freeFunc: ffi_zerostore_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeZeroStoreError_lift
+        )
+}
+    
+open func revokeDevelopmentCertificate(appleId: String, teamId: String, serialNumber: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zerostore_core_fn_method_zerostoreengine_revoke_development_certificate(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(appleId),FfiConverterString.lower(teamId),FfiConverterString.lower(serialNumber)
+                )
+            },
+            pollFunc: ffi_zerostore_core_rust_future_poll_void,
+            completeFunc: ffi_zerostore_core_rust_future_complete_void,
+            freeFunc: ffi_zerostore_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeZeroStoreError_lift
+        )
+}
+    
+open func selectTeam(appleId: String, teamId: String)throws   {try rustCallWithError(FfiConverterTypeZeroStoreError_lift) {
+        uniffiCallStatus in
+    uniffi_zerostore_core_fn_method_zerostoreengine_select_team(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(appleId),
+        FfiConverterString.lower(teamId),uniffiCallStatus
+    )
+}
+}
+    
 open func setLocalAdiProvider(provider: LocalAdiProvider?)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zerostore_core_fn_method_zerostoreengine_set_local_adi_provider(
@@ -1023,6 +1169,22 @@ open func submitTwoFactorCode(code: String, isSms: Bool)async throws  -> AuthRes
             rustFutureFunc: {
                 uniffi_zerostore_core_fn_method_zerostoreengine_submit_two_factor_code(
                         self.uniffiCloneHandle(),FfiConverterString.lower(code),FfiConverterBool.lower(isSms)
+                )
+            },
+            pollFunc: ffi_zerostore_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zerostore_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zerostore_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeAuthResult_lift,
+            errorHandler: FfiConverterTypeZeroStoreError_lift
+        )
+}
+    
+open func submitTwoFactorCodeForPhone(code: String, isSms: Bool, phoneId: UInt32?)async throws  -> AuthResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zerostore_core_fn_method_zerostoreengine_submit_two_factor_code_for_phone(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(code),FfiConverterBool.lower(isSms),FfiConverterOptionUInt32.lower(phoneId)
                 )
             },
             pollFunc: ffi_zerostore_core_rust_future_poll_rust_buffer,
@@ -1224,16 +1386,18 @@ public struct AuthResult: Equatable, Hashable {
     public let twoFactorMethod: String?
     public let activeAnisetteNode: String
     public let availableApps: [String]
+    public let trustedPhoneNumbers: [TrustedPhoneNumber]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(status: AuthStatus, appleId: String, adsid: String?, twoFactorMethod: String?, activeAnisetteNode: String, availableApps: [String]) {
+    public init(status: AuthStatus, appleId: String, adsid: String?, twoFactorMethod: String?, activeAnisetteNode: String, availableApps: [String], trustedPhoneNumbers: [TrustedPhoneNumber]) {
         self.status = status
         self.appleId = appleId
         self.adsid = adsid
         self.twoFactorMethod = twoFactorMethod
         self.activeAnisetteNode = activeAnisetteNode
         self.availableApps = availableApps
+        self.trustedPhoneNumbers = trustedPhoneNumbers
     }
 
     
@@ -1257,7 +1421,8 @@ public struct FfiConverterTypeAuthResult: FfiConverterRustBuffer {
                 adsid: FfiConverterOptionString.read(from: &buf), 
                 twoFactorMethod: FfiConverterOptionString.read(from: &buf), 
                 activeAnisetteNode: FfiConverterString.read(from: &buf), 
-                availableApps: FfiConverterSequenceString.read(from: &buf)
+                availableApps: FfiConverterSequenceString.read(from: &buf), 
+                trustedPhoneNumbers: FfiConverterSequenceTypeTrustedPhoneNumber.read(from: &buf)
         )
     }
 
@@ -1268,6 +1433,7 @@ public struct FfiConverterTypeAuthResult: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.twoFactorMethod, into: &buf)
         FfiConverterString.write(value.activeAnisetteNode, into: &buf)
         FfiConverterSequenceString.write(value.availableApps, into: &buf)
+        FfiConverterSequenceTypeTrustedPhoneNumber.write(value.trustedPhoneNumbers, into: &buf)
     }
 }
 
@@ -1291,13 +1457,19 @@ public struct DeveloperTeam: Equatable, Hashable {
     public let teamId: String
     public let name: String
     public let teamType: String
+    public let status: String
+    public let isFreePersonal: Bool
+    public let selected: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(teamId: String, name: String, teamType: String) {
+    public init(teamId: String, name: String, teamType: String, status: String, isFreePersonal: Bool, selected: Bool) {
         self.teamId = teamId
         self.name = name
         self.teamType = teamType
+        self.status = status
+        self.isFreePersonal = isFreePersonal
+        self.selected = selected
     }
 
     
@@ -1318,7 +1490,10 @@ public struct FfiConverterTypeDeveloperTeam: FfiConverterRustBuffer {
             try DeveloperTeam(
                 teamId: FfiConverterString.read(from: &buf), 
                 name: FfiConverterString.read(from: &buf), 
-                teamType: FfiConverterString.read(from: &buf)
+                teamType: FfiConverterString.read(from: &buf), 
+                status: FfiConverterString.read(from: &buf), 
+                isFreePersonal: FfiConverterBool.read(from: &buf), 
+                selected: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -1326,6 +1501,9 @@ public struct FfiConverterTypeDeveloperTeam: FfiConverterRustBuffer {
         FfiConverterString.write(value.teamId, into: &buf)
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterString.write(value.teamType, into: &buf)
+        FfiConverterString.write(value.status, into: &buf)
+        FfiConverterBool.write(value.isFreePersonal, into: &buf)
+        FfiConverterBool.write(value.selected, into: &buf)
     }
 }
 
@@ -1342,6 +1520,76 @@ public func FfiConverterTypeDeveloperTeam_lift(_ buf: RustBuffer) throws -> Deve
 #endif
 @Sendable public func FfiConverterTypeDeveloperTeam_lower(_ value: DeveloperTeam) -> RustBuffer {
     return FfiConverterTypeDeveloperTeam.lower(value)
+}
+
+
+public struct DevelopmentCertificateInfo: Equatable, Hashable {
+    public let serialNumber: String
+    public let name: String
+    public let machineName: String
+    public let expirationDate: String
+    public let statusCode: Int64
+    public let isZerostore: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(serialNumber: String, name: String, machineName: String, expirationDate: String, statusCode: Int64, isZerostore: Bool) {
+        self.serialNumber = serialNumber
+        self.name = name
+        self.machineName = machineName
+        self.expirationDate = expirationDate
+        self.statusCode = statusCode
+        self.isZerostore = isZerostore
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension DevelopmentCertificateInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDevelopmentCertificateInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DevelopmentCertificateInfo {
+        return
+            try DevelopmentCertificateInfo(
+                serialNumber: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                machineName: FfiConverterString.read(from: &buf), 
+                expirationDate: FfiConverterString.read(from: &buf), 
+                statusCode: FfiConverterInt64.read(from: &buf), 
+                isZerostore: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DevelopmentCertificateInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.serialNumber, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.machineName, into: &buf)
+        FfiConverterString.write(value.expirationDate, into: &buf)
+        FfiConverterInt64.write(value.statusCode, into: &buf)
+        FfiConverterBool.write(value.isZerostore, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDevelopmentCertificateInfo_lift(_ buf: RustBuffer) throws -> DevelopmentCertificateInfo {
+    return try FfiConverterTypeDevelopmentCertificateInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeDevelopmentCertificateInfo_lower(_ value: DevelopmentCertificateInfo) -> RustBuffer {
+    return FfiConverterTypeDevelopmentCertificateInfo.lower(value)
 }
 
 
@@ -1404,6 +1652,80 @@ public func FfiConverterTypeDeviceDetails_lift(_ buf: RustBuffer) throws -> Devi
 #endif
 @Sendable public func FfiConverterTypeDeviceDetails_lower(_ value: DeviceDetails) -> RustBuffer {
     return FfiConverterTypeDeviceDetails.lower(value)
+}
+
+
+public struct ImportedSessionSummary: Equatable, Hashable {
+    public let appleId: String
+    public let hasAdiPb: Bool
+    public let hasCachedCert: Bool
+    public let hasSessionTokens: Bool
+    public let selectedTeamId: String?
+    public let mobiledevicepairingBytes: Data?
+    public let rppairingBytes: Data?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(appleId: String, hasAdiPb: Bool, hasCachedCert: Bool, hasSessionTokens: Bool, selectedTeamId: String?, mobiledevicepairingBytes: Data?, rppairingBytes: Data?) {
+        self.appleId = appleId
+        self.hasAdiPb = hasAdiPb
+        self.hasCachedCert = hasCachedCert
+        self.hasSessionTokens = hasSessionTokens
+        self.selectedTeamId = selectedTeamId
+        self.mobiledevicepairingBytes = mobiledevicepairingBytes
+        self.rppairingBytes = rppairingBytes
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ImportedSessionSummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeImportedSessionSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ImportedSessionSummary {
+        return
+            try ImportedSessionSummary(
+                appleId: FfiConverterString.read(from: &buf), 
+                hasAdiPb: FfiConverterBool.read(from: &buf), 
+                hasCachedCert: FfiConverterBool.read(from: &buf), 
+                hasSessionTokens: FfiConverterBool.read(from: &buf), 
+                selectedTeamId: FfiConverterOptionString.read(from: &buf), 
+                mobiledevicepairingBytes: FfiConverterOptionData.read(from: &buf), 
+                rppairingBytes: FfiConverterOptionData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ImportedSessionSummary, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.appleId, into: &buf)
+        FfiConverterBool.write(value.hasAdiPb, into: &buf)
+        FfiConverterBool.write(value.hasCachedCert, into: &buf)
+        FfiConverterBool.write(value.hasSessionTokens, into: &buf)
+        FfiConverterOptionString.write(value.selectedTeamId, into: &buf)
+        FfiConverterOptionData.write(value.mobiledevicepairingBytes, into: &buf)
+        FfiConverterOptionData.write(value.rppairingBytes, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeImportedSessionSummary_lift(_ buf: RustBuffer) throws -> ImportedSessionSummary {
+    return try FfiConverterTypeImportedSessionSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeImportedSessionSummary_lower(_ value: ImportedSessionSummary) -> RustBuffer {
+    return FfiConverterTypeImportedSessionSummary.lower(value)
 }
 
 
@@ -1828,6 +2150,68 @@ public func FfiConverterTypeSignConfig_lift(_ buf: RustBuffer) throws -> SignCon
 #endif
 @Sendable public func FfiConverterTypeSignConfig_lower(_ value: SignConfig) -> RustBuffer {
     return FfiConverterTypeSignConfig.lower(value)
+}
+
+
+public struct TrustedPhoneNumber: Equatable, Hashable {
+    public let id: UInt32
+    public let numberWithDialCode: String
+    public let pushMode: String
+    public let lastTwoDigits: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: UInt32, numberWithDialCode: String, pushMode: String, lastTwoDigits: String) {
+        self.id = id
+        self.numberWithDialCode = numberWithDialCode
+        self.pushMode = pushMode
+        self.lastTwoDigits = lastTwoDigits
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension TrustedPhoneNumber: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrustedPhoneNumber: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrustedPhoneNumber {
+        return
+            try TrustedPhoneNumber(
+                id: FfiConverterUInt32.read(from: &buf), 
+                numberWithDialCode: FfiConverterString.read(from: &buf), 
+                pushMode: FfiConverterString.read(from: &buf), 
+                lastTwoDigits: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrustedPhoneNumber, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.id, into: &buf)
+        FfiConverterString.write(value.numberWithDialCode, into: &buf)
+        FfiConverterString.write(value.pushMode, into: &buf)
+        FfiConverterString.write(value.lastTwoDigits, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrustedPhoneNumber_lift(_ buf: RustBuffer) throws -> TrustedPhoneNumber {
+    return try FfiConverterTypeTrustedPhoneNumber.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeTrustedPhoneNumber_lower(_ value: TrustedPhoneNumber) -> RustBuffer {
+    return FfiConverterTypeTrustedPhoneNumber.lower(value)
 }
 
 
@@ -2684,6 +3068,30 @@ public func FfiConverterCallbackInterfaceLocalAdiProvider_lift(_ handle: UInt64)
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
     typealias SwiftType = UInt64?
 
@@ -2878,6 +3286,31 @@ fileprivate struct FfiConverterSequenceTypeAnisetteNodeStatus: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeAppIdRecord: FfiConverterRustBuffer {
+    typealias SwiftType = [AppIdRecord]
+
+    public static func write(_ value: [AppIdRecord], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeAppIdRecord.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [AppIdRecord] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [AppIdRecord]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeAppIdRecord.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeDeveloperTeam: FfiConverterRustBuffer {
     typealias SwiftType = [DeveloperTeam]
 
@@ -2903,6 +3336,31 @@ fileprivate struct FfiConverterSequenceTypeDeveloperTeam: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeDevelopmentCertificateInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [DevelopmentCertificateInfo]
+
+    public static func write(_ value: [DevelopmentCertificateInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeDevelopmentCertificateInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [DevelopmentCertificateInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [DevelopmentCertificateInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeDevelopmentCertificateInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeInstalledAppInfo: FfiConverterRustBuffer {
     typealias SwiftType = [InstalledAppInfo]
 
@@ -2920,6 +3378,31 @@ fileprivate struct FfiConverterSequenceTypeInstalledAppInfo: FfiConverterRustBuf
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeInstalledAppInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeTrustedPhoneNumber: FfiConverterRustBuffer {
+    typealias SwiftType = [TrustedPhoneNumber]
+
+    public static func write(_ value: [TrustedPhoneNumber], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeTrustedPhoneNumber.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrustedPhoneNumber] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [TrustedPhoneNumber]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeTrustedPhoneNumber.read(from: &buf))
         }
         return seq
     }
@@ -3017,6 +3500,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zerostore_core_checksum_method_zerostoreengine_check_anisette_nodes_health() != 17496) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_zerostore_core_checksum_method_zerostoreengine_delete_app_id() != 3243) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zerostore_core_checksum_method_zerostoreengine_export_session_bundle() != 5985) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_zerostore_core_checksum_method_zerostoreengine_get_active_apple_id() != 13837) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3026,6 +3515,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zerostore_core_checksum_method_zerostoreengine_has_valid_cached_session() != 9610) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_zerostore_core_checksum_method_zerostoreengine_import_session_bundle() != 24376) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_zerostore_core_checksum_method_zerostoreengine_inspect_ipa() != 24882) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3033,6 +3525,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zerostore_core_checksum_method_zerostoreengine_install_ipa() != 52599) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zerostore_core_checksum_method_zerostoreengine_list_app_ids() != 31800) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zerostore_core_checksum_method_zerostoreengine_list_development_certificates() != 38055) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zerostore_core_checksum_method_zerostoreengine_list_installed_apps() != 54613) {
@@ -3059,6 +3557,15 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zerostore_core_checksum_method_zerostoreengine_request_sms_two_factor() != 50468) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_zerostore_core_checksum_method_zerostoreengine_request_sms_two_factor_for_phone() != 61454) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zerostore_core_checksum_method_zerostoreengine_revoke_development_certificate() != 31435) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zerostore_core_checksum_method_zerostoreengine_select_team() != 63535) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_zerostore_core_checksum_method_zerostoreengine_set_local_adi_provider() != 3331) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3075,6 +3582,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zerostore_core_checksum_method_zerostoreengine_submit_two_factor_code() != 48610) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zerostore_core_checksum_method_zerostoreengine_submit_two_factor_code_for_phone() != 43986) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zerostore_core_checksum_constructor_zerostoreengine_new() != 61326) {

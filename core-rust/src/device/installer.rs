@@ -7,15 +7,19 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use idevice::afc::opcode::AfcFopenMode;
 use idevice::afc::AfcClient;
+use idevice::amfi::AmfiClient;
+use idevice::house_arrest::HouseArrestClient;
 use idevice::installation_proxy::InstallationProxyClient;
 use idevice::lockdown::LockdownClient;
 use idevice::misagent::MisagentClient;
 use idevice::pairing_file::PairingFile;
 use idevice::provider::{IdeviceProvider, TcpProvider};
 use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocket};
+use idevice::usbmuxd::{Connection as UsbmuxConnection, UsbmuxdAddr, UsbmuxdConnection};
 use idevice::IdeviceService;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
 use crate::error::{Result, ZeroStoreError};
 
@@ -43,6 +47,26 @@ pub struct DeviceDetails {
     pub device_name: String,
     pub product_type: String,
     pub ios_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsbmuxdHealthReport {
+    pub reachable: bool,
+    pub daemon_endpoint: String,
+    pub device_count: u32,
+    pub guidance: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectedDeviceInfo {
+    pub udid: String,
+    pub device_id: u32,
+    pub connection_type: String,
+    pub device_name: String,
+    pub product_type: String,
+    pub ios_version: String,
+    pub paired: bool,
+    pub developer_mode_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
@@ -261,6 +285,15 @@ pub async fn install_ipa_over_loopback(
     ipa_path: &Path,
     callback: Option<Arc<dyn InstallProgressCallback>>,
 ) -> Result<()> {
+    let provider = build_tcp_provider(pairing_bytes, loopback_ip)?;
+    upload_and_install_with_provider(&provider, ipa_path, callback).await
+}
+
+async fn upload_and_install_with_provider<P: IdeviceProvider>(
+    provider: &P,
+    ipa_path: &Path,
+    callback: Option<Arc<dyn InstallProgressCallback>>,
+) -> Result<()> {
     if !ipa_path.is_file() {
         return Err(ZeroStoreError::InvalidInput {
             message: format!("Signed IPA not found: {}", ipa_path.display()),
@@ -268,11 +301,10 @@ pub async fn install_ipa_over_loopback(
     }
 
     if let Some(cb) = &callback {
-        cb.on_progress(5, "Connecting to loopback tunnel".to_string());
+        cb.on_progress(5, "Connecting to device services".to_string());
     }
 
-    let provider = build_tcp_provider(pairing_bytes, loopback_ip)?;
-    let mut afc = AfcClient::connect(&provider)
+    let mut afc = AfcClient::connect(provider)
         .await
         .map_err(|e| ZeroStoreError::DeviceInstall {
             message: format!("AFC connect failed: {e}"),
@@ -314,7 +346,7 @@ pub async fn install_ipa_over_loopback(
         cb.on_progress(45, "Installing via installation_proxy".to_string());
     }
 
-    let mut inst = InstallationProxyClient::connect(&provider)
+    let mut inst = InstallationProxyClient::connect(provider)
         .await
         .map_err(|e| ZeroStoreError::DeviceInstall {
             message: format!("InstallationProxy connect failed: {e}"),
@@ -342,6 +374,288 @@ pub async fn install_ipa_over_loopback(
     }
 
     Ok(())
+}
+
+/// Checks `usbmuxd` / Apple Mobile Device Service availability and gives actionable recovery hints.
+pub async fn check_usbmuxd_health() -> UsbmuxdHealthReport {
+    let endpoint = default_usbmuxd_endpoint_description();
+    match UsbmuxdConnection::default().await {
+        Ok(mut conn) => match conn.get_devices().await {
+            Ok(devs) => UsbmuxdHealthReport {
+                reachable: true,
+                daemon_endpoint: endpoint,
+                device_count: devs.len() as u32,
+                guidance: if devs.is_empty() {
+                    "usbmuxd is running. Connect your iPhone via USB and tap 'Trust This Computer'.".to_string()
+                } else {
+                    format!("usbmuxd healthy ({} connected device(s)).", devs.len())
+                },
+            },
+            Err(e) => UsbmuxdHealthReport {
+                reachable: false,
+                daemon_endpoint: endpoint,
+                device_count: 0,
+                guidance: usbmuxd_recovery_guidance(&e.to_string()),
+            },
+        },
+        Err(e) => UsbmuxdHealthReport {
+            reachable: false,
+            daemon_endpoint: endpoint,
+            device_count: 0,
+            guidance: usbmuxd_recovery_guidance(&e.to_string()),
+        },
+    }
+}
+
+/// Lists USB & Wi-Fi iOS devices visible via `usbmuxd` along with Lockdown & Developer Mode info.
+pub async fn list_connected_usbmux_devices() -> Result<Vec<ConnectedDeviceInfo>> {
+    let mut conn = UsbmuxdConnection::default()
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: usbmuxd_recovery_guidance(&e.to_string()),
+        })?;
+    let devs = conn
+        .get_devices()
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!("Failed querying usbmuxd devices: {e}"),
+        })?;
+
+    let mut out = Vec::new();
+    for dev in devs {
+        let conn_label = match &dev.connection_type {
+            UsbmuxConnection::Usb => "USB".to_string(),
+            UsbmuxConnection::Network(ip) => format!("Wi-Fi ({ip})"),
+            UsbmuxConnection::Unknown(s) => s.clone(),
+        };
+
+        let paired = conn.get_pair_record(&dev.udid).await.is_ok();
+        let provider = dev.to_provider(UsbmuxdAddr::default(), "ZeroLoader");
+
+        let mut device_name = "iOS Device".to_string();
+        let mut product_type = "iPhone".to_string();
+        let mut ios_version = "Unknown".to_string();
+        let mut developer_mode_enabled = None;
+
+        if let Ok(mut lockdown) = LockdownClient::connect(&provider).await {
+            if let Ok(pf) = provider.get_pairing_file().await {
+                let _ = lockdown.start_session(&pf).await;
+            }
+            if let Ok(v) = lockdown.get_value(Some("DeviceName"), None).await {
+                if let Some(s) = v.as_string() {
+                    device_name = s.to_string();
+                }
+            }
+            if let Ok(v) = lockdown.get_value(Some("ProductType"), None).await {
+                if let Some(s) = v.as_string() {
+                    product_type = s.to_string();
+                }
+            }
+            if let Ok(v) = lockdown.get_value(Some("ProductVersion"), None).await {
+                if let Some(s) = v.as_string() {
+                    ios_version = s.to_string();
+                }
+            }
+            if let Ok(v) = lockdown
+                .get_value(Some("DeveloperModeStatus"), Some("com.apple.security.mac.amfi"))
+                .await
+            {
+                developer_mode_enabled = v.as_boolean();
+            }
+        }
+
+        out.push(ConnectedDeviceInfo {
+            udid: dev.udid,
+            device_id: dev.device_id,
+            connection_type: conn_label,
+            device_name,
+            product_type,
+            ios_version,
+            paired,
+            developer_mode_enabled,
+        });
+    }
+    Ok(out)
+}
+
+/// Ensures the device is paired over `usbmuxd` (reading existing pair record or running
+/// `lockdownd.pair`) and returns `(mobiledevicepairing_bytes, rppairing_bytes)`.
+pub async fn ensure_usb_pairing_bundle(udid: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut conn = UsbmuxdConnection::default()
+        .await
+        .map_err(|e| ZeroStoreError::Pairing {
+            message: usbmuxd_recovery_guidance(&e.to_string()),
+        })?;
+    let dev = conn
+        .get_device(udid)
+        .await
+        .map_err(|e| ZeroStoreError::Pairing {
+            message: format!("Device '{udid}' not found on usbmuxd: {e}"),
+        })?;
+
+    let pairing_file = match conn.get_pair_record(udid).await {
+        Ok(pf) => pf,
+        Err(_) => {
+            let buid = conn
+                .get_buid()
+                .await
+                .unwrap_or_else(|_| Uuid::new_v4().to_string().to_uppercase());
+            let host_id = Uuid::new_v4().to_string().to_uppercase();
+            let provider = dev.to_provider(UsbmuxdAddr::default(), "ZeroLoader");
+            let mut lockdown =
+                LockdownClient::connect(&provider)
+                    .await
+                    .map_err(|e| ZeroStoreError::Pairing {
+                        message: format!("Failed connecting to lockdownd for pairing: {e}"),
+                    })?;
+            let pf = lockdown
+                .pair(host_id, buid, Some("ZeroLoader"))
+                .await
+                .map_err(|e| ZeroStoreError::Pairing {
+                    message: format!("USB device pairing failed (tap Trust on iPhone): {e}"),
+                })?;
+            let serialized = pf
+                .clone()
+                .serialize()
+                .map_err(|e| ZeroStoreError::Pairing {
+                    message: format!("Failed serializing pairing file: {e}"),
+                })?;
+            let _ = conn.save_pair_record(udid, serialized).await;
+            pf
+        }
+    };
+
+    let mobiledevice_bytes = pairing_file
+        .serialize()
+        .map_err(|e| ZeroStoreError::Pairing {
+            message: format!("Failed serializing .mobiledevicepairing: {e}"),
+        })?;
+    let rp_bytes = RpPairingFile::generate("ZeroLoader").to_bytes();
+    Ok((mobiledevice_bytes, rp_bytes))
+}
+
+pub async fn reveal_developer_mode_usbmux(udid: &str) -> Result<()> {
+    let mut conn = UsbmuxdConnection::default()
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: usbmuxd_recovery_guidance(&e.to_string()),
+        })?;
+    let dev = conn
+        .get_device(udid)
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!("Device '{udid}' not found on usbmuxd: {e}"),
+        })?;
+    let provider = dev.to_provider(UsbmuxdAddr::default(), "ZeroLoader");
+    let mut amfi = AmfiClient::connect(&provider)
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!("Failed connecting to AMFI service: {e}"),
+        })?;
+    amfi.reveal_developer_mode_option_in_ui()
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!("Failed revealing Developer Mode toggle: {e}"),
+        })?;
+    Ok(())
+}
+
+/// Installs a signed `.ipa` directly to a `usbmuxd`-connected device (USB or Wi-Fi).
+pub async fn install_ipa_over_usbmux(
+    udid: &str,
+    ipa_path: &Path,
+    callback: Option<Arc<dyn InstallProgressCallback>>,
+) -> Result<()> {
+    let mut conn = UsbmuxdConnection::default()
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: usbmuxd_recovery_guidance(&e.to_string()),
+        })?;
+    let dev = conn
+        .get_device(udid)
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!("Device '{udid}' not found on usbmuxd: {e}"),
+        })?;
+    let provider = dev.to_provider(UsbmuxdAddr::default(), "ZeroLoader");
+    upload_and_install_with_provider(&provider, ipa_path, callback).await
+}
+
+/// Pushes pairing files and the unified session bundle directly into an installed app's
+/// `/Documents` directory using `com.apple.mobile.house_arrest` (`VendDocuments`).
+pub async fn push_files_to_app_documents(
+    udid: &str,
+    app_bundle_id: &str,
+    files: &[(&str, &[u8])],
+) -> Result<()> {
+    let mut conn = UsbmuxdConnection::default()
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: usbmuxd_recovery_guidance(&e.to_string()),
+        })?;
+    let dev = conn
+        .get_device(udid)
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!("Device '{udid}' not found on usbmuxd: {e}"),
+        })?;
+    let provider = dev.to_provider(UsbmuxdAddr::default(), "ZeroLoader");
+    let ha = HouseArrestClient::connect(&provider)
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!("HouseArrest connect failed for {app_bundle_id}: {e}"),
+        })?;
+    let mut afc = ha
+        .vend_documents(app_bundle_id)
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!("HouseArrest VendDocuments failed for {app_bundle_id}: {e}"),
+        })?;
+
+    for (filename, content) in files {
+        let remote_path = format!("/Documents/{filename}");
+        let mut fd = afc
+            .open(&remote_path, AfcFopenMode::WrOnly)
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!("Failed opening {remote_path} via AFC: {e}"),
+            })?;
+        fd.write_all(content)
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!("Failed writing {remote_path} via AFC: {e}"),
+            })?;
+        fd.close()
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!("Failed closing {remote_path} via AFC: {e}"),
+            })?;
+    }
+    Ok(())
+}
+
+fn default_usbmuxd_endpoint_description() -> String {
+    if cfg!(windows) {
+        "127.0.0.1:27015 (Apple Mobile Device Service)".to_string()
+    } else {
+        "/var/run/usbmuxd".to_string()
+    }
+}
+
+fn usbmuxd_recovery_guidance(raw_err: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "usbmuxd unreachable ({raw_err}). Start 'Apple Mobile Device Service' (Run as Admin: `net start \"Apple Mobile Device Service\"`) or install Apple Devices / iTunes from Microsoft Store."
+        )
+    } else if cfg!(target_os = "linux") {
+        format!(
+            "usbmuxd unreachable ({raw_err}). Ensure `usbmuxd` is installed and running (`sudo systemctl start usbmuxd`)."
+        )
+    } else {
+        format!(
+            "usbmuxd unreachable ({raw_err}). Reconnect USB cable and tap 'Trust This Computer' on iPhone."
+        )
+    }
 }
 
 /// Performs iOS 27+ on-device 6-digit wireless debugging RemotePairing (`_remotepairing._tcp`)
