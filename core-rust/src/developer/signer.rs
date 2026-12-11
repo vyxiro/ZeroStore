@@ -401,6 +401,7 @@ fn sign_in_workdir(
         &app_bundle_dir,
         extension_profiles,
         &mut settings,
+        "",
     )?;
 
     let signer = UnifiedSigner::new(settings);
@@ -937,6 +938,7 @@ fn embed_extension_profiles_recursive(
     current_bundle_dir: &Path,
     extension_profiles: &BTreeMap<String, Vec<u8>>,
     settings: &mut SigningSettings,
+    settings_prefix: &str,
 ) -> Result<()> {
     for sub in ["PlugIns", "Extensions", "Watch"] {
         let sub_dir = current_bundle_dir.join(sub);
@@ -954,6 +956,17 @@ fn embed_extension_profiles_recursive(
                 continue;
             }
 
+            // `apple-codesign` keys nested signing scopes with native path separators
+            // inside each bundle and `/` between bundle levels. Building the scope from
+            // the recursion (instead of a `Path` with `/`) keeps extension entitlements
+            // applied on Windows too; otherwise the appex is signed without
+            // `application-identifier` and iOS rejects it at install/launch.
+            let settings_scope = nested_settings_scope(
+                settings_prefix,
+                sub,
+                &entry.file_name().to_string_lossy(),
+            );
+
             if let Ok(rel) = path.strip_prefix(root_bundle_dir) {
                 let rel_unix = rel.to_string_lossy().replace('\\', "/");
                 let child_id = fs::read(path.join("Info.plist"))
@@ -969,13 +982,14 @@ fn embed_extension_profiles_recursive(
                 let matched_profile = child_id
                     .as_deref()
                     .and_then(|id| extension_profiles.get(id))
-                    .or_else(|| extension_profiles.get(&rel_unix));
+                    .or_else(|| extension_profiles.get(&rel_unix))
+                    .or_else(|| extension_profiles.get(&rel.to_string_lossy().to_string()));
 
                 if let Some(profile_bytes) = matched_profile {
                     fs::write(path.join("embedded.mobileprovision"), profile_bytes)?;
                     if let Some(child_ent) = extract_entitlements_xml_from_profile(profile_bytes)? {
                         settings
-                            .set_entitlements_xml(SettingsScope::Path(rel_unix), child_ent)
+                            .set_entitlements_xml(SettingsScope::Path(settings_scope.clone()), child_ent)
                             .map_err(|e| ZeroStoreError::Signing {
                                 message: format!("Failed setting extension entitlements: {e}"),
                             })?;
@@ -988,10 +1002,22 @@ fn embed_extension_profiles_recursive(
                 &path,
                 extension_profiles,
                 settings,
+                &settings_scope,
             )?;
         }
     }
     Ok(())
+}
+
+/// Builds the nested-signing scope exactly as `apple-bundles`/`apple-codesign`
+/// enumerate it: native separators within one bundle, `/` between nested bundles.
+fn nested_settings_scope(prefix: &str, directory: &str, name: &str) -> String {
+    let leaf = format!("{directory}{}{name}", std::path::MAIN_SEPARATOR);
+    if prefix.is_empty() {
+        leaf
+    } else {
+        format!("{prefix}/{leaf}")
+    }
 }
 
 fn find_main_info_plist_entry(archive: &ZipArchive<fs::File>) -> Result<String> {
@@ -1537,5 +1563,20 @@ mod tests {
         let mut dict = plist::Dictionary::new();
         rewrite_bg_task_identifiers(&mut dict, "dev.zerostore.app", "dev.zerostore.app.team1");
         assert!(!dict.contains_key("BGTaskSchedulerPermittedIdentifiers"));
+    }
+
+    #[test]
+    fn nested_settings_scope_matches_apple_codesign_layout() {
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            nested_settings_scope("", "PlugIns", "TunnelExtension.appex"),
+            format!("PlugIns{sep}TunnelExtension.appex")
+        );
+
+        let watch_app = format!("PlugIns{sep}Watch{sep}WatchApp.app");
+        assert_eq!(
+            nested_settings_scope(&watch_app, "PlugIns", "WatchExtension.appex"),
+            format!("{watch_app}/PlugIns{sep}WatchExtension.appex")
+        );
     }
 }
