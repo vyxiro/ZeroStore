@@ -271,6 +271,27 @@ fn sign_in_workdir(
         )?;
     }
 
+    // Reject stale/mismatched signing material before touching the bundle, so a revoked
+    // certificate or a profile that predates the bundle-ID rewrite cannot produce an IPA
+    // that installs but is killed at launch.
+    validate_signing_material(
+        &cfg.mobileprovision_data,
+        &cfg.cert_pem,
+        &final_bundle_id,
+        cfg.team_id.as_deref(),
+    )?;
+    for (bundle_id, profile_bytes) in extension_profiles {
+        // Profiles may also be keyed by relative path; only bundle-ID keys can be validated.
+        if !bundle_id.contains('/') {
+            validate_signing_material(
+                profile_bytes,
+                &cfg.cert_pem,
+                bundle_id,
+                cfg.team_id.as_deref(),
+            )?;
+        }
+    }
+
     if let Some(custom_name) = cfg
         .custom_display_name
         .as_deref()
@@ -615,11 +636,11 @@ fn patch_single_macho_64(slice: &mut [u8], base: usize, dylib_path: &str) -> Res
     Ok(())
 }
 
-/// Extracts the `<plist>...</plist>` dictionary embedded in a CMS-signed `.mobileprovision`
-/// file and serializes its `Entitlements` dictionary as standalone XML plist.
-pub fn extract_entitlements_xml_from_profile(profile_bytes: &[u8]) -> Result<Option<String>> {
+/// Parses the `<plist>...</plist>` dictionary embedded in a CMS-signed `.mobileprovision`
+/// file. Returns `None` when the payload is not an embedded plist.
+fn profile_plist_dict(profile_bytes: &[u8]) -> Result<Option<plist::Dictionary>> {
     let text = String::from_utf8_lossy(profile_bytes);
-    let Some(start) = text.find("<?xml") .or_else(|| text.find("<plist")) else {
+    let Some(start) = text.find("<?xml").or_else(|| text.find("<plist")) else {
         return Ok(None);
     };
     let Some(end_rel) = text[start..].find("</plist>") else {
@@ -627,10 +648,14 @@ pub fn extract_entitlements_xml_from_profile(profile_bytes: &[u8]) -> Result<Opt
     };
     let plist_slice = &text[start..start + end_rel + "</plist>".len()];
     let value = plist::Value::from_reader(Cursor::new(plist_slice.as_bytes()))?;
-    let Some(entitlements) = value
-        .as_dictionary()
-        .and_then(|d| d.get("Entitlements"))
-        .cloned()
+    Ok(value.as_dictionary().cloned())
+}
+
+/// Extracts the `<plist>...</plist>` dictionary embedded in a CMS-signed `.mobileprovision`
+/// file and serializes its `Entitlements` dictionary as standalone XML plist.
+pub fn extract_entitlements_xml_from_profile(profile_bytes: &[u8]) -> Result<Option<String>> {
+    let Some(entitlements) = profile_plist_dict(profile_bytes)?
+        .and_then(|d| d.get("Entitlements").cloned())
     else {
         return Ok(None);
     };
@@ -638,6 +663,110 @@ pub fn extract_entitlements_xml_from_profile(profile_bytes: &[u8]) -> Result<Opt
     let mut xml = Vec::new();
     entitlements.to_writer_xml(&mut xml)?;
     Ok(Some(String::from_utf8_lossy(&xml).into_owned()))
+}
+
+/// Decodes the DER bytes of a PEM-encoded X.509 certificate.
+fn pem_certificate_der(cert_pem: &str) -> Result<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    let body: String = cert_pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("-----BEGIN ") && !l.starts_with("-----END "))
+        .collect();
+    B64.decode(body).map_err(|e| ZeroStoreError::Signing {
+        message: format!("Invalid signing certificate PEM: {e}"),
+    })
+}
+
+/// Fails fast when a `.mobileprovision` cannot actually authorize the signing certificate and
+/// bundle ID we are about to use. A profile/certificate mismatch (stale cache, revoked cert,
+/// wrong team, or a bundle-ID rewrite that was not mirrored in the portal) otherwise surfaces
+/// only as an opaque install failure or an immediate launch kill by `amfid`.
+fn validate_signing_material(
+    profile_bytes: &[u8],
+    cert_pem: &str,
+    expected_bundle_id: &str,
+    expected_team_id: Option<&str>,
+) -> Result<()> {
+    let Some(dict) = profile_plist_dict(profile_bytes)? else {
+        return Err(ZeroStoreError::Signing {
+            message: format!(
+                "Provisioning profile for '{expected_bundle_id}' has no embedded plist payload"
+            ),
+        });
+    };
+
+    if let Some(expiry) = dict.get("ExpirationDate").and_then(|v| v.as_date()) {
+        let expiry_system: std::time::SystemTime = expiry.into();
+        let expiry_epoch = expiry_system
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or_default();
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or_default();
+        if expiry_epoch <= now_epoch + 300 {
+            return Err(ZeroStoreError::Signing {
+                message: format!(
+                    "Provisioning profile for '{expected_bundle_id}' expired or expires within 5 minutes (expires_at_epoch={expiry_epoch}, now_epoch={now_epoch}). Refresh the profile or sign in again before installing."
+                ),
+            });
+        }
+    }
+
+    let cert_der = pem_certificate_der(cert_pem)?;
+    if let Some(certs) = dict.get("DeveloperCertificates").and_then(|v| v.as_array()) {
+        let cert_in_profile = certs
+            .iter()
+            .filter_map(|v| v.as_data())
+            .any(|der| der == cert_der.as_slice());
+        if !cert_in_profile {
+            return Err(ZeroStoreError::Signing {
+                message: format!(
+                    "Signing certificate is not included in the provisioning profile for '{expected_bundle_id}'. The cached certificate may have been revoked or re-issued; refresh the profile before installing."
+                ),
+            });
+        }
+    }
+
+    if let Some(team_id) = expected_team_id.filter(|t| !t.trim().is_empty()) {
+        if let Some(profile_team) = dict
+            .get("TeamIdentifier")
+            .and_then(|v| v.as_array())
+            .and_then(|teams| teams.first())
+            .and_then(|v| v.as_string())
+        {
+            if profile_team != team_id {
+                return Err(ZeroStoreError::Signing {
+                    message: format!(
+                        "Provisioning profile for '{expected_bundle_id}' belongs to team '{profile_team}', but signing with team '{team_id}' was requested."
+                    ),
+                });
+            }
+        }
+    }
+
+    if let Some(entitlements) = dict.get("Entitlements").and_then(|v| v.as_dictionary()) {
+        if let Some(app_id) = entitlements
+            .get("application-identifier")
+            .and_then(|v| v.as_string())
+        {
+            let bundle_part = app_id.split_once('.').map(|(_, id)| id).unwrap_or(app_id);
+            let covers_bundle = bundle_part == "*"
+                || bundle_part == expected_bundle_id
+                || bundle_part.ends_with(&format!(".{expected_bundle_id}"));
+            if !covers_bundle {
+                return Err(ZeroStoreError::Signing {
+                    message: format!(
+                        "Provisioning profile application-identifier '{app_id}' does not cover bundle ID '{expected_bundle_id}'. Register the app ID (or re-run signing after a bundle-ID rewrite) before installing."
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn rewrite_nested_bundle_ids_recursive(
@@ -1234,6 +1363,124 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn test_certificate() -> (String, Vec<u8>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::default();
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), cert.der().to_vec())
+    }
+
+    fn fake_profile(
+        app_id: &str,
+        team_id: &str,
+        cert_der: &[u8],
+        expires_in_secs: i64,
+    ) -> Vec<u8> {
+        let mut entitlements = plist::Dictionary::new();
+        entitlements.insert(
+            "application-identifier".into(),
+            plist::Value::String(app_id.into()),
+        );
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "Entitlements".into(),
+            plist::Value::Dictionary(entitlements),
+        );
+        dict.insert(
+            "TeamIdentifier".into(),
+            plist::Value::Array(vec![plist::Value::String(team_id.into())]),
+        );
+        dict.insert(
+            "DeveloperCertificates".into(),
+            plist::Value::Array(vec![plist::Value::Data(cert_der.to_vec())]),
+        );
+        let now = std::time::SystemTime::now();
+        let expiry = if expires_in_secs >= 0 {
+            now + std::time::Duration::from_secs(expires_in_secs as u64)
+        } else {
+            now - std::time::Duration::from_secs(expires_in_secs.unsigned_abs())
+        };
+        dict.insert("ExpirationDate".into(), plist::Value::Date(expiry.into()));
+
+        let mut bytes = Vec::new();
+        plist::Value::Dictionary(dict)
+            .to_writer_xml(&mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn validates_profile_certificate_team_and_bundle_before_signing() {
+        let (cert_pem, cert_der) = test_certificate();
+        let valid = fake_profile(
+            "TEAM123.dev.zerostore.app",
+            "TEAM123",
+            &cert_der,
+            7 * 86_400,
+        );
+        assert!(validate_signing_material(
+            &valid,
+            &cert_pem,
+            "dev.zerostore.app",
+            Some("TEAM123")
+        )
+        .is_ok());
+
+        // Wildcard app IDs still cover the rewritten bundle ID.
+        let wildcard = fake_profile("TEAM123.*", "TEAM123", &cert_der, 7 * 86_400);
+        assert!(validate_signing_material(
+            &wildcard,
+            &cert_pem,
+            "dev.zerostore.app",
+            Some("TEAM123")
+        )
+        .is_ok());
+
+        let expired = fake_profile("TEAM123.dev.zerostore.app", "TEAM123", &cert_der, -60);
+        let err = validate_signing_material(
+            &expired,
+            &cert_pem,
+            "dev.zerostore.app",
+            Some("TEAM123"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("expired"), "unexpected error: {err}");
+
+        // Profile issued for the pre-rewrite bundle ID cannot sign the rewritten app.
+        let err = validate_signing_material(
+            &valid,
+            &cert_pem,
+            "dev.zerostore.app.TEAM123",
+            Some("TEAM123"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("does not cover"), "unexpected error: {err}");
+
+        let err = validate_signing_material(
+            &valid,
+            &cert_pem,
+            "dev.zerostore.app",
+            Some("OTHERTEAM"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("belongs to team"), "unexpected error: {err}");
+
+        // A re-issued certificate is no longer present in the cached profile.
+        let (other_cert_pem, _) = test_certificate();
+        let err = validate_signing_material(
+            &valid,
+            &other_cert_pem,
+            "dev.zerostore.app",
+            Some("TEAM123"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not included"), "unexpected error: {err}");
     }
 
     #[test]
