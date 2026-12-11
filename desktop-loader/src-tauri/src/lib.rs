@@ -29,6 +29,8 @@ pub fn run() {
             commands::bootstrap_zerostore,
             commands::list_certificates,
             commands::revoke_certificate,
+            commands::export_signing_identity,
+            commands::import_signing_identity,
             commands::list_app_ids,
             commands::delete_app_id,
             commands::start_lan_relay,

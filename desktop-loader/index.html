@@ -175,6 +175,17 @@
 
               <div class="subcard">
                 <div class="subcard-head">
+                  <strong>Signing Identity (.p12)</strong>
+                </div>
+                <p id="identity-status-copy" class="muted">Export your certificate + private key so SideStore/Sideloadly can reuse it instead of revoking it.</p>
+                <div class="row-gap">
+                  <button id="btn-export-identity" class="btn-glass-sm">Export .p12 + Session</button>
+                  <button id="btn-import-identity" class="btn-glass-sm">Import Session</button>
+                </div>
+              </div>
+
+              <div class="subcard">
+                <div class="subcard-head">
                   <strong>Connected iOS Device</strong>
                   <button id="btn-refresh-usb" class="btn-ghost-sm">Refresh</button>
                 </div>

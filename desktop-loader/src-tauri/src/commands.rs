@@ -3,12 +3,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 use zerostore_core::auth::anisette::AnisetteNodeStatus;
 use zerostore_core::auth::grandslam::AuthResult;
+use zerostore_core::auth::keychain::{ImportedSessionSummary, ZeroStoreSessionBundle};
 use zerostore_core::developer::portal::{
     AppIdRecord, DeveloperTeam, DevelopmentCertificateInfo, ExtensionTarget,
 };
@@ -39,6 +41,13 @@ pub struct AuthSummaryPayload {
 pub struct ProgressEventPayload {
     pub percent: u32,
     pub stage: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SigningIdentityExportPayload {
+    pub bundle_path: String,
+    pub p12_path: Option<String>,
+    pub p12_password: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -512,6 +521,68 @@ pub async fn revoke_certificate(
         .engine
         .revoke_development_certificate(apple_id, team_id, serial_number)
         .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn export_signing_identity(
+    app: AppHandle,
+    state: State<'_, DesktopAppState>,
+    apple_id: String,
+) -> Result<SigningIdentityExportPayload, String> {
+    let bundle_bytes = state
+        .engine
+        .export_session_bundle(apple_id.clone(), None, None)
+        .map_err(|e| e.to_string())?;
+    let bundle: ZeroStoreSessionBundle =
+        serde_json::from_slice(&bundle_bytes).map_err(|e| e.to_string())?;
+
+    let download_dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&download_dir).map_err(|e| e.to_string())?;
+
+    let safe_account: String = apple_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '@' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    let bundle_path = download_dir.join(format!("ZeroLoader-{safe_account}.zsbundle"));
+    fs::write(&bundle_path, &bundle_bytes).map_err(|e| e.to_string())?;
+
+    // Free Apple IDs only allow one active certificate, so handing out the private key
+    // (rather than minting a new CSR in every tool) is what stops SideStore/Sideloadly
+    // from revoking ZeroStore's identity.
+    let mut p12_path = None;
+    let mut p12_password = None;
+    if let Some(encoded) = bundle.pkcs12_base64.as_deref() {
+        let p12_bytes = B64.decode(encoded).map_err(|e| e.to_string())?;
+        let path = download_dir.join(format!("ZeroLoader-{safe_account}.p12"));
+        fs::write(&path, &p12_bytes).map_err(|e| e.to_string())?;
+        p12_path = Some(path.to_string_lossy().into_owned());
+        p12_password = Some("zerostore".to_string());
+    }
+
+    Ok(SigningIdentityExportPayload {
+        bundle_path: bundle_path.to_string_lossy().into_owned(),
+        p12_path,
+        p12_password,
+    })
+}
+
+#[tauri::command]
+pub async fn import_signing_identity(
+    state: State<'_, DesktopAppState>,
+    path: String,
+) -> Result<ImportedSessionSummary, String> {
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    state
+        .engine
+        .import_session_bundle(bytes)
         .map_err(|e| e.to_string())
 }
 

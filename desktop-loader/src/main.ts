@@ -87,6 +87,22 @@ interface AppIdRecord {
   name: string;
 }
 
+interface SigningIdentityExportPayload {
+  bundle_path: string;
+  p12_path: string | null;
+  p12_password: string | null;
+}
+
+interface ImportedSessionSummary {
+  apple_id: string;
+  has_adi_pb: boolean;
+  has_cached_cert: boolean;
+  has_session_tokens: boolean;
+  selected_team_id: string | null;
+  mobiledevicepairing_bytes: number[] | null;
+  rppairing_bytes: number[] | null;
+}
+
 interface LanRelayStatus {
   running: boolean;
   bind_addr: string;
@@ -743,6 +759,36 @@ el("btn-settings").addEventListener("click", () => openModal("modal-settings"));
 el("btn-save-settings").addEventListener("click", () => closeModal("modal-settings"));
 el("btn-refresh-usb").addEventListener("click", refreshDevices);
 el("btn-refresh-portal").addEventListener("click", refreshPortalDrawer);
+el("btn-export-identity").addEventListener("click", async () => {
+  if (!activeAppleId) return notify("Sign in with your Apple ID first.", true);
+  try {
+    const res = await invoke<SigningIdentityExportPayload>("export_signing_identity", {
+      appleId: activeAppleId,
+    });
+    el("identity-status-copy").textContent = res.p12_path
+      ? `Exported ${res.p12_path} (password: ${res.p12_password})`
+      : `Exported ${res.bundle_path} (no cached certificate yet)`;
+    notify(res.p12_path ? `Saved .p12 to ${res.p12_path}` : `Saved session bundle to ${res.bundle_path}`);
+  } catch (err) {
+    notify(String(err), true);
+  }
+});
+el("btn-import-identity").addEventListener("click", async () => {
+  const chosen = await open({
+    multiple: false,
+    filters: [{ name: "ZeroLoader Session", extensions: ["zsbundle", "json"] }],
+  });
+  if (typeof chosen !== "string") return;
+  try {
+    const summary = await invoke<ImportedSessionSummary>("import_signing_identity", { path: chosen });
+    el("identity-status-copy").textContent = `Imported ${summary.apple_id} — cert: ${summary.has_cached_cert ? "yes" : "no"}, tokens: ${summary.has_session_tokens ? "yes" : "no"}`;
+    notify(`Imported session for ${summary.apple_id}`);
+    await refreshAuthAndCluster();
+    await refreshPortalDrawer();
+  } catch (err) {
+    notify(String(err), true);
+  }
+});
 el("btn-reveal-devmode").addEventListener("click", async () => {
   if (!selectedUdid) return notify("No USB iPhone selected.", true);
   try {
