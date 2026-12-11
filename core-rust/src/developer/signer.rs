@@ -263,6 +263,7 @@ fn sign_in_workdir(
             "CFBundleIdentifier".into(),
             plist::Value::String(final_bundle_id.clone()),
         );
+        rewrite_bg_task_identifiers(&mut info_dict, &original_bundle_id, &final_bundle_id);
         rewrite_nested_bundle_ids_recursive(
             &app_bundle_dir,
             &original_bundle_id,
@@ -726,6 +727,57 @@ fn rewrite_nested_bundle_ids_recursive(
     Ok(())
 }
 
+/// Rewrites `BGTaskSchedulerPermittedIdentifiers` entries that are prefixed by the original
+/// root bundle ID so they still match the identifier the app registers at launch
+/// (`<final_bundle_id>.refresh`) after a Free Personal Team bundle-ID rewrite. Entries for
+/// other prefixes are preserved verbatim; if any `*.refresh` entry existed, the final
+/// `<final_bundle_id>.refresh` identifier is guaranteed to be present (deduplicated).
+fn rewrite_bg_task_identifiers(
+    dict: &mut plist::Dictionary,
+    old_root_id: &str,
+    new_root_id: &str,
+) {
+    let Some(plist::Value::Array(entries)) = dict
+        .get("BGTaskSchedulerPermittedIdentifiers")
+        .cloned()
+    else {
+        return;
+    };
+
+    let old_prefix = format!("{old_root_id}.");
+    let mut rewritten: Vec<plist::Value> = Vec::with_capacity(entries.len() + 1);
+    let mut saw_refresh = false;
+    for entry in &entries {
+        let Some(identifier) = entry.as_string() else {
+            rewritten.push(entry.clone());
+            continue;
+        };
+        if identifier.ends_with(".refresh") {
+            saw_refresh = true;
+        }
+        let updated = match identifier.strip_prefix(&old_prefix) {
+            Some(suffix) => format!("{new_root_id}.{suffix}"),
+            None if identifier == old_root_id => new_root_id.to_string(),
+            None => identifier.to_string(),
+        };
+        let value = plist::Value::String(updated);
+        if !rewritten.contains(&value) {
+            rewritten.push(value);
+        }
+    }
+    if saw_refresh {
+        let refresh = plist::Value::String(format!("{new_root_id}.refresh"));
+        if !rewritten.contains(&refresh) {
+            rewritten.push(refresh);
+        }
+    }
+
+    dict.insert(
+        "BGTaskSchedulerPermittedIdentifiers".into(),
+        plist::Value::Array(rewritten),
+    );
+}
+
 fn compute_rewritten_child_bundle_id(
     old_child_id: &str,
     old_root_id: &str,
@@ -1182,5 +1234,61 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rewrites_bg_task_identifiers_on_bundle_id_rewrite() {
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "BGTaskSchedulerPermittedIdentifiers".into(),
+            plist::Value::Array(vec![
+                plist::Value::String("dev.zerostore.app.refresh".into()),
+                plist::Value::String("dev.zerostore.app.processing".into()),
+                plist::Value::String("com.example.other.refresh".into()),
+            ]),
+        );
+
+        rewrite_bg_task_identifiers(
+            &mut dict,
+            "dev.zerostore.app",
+            "dev.zerostore.app.m867dgwaj8",
+        );
+
+        let entries = dict
+            .get("BGTaskSchedulerPermittedIdentifiers")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .map(|v| v.as_string().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            vec![
+                "dev.zerostore.app.m867dgwaj8.refresh",
+                "dev.zerostore.app.m867dgwaj8.processing",
+                "com.example.other.refresh",
+            ]
+        );
+
+        // No refresh entry originally -> none is invented.
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "BGTaskSchedulerPermittedIdentifiers".into(),
+            plist::Value::Array(vec![plist::Value::String("dev.zerostore.app.processing".into())]),
+        );
+        rewrite_bg_task_identifiers(&mut dict, "dev.zerostore.app", "dev.zerostore.app.team1");
+        let entries = dict
+            .get("BGTaskSchedulerPermittedIdentifiers")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .map(|v| v.as_string().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec!["dev.zerostore.app.team1.processing"]);
+
+        // Missing key -> untouched (no panic).
+        let mut dict = plist::Dictionary::new();
+        rewrite_bg_task_identifiers(&mut dict, "dev.zerostore.app", "dev.zerostore.app.team1");
+        assert!(!dict.contains_key("BGTaskSchedulerPermittedIdentifiers"));
     }
 }

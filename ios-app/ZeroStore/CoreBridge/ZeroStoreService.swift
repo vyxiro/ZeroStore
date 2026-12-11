@@ -67,17 +67,33 @@ final class ZeroStoreService: ObservableObject {
                 self.activeAppleID = savedAppleID
                 self.isAuthenticated = try eng.hasValidCachedSession(appleId: savedAppleID)
             }
-            loadPersistedPairingFile()
-            scanDocumentsForPairingFiles()
+            // Pairing-file loading (keychain read + Documents `*.zsbundle` import
+            // via Rust FFI) is deferred to `bootstrapOnLaunch()` so `shared`
+            // initialization during `App` creation stays cheap and trap-free
+            // before the first frame renders.
         } catch {
             self.errorMessage = error.localizedDescription
         }
+    }
+
+    private var didLoadPairingState = false
+
+    /// Installed bundle ID of the nested packet-tunnel provider. Derived at
+    /// runtime because Free Personal Team signing rewrites bundle IDs
+    /// (e.g. `dev.zerostore.app` -> `dev.zerostore.app.<TEAMID>`).
+    private var tunnelProviderBundleID: String {
+        (Bundle.main.bundleIdentifier ?? "dev.zerostore.app") + ".TunnelExtension"
     }
 
     // MARK: - Remote Config & Auth
 
     func bootstrapOnLaunch() async {
         guard let engine else { return }
+        if !didLoadPairingState {
+            didLoadPairingState = true
+            loadPersistedPairingFile()
+            scanDocumentsForPairingFiles()
+        }
         _ = try? await engine.refreshRemoteConfig()
         anisetteNodes = await engine.checkAnisetteNodesHealth()
         await refreshTunnelStatus()
@@ -304,7 +320,7 @@ final class ZeroStoreService: ObservableObject {
         let managers = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
         if let active = managers.first(where: {
             ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
-                == "dev.zerostore.app.TunnelExtension"
+                == tunnelProviderBundleID
         }) {
             tunnelConnected = active.connection.status == .connected
         } else {
@@ -318,12 +334,12 @@ final class ZeroStoreService: ObservableObject {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             let manager = managers.first(where: {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
-                    == "dev.zerostore.app.TunnelExtension"
+                    == tunnelProviderBundleID
             }) ?? NETunnelProviderManager()
 
             if manager.protocolConfiguration == nil {
                 let proto = NETunnelProviderProtocol()
-                proto.providerBundleIdentifier = "dev.zerostore.app.TunnelExtension"
+                proto.providerBundleIdentifier = tunnelProviderBundleID
                 proto.serverAddress = "127.0.0.1"
                 manager.protocolConfiguration = proto
                 manager.localizedDescription = "ZeroStore Loopback (10.7.0.1)"
@@ -345,6 +361,41 @@ final class ZeroStoreService: ObservableObject {
     }
 
     // MARK: - Library, Signing & 7-Day Refresh
+
+    /// Signs with per-extension provisioning profiles when the IPA contains
+    /// nested `.appex`/Watch bundles (e.g. ZeroStore's own `TunnelExtension`),
+    /// so each nested bundle gets its own `embedded.mobileprovision` and
+    /// entitlement scope. Falls back to plain `signIpa` when there are none.
+    private func signWithExtensionProfiles(
+        config: SignConfig,
+        appleID: String,
+        teamID: String,
+        udid: String,
+        deviceName: String,
+        targetBundleID: String
+    ) async throws -> IpaMetadata {
+        guard let engine else {
+            throw ZeroStoreError.Keychain(message: "ZeroStoreEngine unavailable")
+        }
+        let extensions = (try? engine.inspectIpaExtensions(
+            ipaPath: config.inputIpaPath,
+            targetRootBundleId: targetBundleID
+        )) ?? []
+        guard !extensions.isEmpty else {
+            return try engine.signIpa(config: config)
+        }
+        let targets = extensions.map {
+            ExtensionTarget(bundleId: $0.bundleId, appName: $0.displayName)
+        }
+        let profiles = try await engine.prepareExtensionProfiles(
+            appleId: appleID,
+            teamId: teamID,
+            udid: udid,
+            deviceName: deviceName,
+            extensions: targets
+        )
+        return try engine.signIpaWithExtensions(config: config, extensionProfiles: profiles)
+    }
 
     func refreshInstalledAppsList() async {
         guard let engine, let pairingBytes else {
@@ -428,7 +479,14 @@ final class ZeroStoreService: ObservableObject {
                 keyPem: bundle.keyPem,
                 teamId: team.teamId
             )
-            let signedMeta = try engine.signIpa(config: signCfg)
+            let signedMeta = try await signWithExtensionProfiles(
+                config: signCfg,
+                appleID: appleID,
+                teamID: team.teamId,
+                udid: device.udid,
+                deviceName: device.deviceName,
+                targetBundleID: targetBundleID
+            )
 
             // Save signed copy in Documents/SignedApps for 1-tap 7-day refreshes!
             persistArchiveForRefresh(signedIPA: signedPath, bundleID: signedMeta.bundleId)
@@ -492,7 +550,14 @@ final class ZeroStoreService: ObservableObject {
                     keyPem: bundle.keyPem,
                     teamId: team.teamId
                 )
-                _ = try engine.signIpa(config: cfg)
+                _ = try await signWithExtensionProfiles(
+                    config: cfg,
+                    appleID: appleID,
+                    teamID: team.teamId,
+                    udid: device.udid,
+                    deviceName: device.deviceName,
+                    targetBundleID: meta.bundleId
+                )
                 try await engine.installIpa(
                     pairingBytes: pairingBytes,
                     loopbackIp: loopbackIP,

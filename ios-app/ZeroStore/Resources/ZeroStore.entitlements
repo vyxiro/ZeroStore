@@ -10,9 +10,9 @@
 	<array>
 		<string>group.dev.zerostore.app</string>
 	</array>
-	<key>keychain-access-groups</key>
-	<array>
-		<string>$(AppIdentifierPrefix)dev.zerostore.shared</string>
-	</array>
+	<!-- No keychain-access-groups: KeychainBridge uses the default access group
+	     granted by the provisioning profile's entitlements (signed via core-rust signer.rs).
+	     A hard-coded group such as dev.zerostore.shared is not granted by Free
+	     Personal Team profiles and makes SecItem calls fail. -->
 </dict>
 </plist>
