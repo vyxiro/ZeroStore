@@ -32,6 +32,13 @@ struct AuthView: View {
     @State private var useSMS = false
     @State private var p12Password = ""
     @State private var p12ShareItem: P12ShareItem?
+    @State private var showP12Importer = false
+
+    private let p12Types: [UTType] = [
+        UTType(filenameExtension: "p12") ?? .data,
+        UTType(filenameExtension: "pfx") ?? .data,
+        .data
+    ]
 
     var body: some View {
         NavigationStack {
@@ -97,20 +104,30 @@ struct AuthView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    SecureField("Export Password", text: $p12Password)
+                    SecureField("Export / Import Password", text: $p12Password)
 
-                    Button {
-                        Task {
-                            if let url = await service.exportSigningCertificate(password: p12Password) {
-                                p12ShareItem = P12ShareItem(url: url)
+                    HStack {
+                        Button {
+                            Task {
+                                if let url = await service.exportSigningCertificate(password: p12Password) {
+                                    p12ShareItem = P12ShareItem(url: url)
+                                }
                             }
+                        } label: {
+                            Label("Export .p12", systemImage: "key.fill")
                         }
-                    } label: {
-                        Label("Export Signing Certificate (.p12)", systemImage: "key.fill")
-                    }
-                    .disabled(p12Password.isEmpty || service.cachedCertSerial == nil)
+                        .disabled(p12Password.isEmpty || service.cachedCertSerial == nil)
 
-                    Text("Save under On My iPhone, then open LiveContainer: Settings → JIT-less → Import Certificate. Never rotate the cert afterwards, or LiveContainer's imported copy dies too.")
+                        Button {
+                            showP12Importer = true
+                        } label: {
+                            Label("Import .p12", systemImage: "square.and.arrow.down")
+                        }
+                        // Adopting another tool's cert works with an empty
+                        // password too (PBES2/AES exports are often unencrypted).
+                    }
+
+                    Text("Export: save under On My iPhone for LiveContainer → Settings → JIT-less → Import Certificate. Import: adopt a cert another tool (AltStore/SideStore) already owns so refresh reuses it instead of revoking it.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -185,6 +202,20 @@ struct AuthView: View {
             .sheet(item: $p12ShareItem) { item in
                 ShareSheet(items: [item.url]) {
                     service.cleanupExportedP12(item.url)
+                }
+            }
+            .fileImporter(
+                isPresented: $showP12Importer,
+                allowedContentTypes: p12Types,
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    Task {
+                        _ = await service.importSigningCertificate(
+                            from: url,
+                            password: p12Password
+                        )
+                    }
                 }
             }
             .sheet(isPresented: $service.requiresTwoFactor) {

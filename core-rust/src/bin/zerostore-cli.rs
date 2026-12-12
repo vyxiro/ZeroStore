@@ -110,10 +110,15 @@ fn print_usage() {
          \trepair --apple-id <EMAIL>         Run repair_session() preserving adi.pb & certs\n\
          \tinspect-ipa <PATH>                Inspect .ipa Info.plist metadata\n\
          \tinspect-pairing <PATH>            Validate .mobiledevicepairing or .rppairing file\n\
+         \timport-p12 --apple-id <EMAIL> --p12 <PATH>\n\
+         \t                                  Adopt an existing development cert + key\n\
+         \t                                  (clears CertOwnedElsewhere without revoking)\n\
+         \tdebug-p12 --p12 <PATH>            Dump PKCS#12 TLV tree for diagnostics\n\
          \n\
          OPTIONS:\n\
          \t--config-url <URL>                Custom client-config.json URL\n\
-         \t--password <PASSWORD>             Apple ID password (prompted if omitted)\n\
+         \t--password <PASSWORD>             Apple ID password / .p12 password\n\
+         \t--team <TEAMID>                   Override team ID for import-p12\n\
          \t--persist-dir <DIR>               Directory for local adi.pb/token cache\n\
          \t--sms                             Force SMS 2FA challenge during login"
     );
@@ -142,6 +147,99 @@ async fn main() {
     let engine = ZeroStoreEngine::new(keychain, config_url).expect("failed initializing engine");
 
     match command {
+        "debug-p12" => {
+            // Dump the PKCS#12 TLV tree with OIDs — diagnoses unsupported
+            // ciphers/structures without exposing any key material.
+            let Some(p12_path) = flags.get("p12").map(PathBuf::from) else {
+                eprintln!("Usage: zerostore-cli debug-p12 --p12 <PATH>");
+                std::process::exit(1);
+            };
+            let bytes = match fs::read(&p12_path) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("Failed reading {}: {err}", p12_path.display());
+                    std::process::exit(1);
+                }
+            };
+            fn dump(buf: &[u8], depth: usize) {
+                let mut off = 0usize;
+                while off < buf.len() {
+                    let tag = buf[off];
+                    let mut q = off + 1;
+                    if q >= buf.len() {
+                        break;
+                    }
+                    let lb = buf[q];
+                    q += 1;
+                    let len = if lb & 0x80 == 0 {
+                        lb as usize
+                    } else {
+                        let n = (lb & 0x7f) as usize;
+                        if n == 0 || n > 4 || buf.len() < q + n {
+                            break;
+                        }
+                        let mut l = 0usize;
+                        for b in &buf[q..q + n] {
+                            l = (l << 8) | *b as usize;
+                        }
+                        q += n;
+                        l
+                    };
+                    if q + len > buf.len() {
+                        println!("{}tag {:#04x} len {len} TRUNCATED", "  ".repeat(depth), tag);
+                        break;
+                    }
+                    let content = &buf[q..q + len];
+                    if tag == 0x06 {
+                        println!("{}OID {}", "  ".repeat(depth), zerostore_core::developer::p12_pbes2::debug_oid(content));
+                    } else {
+                        println!("{}tag {:#04x} len {len}", "  ".repeat(depth), tag);
+                        // Recurse into constructed nodes and into OCTET STRINGs
+                        // that carry embedded DER (AuthenticatedSafe etc.).
+                        let embedded_der = tag == 0x04 && len > 8 && content[0] == 0x30;
+                        if (tag & 0x20 != 0 || embedded_der) && depth < 10 {
+                            dump(content, depth + 1);
+                        }
+                    }
+                    off = q + len;
+                }
+            }
+            dump(&bytes, 0);
+        }
+        "import-p12" => {
+            let Some(apple_id) = flags.get("apple-id").cloned() else {
+                eprintln!("Usage: zerostore-cli import-p12 --apple-id <EMAIL> --p12 <PATH> [--password <PW>] [--team <ID>]");
+                std::process::exit(1);
+            };
+            let Some(p12_path) = flags.get("p12").map(PathBuf::from) else {
+                eprintln!("Missing --p12 <PATH>");
+                std::process::exit(1);
+            };
+            let p12_bytes = match fs::read(&p12_path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    eprintln!("Failed reading {}: {err}", p12_path.display());
+                    std::process::exit(1);
+                }
+            };
+            let password = flags.get("password").cloned().unwrap_or_default();
+            let team_id = flags.get("team").cloned();
+
+            match engine.import_signing_p12(apple_id.clone(), p12_bytes, password, team_id) {
+                Ok(summary) => {
+                    println!("SUCCESS: adopted existing development certificate");
+                    println!("  apple_id:    {apple_id}");
+                    println!("  serial:      {}", summary.serial);
+                    println!("  team_id:     {}", summary.team_id);
+                    println!("  expires:     {} (epoch {})", chrono::DateTime::from_timestamp(summary.expiry_epoch, 0).map(|d| d.to_rfc3339()).unwrap_or_default(), summary.expiry_epoch);
+                    println!("Next refresh will reuse this cert instead of reaching the rotation guard.");
+                }
+                Err(err) => {
+                    eprintln!("Import failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "config" => match engine.refresh_remote_config().await {
             Ok(json_str) => {
                 println!("Cache dir: {}", persist_dir.display());

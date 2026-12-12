@@ -15,12 +15,12 @@ use chrono::Utc;
 use auth::anisette::{AnisetteClient, AnisetteNodeStatus, LocalAdiProvider};
 use auth::grandslam::{AuthResult, GrandSlamClient, PendingTwoFactorSession};
 use auth::keychain::{
-    load_or_create_user_state, save_user_state, ImportedSessionSummary, KeychainStore,
-    UserAccountState, ZeroStoreSessionBundle, ACTIVE_APPLE_ID_KEY,
+    load_or_create_user_state, save_user_state, ImportedP12Summary, ImportedSessionSummary,
+    KeychainStore, UserAccountState, ZeroStoreSessionBundle, ACTIVE_APPLE_ID_KEY,
 };
 use developer::portal::{
-    AppIdRecord, DeveloperPortalClient, DeveloperTeam, DevelopmentCertificateInfo,
-    ExtensionTarget, ProvisioningBundle,
+    der_to_pem, parse_x509_serial_and_expiry, AppIdRecord, DeveloperPortalClient, DeveloperTeam,
+    DevelopmentCertificateInfo, ExtensionTarget, ProvisioningBundle,
 };
 use developer::sign_plan::{
     build_sign_plan as build_sign_plan_core, find_sign_plan as find_sign_plan_store,
@@ -293,6 +293,71 @@ impl ZeroStoreEngine {
         verify_signed_ipa_core(Path::new(&ipa_path), &expected_cert_serial)
     }
 
+    /// Adopts an existing development certificate + private key from a `.p12`
+    /// (e.g. AltStore/SideStore's `<TEAMID>_certificate.p12`) instead of minting
+    /// a new one. This is the "keep the other tool alive" path that clears
+    /// `CertOwnedElsewhere` without revoking anything: once the cached serial
+    /// matches Apple's live certificate, `ensure_development_certificate` reuses
+    /// it and never reaches the rotation guard.
+    pub fn import_signing_p12(
+        &self,
+        apple_id: String,
+        p12_bytes: Vec<u8>,
+        password: String,
+        team_id: Option<String>,
+    ) -> Result<ImportedP12Summary> {
+        // Legacy PKCS#12 PBE (RC2/3DES) first, then PBES2 (AES/PBKDF2) for
+        // OpenSSL-3-era exports like AltStore's `<TEAMID>_certificate.p12`.
+        let extracted: Option<(Vec<u8>, Vec<u8>)> = p12::PFX::parse(&p12_bytes).ok().and_then(
+            |parsed| {
+                let certs = parsed.cert_bags(&password).ok()?;
+                let keys = parsed.key_bags(&password).ok()?;
+                Some((certs.first()?.clone(), keys.first()?.clone()))
+            },
+        );
+        let (cert_der, key_der) = match extracted {
+            Some(pair) => pair,
+            None => developer::p12_pbes2::extract_cert_and_key(&p12_bytes, &password).ok_or_else(
+                || ZeroStoreError::InvalidInput {
+                    message: ".p12 unlock failed — wrong password, or an unsupported encryption cipher".to_string(),
+                },
+            )?,
+        };
+
+        let (serial, expiry_epoch) = parse_x509_serial_and_expiry(&cert_der).ok_or_else(|| {
+            ZeroStoreError::InvalidInput {
+                message: "Could not parse the certificate serial/expiry inside the .p12"
+                    .to_string(),
+            }
+        })?;
+
+        let resolved_team = team_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .or_else(|| cert_team_from_der(&cert_der));
+
+        let cert_pem = der_to_pem("CERTIFICATE", &cert_der);
+        let key_pem = der_to_pem("PRIVATE KEY", &key_der);
+
+        let mut state = load_or_create_user_state(self.keychain.as_ref(), &apple_id)?;
+        state.cached_cert_pem = Some(cert_pem);
+        state.cached_key_pem = Some(key_pem);
+        state.cert_serial = Some(serial.clone());
+        state.cert_expiry_epoch = Some(expiry_epoch);
+        if let Some(team) = &resolved_team {
+            state.cert_team_id = Some(team.clone());
+        }
+        save_user_state(self.keychain.as_ref(), &state)?;
+
+        Ok(ImportedP12Summary {
+            serial,
+            team_id: state.cert_team_id.clone().unwrap_or_default(),
+            expiry_epoch,
+        })
+    }
+
     /// Exports the currently cached development certificate + private key as a
     /// password-protected `.p12` (LiveContainer JIT-less compatible). Never
     /// requests a new CSR or rotates anything.
@@ -542,6 +607,31 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
     })
 }
 
+/// Best-effort Apple team ID from the certificate subject OU (OID 2.5.4.11).
+/// Apple development certs carry the 10-character team ID there.
+fn cert_team_from_der(der: &[u8]) -> Option<String> {
+    use x509_parser::prelude::*;
+    let (_, cert) = parse_x509_certificate(der).ok()?;
+    for rdn in cert.subject().iter_rdn() {
+        for attr in rdn.iter() {
+            if attr.attr_type().to_string() != "2.5.4.11" {
+                continue;
+            }
+            if let Ok(value) = attr.attr_value().as_str() {
+                let trimmed = value.trim();
+                let is_team = trimmed.len() == 10
+                    && trimmed
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+                if is_team {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn build_pkcs12_der(cert_pem: &str, key_pem: &str) -> Option<Vec<u8>> {
     build_pkcs12_der_with_password(cert_pem, key_pem, "zerostore")
 }
@@ -614,5 +704,74 @@ mod tests {
         assert!(engine_dst
             .has_valid_cached_session("bundle@example.com".into())
             .unwrap());
+    }
+
+    /// Option 1 flow: the account has no cached cert (`cert=none`) and Apple
+    /// lists a cert owned by another tool. Importing that tool's `.p12` adopts
+    /// the serial + key so the reuse path fires instead of the rotation guard.
+    #[tokio::test]
+    async fn imports_existing_p12_and_clears_cert_none() {
+        let engine = ZeroStoreEngine::new(Box::new(MemoryKeychainStore::new()), None).unwrap();
+
+        // Simulate AltStore's certificate: OU carries the 10-char team ID.
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["ZeroStore".into()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationalUnitName, "TEAMALT123");
+        params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2032, 1, 1);
+        let cert = params.self_signed(&kp).unwrap();
+
+        let p12_der = build_pkcs12_der_with_password(
+            cert.pem().as_str(),
+            kp.serialize_pem().as_str(),
+            "zerostore",
+        )
+        .expect("p12 build");
+
+        let summary = engine
+            .import_signing_p12("alt@example.com".into(), p12_der, "zerostore".into(), None)
+            .expect("import must succeed");
+        assert!(!summary.serial.is_empty());
+        assert_eq!(summary.team_id, "TEAMALT123");
+        assert!(summary.expiry_epoch > Utc::now().timestamp());
+
+        // cert=none -> cached serial, and a subsequent ensure call reuses the
+        // imported identity instead of reaching the rotation guard.
+        assert_eq!(
+            engine
+                .cached_cert_serial("alt@example.com".into())
+                .unwrap()
+                .as_deref(),
+            Some(summary.serial.as_str())
+        );
+        let (_cert, reused) = engine
+            .portal
+            .ensure_development_certificate("alt@example.com", "TEAMALT123")
+            .await
+            .expect("reuse path must fire with the imported cert");
+        assert!(reused, "imported cert must be reused, not rotated");
+    }
+
+    #[test]
+    fn import_rejects_wrong_p12_password() {
+        let engine = ZeroStoreEngine::new(Box::new(MemoryKeychainStore::new()), None).unwrap();
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["ZeroStore".into()])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap();
+        let p12_der = build_pkcs12_der_with_password(
+            cert.pem().as_str(),
+            kp.serialize_pem().as_str(),
+            "right",
+        )
+        .unwrap();
+
+        let err = engine
+            .import_signing_p12("x@example.com".into(), p12_der, "wrong".into(), None)
+            .expect_err("wrong password must fail");
+        assert!(format!("{err}").contains("unlock failed"), "unexpected: {err}");
     }
 }

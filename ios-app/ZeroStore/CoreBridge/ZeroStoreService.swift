@@ -289,6 +289,44 @@ final class ZeroStoreService: ObservableObject {
 
     // MARK: - Signing Certificate (.p12) Export
 
+    /// Adopts an existing development certificate + private key from a `.p12`
+    /// (e.g. AltStore/SideStore's `<TEAMID>_certificate.p12`). Clears
+    /// `CertOwnedElsewhere` without revoking anything: once the cached serial
+    /// matches Apple's live certificate, refresh reuses it.
+    @discardableResult
+    func importSigningCertificate(from url: URL, password: String) async -> ImportedP12Summary? {
+        guard let engine, let appleID = activeAppleID else {
+            signerErrorMessage = "Sign in with your Apple ID in Account first."
+            return nil
+        }
+        do {
+            let accessed = url.startAccessingSecurityScopedResource()
+            let data: Data
+            do {
+                data = try Data(contentsOf: url)
+            } catch {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+                throw error
+            }
+            if accessed { url.stopAccessingSecurityScopedResource() }
+
+            let summary = try engine.importSigningP12(
+                appleId: appleID,
+                p12Bytes: data,
+                password: password,
+                teamId: nil
+            )
+            refreshCertSerial()
+            statusMessage = "Imported signing cert \(summary.serial) (team \(summary.teamId))"
+            signerStatusMessage = statusMessage
+            signerErrorMessage = nil
+            return summary
+        } catch {
+            signerErrorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
     func refreshCertSerial() {
         guard let engine, let appleID = activeAppleID else {
             cachedCertSerial = nil

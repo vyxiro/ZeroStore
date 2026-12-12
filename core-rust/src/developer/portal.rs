@@ -543,10 +543,9 @@ impl DeveloperPortalClient {
                 return Err(ZeroStoreError::Portal {
                     code: 7460,
                     message: format!(
-                        "[ensure_certificate] apple=7460 node={node} cert={protected} CertOwnedElsewhere(serial={foreign_serial}) blocked: another sideloading tool owns this Apple ID — active development cert serial {foreign_serial} (machine \"{foreign_machine}\", name \"{foreign_name}\"). Cert rotation is LOCKED; ZeroStore will not revoke it. Unlock cert rotation to replace it, or free the slot in the other tool first.",
+                        "[ensure_certificate] apple=7460 node={node} cert={protected} CertOwnedElsewhere(serial={foreign_serial}) blocked: another sideloading tool owns this Apple ID — active development cert serial {foreign_serial} (machine \"{foreign_machine}\"). Cert rotation is LOCKED; ZeroStore will not revoke it. Unlock cert rotation to replace it, or free the slot in the other tool first.",
                         foreign_serial = foreign.serial_number,
-                        foreign_machine = foreign.machine_name,
-                        foreign_name = foreign.name
+                        foreign_machine = foreign.machine_name
                     ),
                 });
             }
@@ -1021,7 +1020,7 @@ pub(crate) fn parse_x509_serial_and_expiry(der: &[u8]) -> Option<(String, i64)> 
     Some((serial, expiry))
 }
 
-fn der_to_pem(label: &str, der: &[u8]) -> String {
+pub(crate) fn der_to_pem(label: &str, der: &[u8]) -> String {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     let encoded = B64.encode(der);
     let mut out = format!("-----BEGIN {label}-----\n");

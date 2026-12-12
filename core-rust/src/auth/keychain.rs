@@ -185,6 +185,14 @@ impl UserAccountState {
     }
 }
 
+/// Result of adopting an existing development certificate from a `.p12`.
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct ImportedP12Summary {
+    pub serial: String,
+    pub team_id: String,
+    pub expiry_epoch: i64,
+}
+
 pub fn normalize_apple_id(apple_id: &str) -> String {
     apple_id.trim().to_lowercase()
 }
