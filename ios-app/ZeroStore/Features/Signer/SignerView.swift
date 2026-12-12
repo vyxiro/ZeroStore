@@ -163,7 +163,7 @@ struct SignerView: View {
                 allowsMultipleSelection: true
             ) { result in
                 if case .success(let urls) = result {
-                    tweakURLs.append(contentsOf: urls.map { stageImmediately($0) })
+                    tweakURLs.append(contentsOf: urls.compactMap { stageImmediately($0) })
                 }
             }
         }
@@ -181,8 +181,19 @@ struct SignerView: View {
     }
 
     /// Copy security-scoped picks into the sandbox while the picker's access
-    /// grant is still live. Signing happens later, after that grant may expire.
-    private func stageImmediately(_ source: URL) -> URL {
+    /// grant is still live. IPAs are also materialized from iCloud and checked
+    /// for a real ZIP header before they can reach the signing path.
+    private func stageImmediately(_ source: URL) -> URL? {
+        if source.pathExtension.lowercased() == "ipa" {
+            do {
+                service.signerErrorMessage = nil
+                return try IPAStaging.stageIPA(at: source)
+            } catch {
+                service.signerErrorMessage = error.localizedDescription
+                return nil
+            }
+        }
+
         let accessed = source.startAccessingSecurityScopedResource()
         defer { if accessed { source.stopAccessingSecurityScopedResource() } }
         let dir = FileManager.default.temporaryDirectory
