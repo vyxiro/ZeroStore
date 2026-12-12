@@ -1,3 +1,4 @@
+import Foundation
 import RepoCore
 import SwiftUI
 import UIKit
@@ -500,7 +501,18 @@ struct SourcesView: View {
                     }
 
                     if allApps.isEmpty {
-                        emptyStateView
+                        if store.isRefreshing {
+                            HStack(spacing: 12) {
+                                ProgressView().tint(.purple)
+                                Text("Loading repos…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 40)
+                        } else {
+                            emptyStateView
+                        }
                     } else {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(searchQuery.isEmpty ? "All Apps" : "Results (\(allApps.count))")
@@ -598,10 +610,11 @@ struct SourcesView: View {
     private var repoQuickBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                chipButton(title: "All (\(store.repos.count))", active: selectedRepoFilter == nil) {
+                let enabledRepos = store.repos.filter { store.isEnabled($0) }
+                chipButton(title: "All (\(enabledRepos.count))", active: selectedRepoFilter == nil) {
                     selectedRepoFilter = nil
                 }
-                ForEach(store.repos) { repo in
+                ForEach(enabledRepos) { repo in
                     chipButton(title: repo.name, active: selectedRepoFilter == repo.id) {
                         selectedRepoFilter = (selectedRepoFilter == repo.id) ? nil : repo.id
                     }
