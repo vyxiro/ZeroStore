@@ -106,6 +106,7 @@ struct ZeroStoreApp: App {
 
             nonisolated(unsafe) let bgTask = refreshTask
             let work = Task { @MainActor in
+                await ZeroStoreService.shared.bootstrapOnLaunch()
                 let refreshed = await ZeroStoreService.shared.refreshAllCachedApps()
                 bgTask.setTaskCompleted(success: refreshed >= 0)
             }

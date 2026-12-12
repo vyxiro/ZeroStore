@@ -142,10 +142,11 @@ struct SignerView: View {
             }
             .background(ZeroTheme.background)
             .navigationTitle("Quick Sign")
-            .onChange(of: preselectedIPA) { newValue in
-                if let newValue {
-                    selectedIPA = newValue
-                }
+            .onAppear {
+                consumePreselectedIPA()
+            }
+            .onChange(of: preselectedIPA) { _ in
+                consumePreselectedIPA()
             }
             .fileImporter(
                 isPresented: $showIPAPicker,
@@ -153,7 +154,7 @@ struct SignerView: View {
                 allowsMultipleSelection: false
             ) { result in
                 if case .success(let urls) = result, let first = urls.first {
-                    selectedIPA = first
+                    selectedIPA = stageImmediately(first)
                 }
             }
             .fileImporter(
@@ -162,10 +163,37 @@ struct SignerView: View {
                 allowsMultipleSelection: true
             ) { result in
                 if case .success(let urls) = result {
-                    tweakURLs.append(contentsOf: urls)
+                    tweakURLs.append(contentsOf: urls.map { stageImmediately($0) })
                 }
             }
         }
+    }
+
+    /// `SourcesView` hands the Signer a URL through a tab binding. A lazily
+    /// created tab would miss a plain `onChange`, so consume it on appear too.
+    private func consumePreselectedIPA() {
+        guard let url = preselectedIPA else { return }
+        selectedIPA = stageImmediately(url)
+        customBundleID = ""
+        customDisplayName = ""
+        tweakURLs = []
+        preselectedIPA = nil
+    }
+
+    /// Copy security-scoped picks into the sandbox while the picker's access
+    /// grant is still live. Signing happens later, after that grant may expire.
+    private func stageImmediately(_ source: URL) -> URL {
+        let accessed = source.startAccessingSecurityScopedResource()
+        defer { if accessed { source.stopAccessingSecurityScopedResource() } }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zerostore_staging", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent("\(UUID().uuidString)-\(source.lastPathComponent)")
+        try? FileManager.default.removeItem(at: dest)
+        if (try? FileManager.default.copyItem(at: source, to: dest)) != nil {
+            return dest
+        }
+        return source
     }
 
     private var ipaPickerCard: some View {

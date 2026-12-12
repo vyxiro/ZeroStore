@@ -58,6 +58,9 @@ struct LibraryView: View {
             }
             .background(ZeroTheme.background)
             .navigationTitle("ZeroStore")
+            .task {
+                await service.loadLibraryIfNeeded()
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
@@ -100,6 +103,17 @@ struct LibraryView: View {
             .buttonStyle(.borderedProminent)
             .tint(ZeroTheme.accent)
             .disabled(service.isBusy || !service.isAuthenticated)
+
+            if !service.isAuthenticated {
+                Text("Sign in on the Account tab to install or refresh apps.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if service.pairingSummary == nil {
+                Text("Import a pairing file in Setup before installing or refreshing.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             if let hint = service.loopbackHint {
                 HStack(alignment: .top, spacing: 8) {

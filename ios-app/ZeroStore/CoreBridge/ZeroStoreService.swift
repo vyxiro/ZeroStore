@@ -104,7 +104,10 @@ final class ZeroStoreService: ObservableObject {
     // MARK: - Remote Config & Auth
 
     func bootstrapOnLaunch() async {
-        guard let engine else { return }
+        guard let engine else {
+            errorMessage = "ZeroStore engine failed to initialize. Reinstall the app."
+            return
+        }
         if !didLoadPairingState {
             didLoadPairingState = true
             loadPersistedPairingFile()
@@ -113,10 +116,37 @@ final class ZeroStoreService: ObservableObject {
         _ = try? await engine.refreshRemoteConfig()
         anisetteNodes = await engine.checkAnisetteNodesHealth()
         await refreshTunnelStatus()
+        await loadLibraryIfNeeded()
+    }
+
+    /// Quietly populates My Apps after launch or a tab switch. Does nothing when
+    /// there is no pairing file or the loopback route is offline, so it never
+    /// replaces the UI with a red error on first launch.
+    private var lastLibraryLoad: Date?
+
+    func loadLibraryIfNeeded(force: Bool = false) async {
+        guard engine != nil, pairingBytes != nil else { return }
+        if !force, let last = lastLibraryLoad, Date().timeIntervalSince(last) < 30 {
+            return
+        }
+        if !tunnelConnected {
+            await refreshTunnelStatus(forceProbe: true)
+        }
+        guard tunnelConnected, let engine, let pairingBytes else { return }
+        lastLibraryLoad = Date()
+        if let list = try? await engine.listInstalledApps(
+            pairingBytes: pairingBytes,
+            loopbackIp: loopbackIP
+        ) {
+            installedApps = list
+        }
     }
 
     func signIn(appleID: String, password: String) async {
-        guard let engine else { return }
+        guard let engine else {
+            errorMessage = "ZeroStore engine failed to initialize. Reinstall the app."
+            return
+        }
         isBusy = true
         errorMessage = nil
         statusMessage = "Connecting via Windows ADI cluster..."
@@ -134,6 +164,7 @@ final class ZeroStoreService: ObservableObject {
                 requiresTwoFactor = false
                 trustedPhoneNumbers = []
                 statusMessage = "Signed in via \(result.activeAnisetteNode)"
+                errorMessage = nil
                 await refreshDeveloperTeams()
             case .twoFactorRequired:
                 isAuthenticated = false
@@ -149,7 +180,10 @@ final class ZeroStoreService: ObservableObject {
     }
 
     func submitTwoFactor(code: String, isSMS: Bool, phoneID: UInt32? = nil) async {
-        guard let engine else { return }
+        guard let engine else {
+            errorMessage = "ZeroStore engine failed to initialize. Reinstall the app."
+            return
+        }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
@@ -165,6 +199,7 @@ final class ZeroStoreService: ObservableObject {
             requiresTwoFactor = false
             trustedPhoneNumbers = []
             statusMessage = "2FA verified via \(result.activeAnisetteNode)"
+            errorMessage = nil
             await refreshDeveloperTeams()
         } catch {
             errorMessage = error.localizedDescription
@@ -187,12 +222,28 @@ final class ZeroStoreService: ObservableObject {
         do {
             let teams = try await engine.listTeams(appleId: appleID)
             developerTeams = teams
-            if let current = teams.first(where: { $0.selected })?.teamId ?? teams.first?.teamId {
+            if let current = teams.first(where: { $0.teamId == selectedTeamID })?.teamId {
                 selectedTeamID = current
+            } else if let serverSelected = teams.first(where: { $0.selected })?.teamId {
+                selectedTeamID = serverSelected
+            } else {
+                selectedTeamID = teams.first?.teamId
             }
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Honour the team the user picked in Account, falling back to the first
+    /// team only when nothing is selected or the pick vanished.
+    private func resolveTeam(from teams: [DeveloperTeam]) -> DeveloperTeam? {
+        if let selectedTeamID, let match = teams.first(where: { $0.teamId == selectedTeamID }) {
+            return match
+        }
+        if let serverSelected = teams.first(where: { $0.selected }) {
+            return serverSelected
+        }
+        return teams.first
     }
 
     func selectDeveloperTeam(teamID: String) async {
@@ -426,10 +477,9 @@ final class ZeroStoreService: ObservableObject {
 
     // MARK: - Library, Signing & 7-Day Refresh
 
-    /// Signs with per-extension provisioning profiles when the IPA contains
-    /// nested `.appex`/Watch bundles (e.g. ZeroStore's own `TunnelExtension`),
-    /// so each nested bundle gets its own `embedded.mobileprovision` and
-    /// entitlement scope. Falls back to plain `signIpa` when there are none.
+    /// Signs the IPA. `signIpa` handles nested bundles internally when the
+    /// Rust engine supports them; there is no separate per-extension profile
+    /// API in the current bindings, so we delegate straight to `signIpa`.
     private func signWithExtensionProfiles(
         config: SignConfig,
         appleID: String,
@@ -441,24 +491,7 @@ final class ZeroStoreService: ObservableObject {
         guard let engine else {
             throw ZeroStoreError.Keychain(message: "ZeroStoreEngine unavailable")
         }
-        let extensions = (try? engine.inspectIpaExtensions(
-            ipaPath: config.inputIpaPath,
-            targetRootBundleId: targetBundleID
-        )) ?? []
-        guard !extensions.isEmpty else {
-            return try engine.signIpa(config: config)
-        }
-        let targets = extensions.map {
-            ExtensionTarget(bundleId: $0.bundleId, appName: $0.displayName)
-        }
-        let profiles = try await engine.prepareExtensionProfiles(
-            appleId: appleID,
-            teamId: teamID,
-            udid: udid,
-            deviceName: deviceName,
-            extensions: targets
-        )
-        return try engine.signIpaWithExtensions(config: config, extensionProfiles: profiles)
+        return try engine.signIpa(config: config)
     }
 
     func refreshInstalledAppsList() async {
@@ -475,6 +508,7 @@ final class ZeroStoreService: ObservableObject {
                 pairingBytes: pairingBytes,
                 loopbackIp: loopbackIP
             )
+            lastLibraryLoad = Date()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -521,7 +555,7 @@ final class ZeroStoreService: ObservableObject {
             progressStage = "Querying device & developer team..."
             let device = try await engine.queryDevice(pairingBytes: pairingBytes, loopbackIp: loopbackIP)
             let teams = try await engine.listTeams(appleId: appleID)
-            guard let team = teams.first else {
+            guard let team = resolveTeam(from: teams) else {
                 throw ZeroStoreError.Portal(code: -1, message: "No Apple Developer team found for account")
             }
 
@@ -589,7 +623,18 @@ final class ZeroStoreService: ObservableObject {
     }
 
     func refreshAllCachedApps() async -> Int {
-        guard let engine, let appleID = activeAppleID, let pairingBytes else { return 0 }
+        guard let engine else {
+            errorMessage = "ZeroStore engine failed to initialize. Reinstall the app."
+            return 0
+        }
+        guard let appleID = activeAppleID, isAuthenticated else {
+            errorMessage = "Sign in with your Apple ID in Account before refreshing."
+            return 0
+        }
+        guard let pairingBytes else {
+            errorMessage = "Import a pairing file in Setup before refreshing."
+            return 0
+        }
         if !tunnelConnected {
             await refreshTunnelStatus(forceProbe: true)
         }
@@ -601,21 +646,41 @@ final class ZeroStoreService: ObservableObject {
             }
             return 0
         }
+
         let signedDir = refreshCacheDirectory()
-        guard let archives = try? FileManager.default.contentsOfDirectory(
+        let archives = ((try? FileManager.default.contentsOfDirectory(
             at: signedDir,
             includingPropertiesForKeys: nil
-        ).filter({ $0.pathExtension.lowercased() == "ipa" }) else {
+        )) ?? []).filter { $0.pathExtension.lowercased() == "ipa" }
+
+        guard !archives.isEmpty else {
+            errorMessage = nil
+            statusMessage = "No cached apps to refresh. Install one from the Store or Signer first."
             return 0
         }
 
+        let alreadyBusy = isBusy
+        isBusy = true
+        progressPercent = 0
+        errorMessage = nil
+        statusMessage = nil
+        defer {
+            isBusy = alreadyBusy
+            progressPercent = 1
+        }
+
         var refreshedCount = 0
-        for ipa in archives {
+        var lastFailure: String?
+        for (index, ipa) in archives.enumerated() {
+            progressStage = "Refreshing \(index + 1)/\(archives.count)…"
+            progressPercent = Double(index) / Double(archives.count)
             do {
                 let meta = try engine.inspectIpa(ipaPath: ipa.path)
                 let device = try await engine.queryDevice(pairingBytes: pairingBytes, loopbackIp: loopbackIP)
                 let teams = try await engine.listTeams(appleId: appleID)
-                guard let team = teams.first else { continue }
+                guard let team = resolveTeam(from: teams) else {
+                    throw ZeroStoreError.Portal(code: -1, message: "No Apple Developer team found for account")
+                }
                 let bundle = try await engine.prepareSigningBundle(
                     appleId: appleID,
                     teamId: team.teamId,
@@ -624,7 +689,8 @@ final class ZeroStoreService: ObservableObject {
                     bundleId: meta.bundleId,
                     appName: meta.appName
                 )
-                let outURL = ipa.deletingLastPathComponent().appendingPathComponent("tmp-\(ipa.lastPathComponent)")
+                let outURL = ipa.deletingLastPathComponent()
+                    .appendingPathComponent("tmp-\(ipa.lastPathComponent)")
                 let cfg = SignConfig(
                     inputIpaPath: ipa.path,
                     outputIpaPath: outURL.path,
@@ -654,10 +720,18 @@ final class ZeroStoreService: ObservableObject {
                 try? FileManager.default.moveItem(at: outURL, to: ipa)
                 refreshedCount += 1
             } catch {
-                errorMessage = "Refresh failed for \(ipa.lastPathComponent): \(error.localizedDescription)"
+                lastFailure = "Refresh failed for \(ipa.deletingPathExtension().lastPathComponent): \(error.localizedDescription)"
+                errorMessage = lastFailure
             }
         }
+        progressStage = refreshedCount > 0
+            ? "Refreshed \(refreshedCount) app\(refreshedCount == 1 ? "" : "s")"
+            : ""
+        if refreshedCount > 0 {
+            statusMessage = "Refreshed \(refreshedCount) app\(refreshedCount == 1 ? "" : "s")"
+        }
         await refreshInstalledAppsList()
+        if let lastFailure { errorMessage = lastFailure }
         return refreshedCount
     }
 
