@@ -15,6 +15,10 @@ settings:
     CODE_SIGNING_REQUIRED: NO
     GENERATE_INFOPLIST_FILE: NO
 
+packages:
+  RepoCore:
+    path: RepoCore
+
 targets:
   ZeroStore:
     type: application
@@ -42,6 +46,7 @@ targets:
           - "-framework BackgroundTasks"
     dependencies:
       - target: TunnelExtension
+      - package: RepoCore
       - framework: Frameworks/ZeroStoreCore.xcframework
         embed: false
 

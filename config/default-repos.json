@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-12T00:00:00Z",
+  "repos": [
+    {
+      "name": "ZeroStore Official Repo",
+      "url": "https://vyxiro.github.io/ZeroStore/source.json"
+    },
+    {
+      "name": "AltStore Official Repo",
+      "url": "https://apps.altstore.io"
+    }
+  ]
+}

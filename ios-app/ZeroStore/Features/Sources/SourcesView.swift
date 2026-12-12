@@ -1,94 +1,79 @@
+import RepoCore
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
-struct RepoSourceManifest: Codable, Identifiable, Hashable {
-    var id: String { sourceURL ?? identifier ?? name }
-    let name: String
-    let identifier: String?
-    let subtitle: String?
-    let description: String?
-    let iconURL: String?
-    let website: String?
-    var sourceURL: String?
-    var apps: [RepoAppEntry]
+struct BulkRepoImportItem: Identifiable, Equatable {
+    enum Status: Equatable {
+        case pending
+        case validating
+        case added(name: String, appCount: Int)
+        case duplicate
+        case failed(reason: String)
+    }
+
+    let id = UUID()
+    let input: String
+    var status: Status = .pending
+
+    var isFinished: Bool {
+        switch status {
+        case .pending, .validating: return false
+        default: return true
+        }
+    }
 }
 
-struct RepoAppVersion: Codable, Hashable, Identifiable {
-    var id: String { "\(version)::\(downloadURL ?? "")" }
-    let version: String
-    let date: String?
-    let localizedDescription: String?
-    let downloadURL: String?
-    let size: Int64?
+private enum RepoFetchOutcome: Sendable {
+    case success(RepoSourceManifest)
+    case failure(String)
 }
 
-struct RepoAppEntry: Codable, Identifiable, Hashable {
-    var id: String { "\(bundleIdentifier)::\(effectiveVersion)" }
-    let name: String
-    let bundleIdentifier: String
-    let developerName: String?
-    let subtitle: String?
-    let localizedDescription: String?
-    let iconURL: String?
-    let tintColor: String?
-    let category: String?
-    let version: String?
-    let versionDescription: String?
-    let downloadURL: String?
-    let size: Int64?
-    let screenshotURLs: [String]?
-    let versions: [RepoAppVersion]?
+private struct CatalogItem: Identifiable {
+    let id: String
+    let repoID: String
+    let repoName: String
+    let app: RepoAppEntry
+}
 
-    var effectiveVersion: String {
-        if let version, !version.isEmpty { return version }
-        return versions?.first?.version ?? "1.0"
-    }
-
-    var effectiveDownloadURL: String? {
-        if let downloadURL, !downloadURL.isEmpty { return downloadURL }
-        return versions?.first?.downloadURL
-    }
-
-    var effectiveSizeBytes: Int64? {
-        size ?? versions?.first?.size
-    }
-
-    var formattedSize: String? {
-        guard let bytes = effectiveSizeBytes, bytes > 0 else { return nil }
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-    }
-
-    var allVersions: [RepoAppVersion] {
-        if let versions, !versions.isEmpty { return versions }
-        return [
-            RepoAppVersion(
-                version: effectiveVersion,
-                date: nil,
-                localizedDescription: versionDescription,
-                downloadURL: effectiveDownloadURL,
-                size: effectiveSizeBytes
-            )
-        ]
-    }
+private enum RepoEndpoints {
+    static let officialFeed = "https://vyxiro.github.io/ZeroStore/source.json"
+    static let defaultCatalog = "https://vyxiro.github.io/ZeroStore/default-repos.json"
+    static let fallbackDefaults = [officialFeed]
 }
 
 @MainActor
 final class RepoStoreManager: ObservableObject {
-    static let defaultFeedURL = "https://vyxiro.github.io/ZeroStore/source.json"
     private static let savedURLsKey = "zerostore.saved_repo_urls"
+    private static let disabledURLsKey = "zerostore.disabled_repo_urls"
     private static let uploadedManifestsKey = "zerostore.uploaded_repo_manifests"
+    private static let defaultCatalogCacheKey = "zerostore.default_repo_catalog"
+    private static let defaultsSeededKey = "zerostore.default_repos_seeded_v2"
 
     @Published var repos: [RepoSourceManifest] = []
     @Published var savedURLs: [String] = []
+    @Published var disabledURLs: Set<String> = []
+    @Published var defaultURLs: Set<String> = []
     @Published var isRefreshing = false
     @Published var downloadingAppID: String?
     @Published var statusMessage: String?
+    @Published var bulkItems: [BulkRepoImportItem] = []
+    @Published var isBulkImporting = false
+    @Published private(set) var lastRefresh: Date?
 
     private var uploadedRepos: [RepoSourceManifest] = []
+    private var hasSeededDefaults = false
 
     init() {
-        let stored = UserDefaults.standard.stringArray(forKey: Self.savedURLsKey)
-        self.savedURLs = (stored?.isEmpty == false) ? stored! : [Self.defaultFeedURL]
+        self.savedURLs = UserDefaults.standard.stringArray(forKey: Self.savedURLsKey) ?? []
+        self.disabledURLs = Set(
+            UserDefaults.standard.stringArray(forKey: Self.disabledURLsKey) ?? []
+        )
+        self.hasSeededDefaults = UserDefaults.standard.bool(forKey: Self.defaultsSeededKey)
+        self.defaultURLs = Set(
+            UserDefaults.standard.stringArray(forKey: Self.defaultCatalogCacheKey) ?? []
+        )
+
         if let data = UserDefaults.standard.data(forKey: Self.uploadedManifestsKey),
            let decoded = try? JSONDecoder().decode([RepoSourceManifest].self, from: data)
         {
@@ -97,44 +82,172 @@ final class RepoStoreManager: ObservableObject {
         }
     }
 
-    func refreshAll() async {
-        isRefreshing = true
-        defer { isRefreshing = false }
+    // MARK: - Default catalog
 
-        var loaded: [RepoSourceManifest] = uploadedRepos
-        for rawURL in savedURLs {
-            guard let url = URL(string: rawURL) else { continue }
-            do {
-                let (data, _) = try await URLSession.shared.data(from: url)
-                var manifest = try JSONDecoder().decode(RepoSourceManifest.self, from: data)
-                manifest.sourceURL = rawURL
-                loaded.append(manifest)
-            } catch {
-                statusMessage = "Could not load repo \(url.host ?? rawURL): \(error.localizedDescription)"
+    /// Seed the bundled starter list exactly once per install. Removing a
+    /// default later only clears it from `savedURLs`; because the seeded flag
+    /// persists, it never comes back on the next launch.
+    func bootstrapDefaultsIfNeeded() async {
+        guard !hasSeededDefaults else { return }
+        hasSeededDefaults = true
+        UserDefaults.standard.set(true, forKey: Self.defaultsSeededKey)
+
+        var catalogue = await Self.fetchDefaultCatalog()
+        if catalogue.isEmpty {
+            catalogue = RepoEndpoints.fallbackDefaults.map {
+                DefaultRepo(name: "ZeroStore Official Repo", url: $0)
             }
         }
-        repos = loaded
+        let urls = catalogue.compactMap { RepoURLTools.normalizedURLKey($0.url) }
+        defaultURLs = Set(urls)
+        UserDefaults.standard.set(urls, forKey: Self.defaultCatalogCacheKey)
+        mergeSavedURLs(urls)
     }
 
-    func addRepoURL(_ raw: String) async throws {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed), url.scheme?.hasPrefix("http") == true else {
-            throw NSError(domain: "ZeroStoreRepo", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Enter a valid https:// source.json URL"
-            ])
+    private nonisolated static func fetchDefaultCatalog() async -> [DefaultRepo] {
+        guard let url = URL(string: RepoEndpoints.defaultCatalog) else { return [] }
+        var request = URLRequest(url: url, timeoutInterval: 6)
+        request.cachePolicy = .reloadRevalidatingCacheData
+        do {
+            let (data, response) = try await session().data(for: request)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                return []
+            }
+            return DefaultRepoCatalog.parse(data: data)
+        } catch {
+            return []
         }
-        let (data, _) = try await URLSession.shared.data(from: url)
-        var manifest = try JSONDecoder().decode(RepoSourceManifest.self, from: data)
-        manifest.sourceURL = trimmed
+    }
 
-        if !savedURLs.contains(trimmed) {
-            savedURLs.append(trimmed)
-            UserDefaults.standard.set(savedURLs, forKey: Self.savedURLsKey)
+    // MARK: - Refresh
+
+    func refreshAll() async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer {
+            isRefreshing = false
+            lastRefresh = Date()
         }
-        repos.removeAll { $0.sourceURL == trimmed }
+
+        await bootstrapDefaultsIfNeeded()
+
+        let activeURLs = savedURLs.filter { !disabledURLs.contains($0) }
+        var loaded: [Int: RepoSourceManifest] = [:]
+
+        await withTaskGroup(of: (Int, RepoFetchOutcome).self) { group in
+            for (index, rawURL) in activeURLs.enumerated() {
+                group.addTask {
+                    (index, await Self.fetchManifest(rawURL))
+                }
+            }
+            for await (index, outcome) in group {
+                if case let .success(manifest) = outcome {
+                    loaded[index] = manifest
+                }
+            }
+        }
+
+        var manifests = uploadedRepos
+        var failures = 0
+        for (index, _) in activeURLs.enumerated() {
+            if let manifest = loaded[index] {
+                manifests.append(manifest)
+            } else {
+                failures += 1
+            }
+        }
+        repos = manifests
+
+        if failures > 0 {
+            statusMessage = "\(failures) repo\(failures == 1 ? "" : "s") could not be loaded"
+        } else if !activeURLs.isEmpty {
+            statusMessage = "Loaded \(manifests.count) repo\(manifests.count == 1 ? "" : "s")"
+        }
+    }
+
+    // MARK: - Bulk import
+
+    func importBulk(text: String) async {
+        let urls = RepoURLTools.extractURLs(from: text)
+        guard !urls.isEmpty else {
+            statusMessage = "No valid http(s) repository URLs found."
+            bulkItems = []
+            return
+        }
+
+        isBulkImporting = true
+        defer { isBulkImporting = false }
+
+        bulkItems = urls.map { BulkRepoImportItem(input: $0) }
+
+        let existing = Set(savedURLs)
+            .union(uploadedRepos.compactMap(\.sourceURL))
+        for index in bulkItems.indices where existing.contains(bulkItems[index].input) {
+            bulkItems[index].status = .duplicate
+        }
+
+        let pending = bulkItems.indices.filter {
+            if case .pending = bulkItems[$0].status { return true }
+            return false
+        }
+
+        var start = 0
+        while start < pending.count {
+            let end = min(start + 4, pending.count)
+            let chunk = Array(pending[start..<end])
+
+            await withTaskGroup(of: (Int, RepoFetchOutcome).self) { group in
+                for index in chunk {
+                    let rawURL = bulkItems[index].input
+                    bulkItems[index].status = .validating
+                    group.addTask {
+                        (index, await Self.fetchManifest(rawURL))
+                    }
+                }
+                for await (index, outcome) in group {
+                    switch outcome {
+                    case let .success(manifest):
+                        bulkItems[index].status = .added(
+                            name: manifest.name,
+                            appCount: manifest.apps.count
+                        )
+                        addLoadedManifest(manifest, url: bulkItems[index].input)
+                    case let .failure(reason):
+                        bulkItems[index].status = .failed(reason: reason)
+                    }
+                }
+            }
+
+            start = end
+        }
+
+        persistSavedURLs()
+
+        let addedCount = bulkItems.filter {
+            if case .added = $0.status { return true }
+            return false
+        }.count
+        let duplicateCount = bulkItems.filter { $0.status == .duplicate }.count
+        let failedCount = bulkItems.filter {
+            if case .failed = $0.status { return true }
+            return false
+        }.count
+
+        statusMessage = "Bulk import: \(addedCount) added, \(duplicateCount) duplicate, \(failedCount) failed"
+    }
+
+    private func addLoadedManifest(_ manifest: RepoSourceManifest, url: String) {
+        disabledURLs.remove(url)
+        persistDisabledURLs()
+
+        if !savedURLs.contains(url) {
+            savedURLs.append(url)
+        }
+        repos.removeAll { $0.sourceURL == url }
         repos.insert(manifest, at: 0)
-        statusMessage = "Added '\(manifest.name)' (\(manifest.apps.count) apps)"
     }
+
+    // MARK: - Uploaded manifests
 
     func importUploadedRepoFile(url: URL) throws {
         let accessed = url.startAccessingSecurityScopedResource()
@@ -142,7 +255,10 @@ final class RepoStoreManager: ObservableObject {
             if accessed { url.stopAccessingSecurityScopedResource() }
         }
         let data = try Data(contentsOf: url)
-        var manifest = try JSONDecoder().decode(RepoSourceManifest.self, from: data)
+        var manifest = try RepoFeedParser.parse(
+            data: data,
+            sourceURL: "uploaded://\(url.lastPathComponent)"
+        )
         manifest.sourceURL = "uploaded://\(url.lastPathComponent)"
         uploadedRepos.removeAll { $0.id == manifest.id }
         uploadedRepos.insert(manifest, at: 0)
@@ -154,6 +270,8 @@ final class RepoStoreManager: ObservableObject {
         statusMessage = "Uploaded '\(manifest.name)' (\(manifest.apps.count) apps)"
     }
 
+    // MARK: - Manage repos
+
     func removeRepo(_ repo: RepoSourceManifest) {
         if let src = repo.sourceURL, src.hasPrefix("uploaded://") {
             uploadedRepos.removeAll { $0.id == repo.id }
@@ -162,12 +280,48 @@ final class RepoStoreManager: ObservableObject {
             }
         } else if let src = repo.sourceURL {
             savedURLs.removeAll { $0 == src }
-            UserDefaults.standard.set(savedURLs, forKey: Self.savedURLsKey)
+            disabledURLs.remove(src)
+            persistSavedURLs()
+            persistDisabledURLs()
         }
         repos.removeAll { $0.id == repo.id }
     }
 
-    func downloadIPA(for app: RepoAppEntry, specificURL: String? = nil, versionLabel: String? = nil) async throws -> URL {
+    func removeSavedURL(_ url: String) {
+        savedURLs.removeAll { $0 == url }
+        disabledURLs.remove(url)
+        persistSavedURLs()
+        persistDisabledURLs()
+        repos.removeAll { $0.sourceURL == url }
+    }
+
+    func setRepoEnabled(_ repo: RepoSourceManifest, enabled: Bool) {
+        guard let src = repo.sourceURL, !src.hasPrefix("uploaded://") else { return }
+        if enabled {
+            disabledURLs.remove(src)
+        } else {
+            disabledURLs.insert(src)
+        }
+        persistDisabledURLs()
+    }
+
+    func isEnabled(_ repo: RepoSourceManifest) -> Bool {
+        guard let src = repo.sourceURL, !src.hasPrefix("uploaded://") else { return true }
+        return !disabledURLs.contains(src)
+    }
+
+    func isDefault(_ repo: RepoSourceManifest) -> Bool {
+        guard let src = repo.sourceURL else { return false }
+        return defaultURLs.contains(src)
+    }
+
+    // MARK: - Download
+
+    func downloadIPA(
+        for app: RepoAppEntry,
+        specificURL: String? = nil,
+        versionLabel: String? = nil
+    ) async throws -> URL {
         let urlStr = specificURL ?? app.effectiveDownloadURL
         guard let urlStr, let remoteURL = URL(string: urlStr) else {
             throw NSError(domain: "ZeroStoreRepo", code: 2, userInfo: [
@@ -188,6 +342,77 @@ final class RepoStoreManager: ObservableObject {
         try FileManager.default.moveItem(at: tempURL, to: dest)
         return dest
     }
+
+    // MARK: - Persistence
+
+    private func mergeSavedURLs(_ urls: [String]) {
+        for url in urls where !savedURLs.contains(url) {
+            savedURLs.append(url)
+        }
+        persistSavedURLs()
+    }
+
+    private func persistSavedURLs() {
+        UserDefaults.standard.set(savedURLs, forKey: Self.savedURLsKey)
+    }
+
+    private func persistDisabledURLs() {
+        UserDefaults.standard.set(Array(disabledURLs), forKey: Self.disabledURLsKey)
+    }
+
+    // MARK: - Networking
+
+    private nonisolated static func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 6
+        configuration.timeoutIntervalForResource = 10
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: configuration)
+    }
+
+    private nonisolated static func fetchManifest(_ rawURL: String) async -> RepoFetchOutcome {
+        var lastError = "Unreachable"
+        for candidate in RepoURLTools.fetchCandidates(for: rawURL) {
+            do {
+                var request = URLRequest(url: candidate, timeoutInterval: 6)
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                let (data, response) = try await session().data(for: request)
+                if let http = response as? HTTPURLResponse,
+                   !(200..<300).contains(http.statusCode)
+                {
+                    lastError = "HTTP \(http.statusCode)"
+                    continue
+                }
+                var manifest = try RepoFeedParser.parse(data: data, sourceURL: rawURL)
+                manifest.sourceURL = rawURL
+                return .success(manifest)
+            } catch {
+                lastError = describe(error)
+            }
+        }
+        return .failure(lastError)
+    }
+
+    private nonisolated static func describe(_ error: Error) -> String {
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else {
+            return error.localizedDescription
+        }
+        switch nsError.code {
+        case NSURLErrorTimedOut:
+            return "Timed out"
+        case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+            return "Host not found"
+        case NSURLErrorCannotConnectToHost:
+            return "Connection refused"
+        case NSURLErrorNotConnectedToInternet:
+            return "No internet connection"
+        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted:
+            return "TLS error"
+        default:
+            return error.localizedDescription
+        }
+    }
 }
 
 struct SourcesView: View {
@@ -198,28 +423,66 @@ struct SourcesView: View {
     @StateObject private var store = RepoStoreManager()
     @State private var searchQuery = ""
     @State private var selectedRepoFilter: String? = nil
+    @State private var selectedCategory: String? = nil
     @State private var showAddRepoSheet = false
     @State private var showManageReposSheet = false
-    @State private var newRepoURL = ""
+    @State private var bulkText = ""
     @State private var showRepoFileImporter = false
     @State private var selectedApp: RepoAppEntry?
+    @State private var selectedRepoName: String?
     @State private var chosenVersion: RepoAppVersion?
     @State private var actionError: String?
 
-    private var allApps: [(repoName: String, app: RepoAppEntry)] {
+    private var enabledPairs: [CatalogItem] {
         store.repos
+            .filter { store.isEnabled($0) }
             .filter { selectedRepoFilter == nil || $0.id == selectedRepoFilter }
-            .flatMap { repo in repo.apps.map { (repo.name, $0) } }
-            .filter { pair in
-                let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if q.isEmpty { return true }
-                return pair.app.name.lowercased().contains(q)
-                    || pair.app.bundleIdentifier.lowercased().contains(q)
-                    || (pair.app.developerName?.lowercased().contains(q) ?? false)
-                    || (pair.app.subtitle?.lowercased().contains(q) ?? false)
-                    || (pair.app.category?.lowercased().contains(q) ?? false)
-                    || pair.repoName.lowercased().contains(q)
+            .flatMap { repo in
+                repo.apps.map {
+                    CatalogItem(
+                        id: "\(repo.id)::\($0.id)",
+                        repoID: repo.id,
+                        repoName: repo.name,
+                        app: $0
+                    )
+                }
             }
+    }
+
+    private var unavailableURLs: [String] {
+        let loaded = Set(store.repos.compactMap(\.sourceURL))
+        return store.savedURLs.filter { !loaded.contains($0) }
+    }
+
+    private var categories: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for item in enabledPairs {
+            guard let raw = item.app.category?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  seen.insert(raw.lowercased()).inserted
+            else { continue }
+            result.append(raw)
+        }
+        return result.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    private var allApps: [CatalogItem] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return enabledPairs.filter { item in
+            if let selectedCategory,
+               item.app.category?.lowercased() != selectedCategory.lowercased()
+            {
+                return false
+            }
+            if query.isEmpty { return true }
+            return item.app.name.lowercased().contains(query)
+                || item.app.bundleIdentifier.lowercased().contains(query)
+                || (item.app.developerName?.lowercased().contains(query) ?? false)
+                || (item.app.subtitle?.lowercased().contains(query) ?? false)
+                || (item.app.category?.lowercased().contains(query) ?? false)
+                || item.repoName.lowercased().contains(query)
+        }
     }
 
     var body: some View {
@@ -228,8 +491,12 @@ struct SourcesView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     repoQuickBar
 
+                    if !categories.isEmpty {
+                        categoryQuickBar
+                    }
+
                     if let featured = allApps.first, searchQuery.isEmpty {
-                        featuredHeroCard(repoName: featured.repoName, app: featured.app)
+                        featuredHeroCard(item: featured)
                     }
 
                     if allApps.isEmpty {
@@ -240,8 +507,8 @@ struct SourcesView: View {
                                 .font(.title3.weight(.bold))
                                 .padding(.horizontal, 2)
 
-                            ForEach(allApps, id: \.app.id) { pair in
-                                appStoreRow(repoName: pair.repoName, app: pair.app)
+                            ForEach(allApps) { item in
+                                appStoreRow(item: item)
                             }
                         }
                     }
@@ -266,9 +533,11 @@ struct SourcesView: View {
                     }
                     Menu {
                         Button {
+                            bulkText = ""
+                            store.bulkItems = []
                             showAddRepoSheet = true
                         } label: {
-                            Label("Add Repo URL", systemImage: "link.badge.plus")
+                            Label("Add Repos (Bulk Paste)", systemImage: "link.badge.plus")
                         }
                         Button {
                             showRepoFileImporter = true
@@ -289,7 +558,7 @@ struct SourcesView: View {
                 await store.refreshAll()
             }
             .task {
-                if store.repos.isEmpty {
+                if store.lastRefresh == nil {
                     await store.refreshAll()
                 }
             }
@@ -341,6 +610,26 @@ struct SourcesView: View {
         }
     }
 
+    private var categoryQuickBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                chipButton(title: "All Categories", active: selectedCategory == nil) {
+                    selectedCategory = nil
+                }
+                ForEach(categories, id: \.self) { category in
+                    chipButton(
+                        title: category.capitalized,
+                        active: selectedCategory?.lowercased() == category.lowercased()
+                    ) {
+                        selectedCategory = (selectedCategory?.lowercased() == category.lowercased())
+                            ? nil
+                            : category
+                    }
+                }
+            }
+        }
+    }
+
     private func chipButton(title: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
@@ -351,19 +640,22 @@ struct SourcesView: View {
                 .foregroundStyle(active ? Color.purple : Color.primary)
                 .clipShape(Capsule())
                 .overlay(
-                    Capsule().stroke(active ? Color.purple.opacity(0.7) : Color.white.opacity(0.08), lineWidth: 1)
+                    Capsule().stroke(
+                        active ? Color.purple.opacity(0.7) : Color.white.opacity(0.08),
+                        lineWidth: 1
+                    )
                 )
         }
     }
 
-    private func featuredHeroCard(repoName: String, app: RepoAppEntry) -> some View {
+    private func featuredHeroCard(item: CatalogItem) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("FEATURED • \(repoName.uppercased())")
+                Text("FEATURED • \(item.repoName.uppercased())")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.purple)
                 Spacer()
-                if let cat = app.category, !cat.isEmpty {
+                if let cat = item.app.category, !cat.isEmpty {
                     Text(cat.uppercased())
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 8)
@@ -374,17 +666,17 @@ struct SourcesView: View {
             }
 
             HStack(spacing: 14) {
-                appIcon(urlString: app.iconURL, size: 64)
+                appIcon(urlString: item.app.iconURL, size: 64)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(app.name)
+                    Text(item.app.name)
                         .font(.title3.weight(.bold))
-                    Text(app.subtitle ?? app.developerName ?? app.bundleIdentifier)
+                    Text(item.app.subtitle ?? item.app.developerName ?? item.app.bundleIdentifier)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
                 Spacer()
-                getInstallButton(for: app)
+                getInstallButton(for: item.app)
             }
         }
         .padding(16)
@@ -400,34 +692,41 @@ struct SourcesView: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .stroke(Color.purple.opacity(0.35), lineWidth: 1)
         )
+        .contentShape(Rectangle())
         .onTapGesture {
-            chosenVersion = app.allVersions.first
-            selectedApp = app
+            openDetails(for: item)
         }
     }
 
-    private func appStoreRow(repoName: String, app: RepoAppEntry) -> some View {
+    private func appStoreRow(item: CatalogItem) -> some View {
         HStack(spacing: 12) {
-            appIcon(urlString: app.iconURL, size: 54)
+            appIcon(urlString: item.app.iconURL, size: 54)
             VStack(alignment: .leading, spacing: 3) {
-                Text(app.name)
+                Text(item.app.name)
                     .font(.headline)
-                Text(app.subtitle ?? app.developerName ?? repoName)
+                Text(item.app.subtitle ?? item.app.developerName ?? item.repoName)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 HStack(spacing: 6) {
-                    Text("v\(app.effectiveVersion)")
-                    if let sz = app.formattedSize {
-                        Text("• \(sz)")
+                    Text(item.repoName)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.purple.opacity(0.16))
+                        .foregroundStyle(.purple)
+                        .clipShape(Capsule())
+                        .lineLimit(1)
+                    Text("v\(item.app.effectiveVersion)")
+                    if let size = item.app.formattedSize {
+                        Text("• \(size)")
                     }
-                    Text("• \(repoName)")
                 }
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
             }
             Spacer()
-            getInstallButton(for: app)
+            getInstallButton(for: item.app)
         }
         .padding(12)
         .background(Color.white.opacity(0.05))
@@ -438,14 +737,25 @@ struct SourcesView: View {
         )
         .contentShape(Rectangle())
         .onTapGesture {
-            chosenVersion = app.allVersions.first
-            selectedApp = app
+            openDetails(for: item)
         }
+    }
+
+    private func openDetails(for item: CatalogItem) {
+        chosenVersion = item.app.allVersions.first
+        selectedRepoName = item.repoName
+        selectedApp = item.app
     }
 
     private func getInstallButton(for app: RepoAppEntry) -> some View {
         Button {
-            Task { await handleGetAction(app, version: nil, installImmediately: service.isAuthenticated && service.tunnelConnected) }
+            Task {
+                await handleGetAction(
+                    app,
+                    version: nil,
+                    installImmediately: service.isAuthenticated && service.tunnelConnected
+                )
+            }
         } label: {
             if store.downloadingAppID == app.id {
                 ProgressView()
@@ -499,16 +809,20 @@ struct SourcesView: View {
                 .foregroundStyle(.purple)
             Text("Add a Repo to Browse Apps")
                 .font(.headline)
-            Text("Paste any AltStore / SideStore / ZeroStore source.json URL or upload a local .json repo file.")
+            Text("Paste any AltStore / SideStore / Scarlet / KSign source URL, or bulk-paste a whole list at once.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             HStack(spacing: 12) {
                 Button("Upload source.json") { showRepoFileImporter = true }
                     .buttonStyle(.bordered)
-                Button("Add Repo URL") { showAddRepoSheet = true }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.purple)
+                Button("Add Repo URLs") {
+                    bulkText = ""
+                    store.bulkItems = []
+                    showAddRepoSheet = true
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.purple)
             }
         }
         .frame(maxWidth: .infinity)
@@ -517,59 +831,209 @@ struct SourcesView: View {
 
     private var addRepoSheet: some View {
         NavigationStack {
-            Form {
-                Section("Repository Manifest URL") {
-                    TextField("https://example.com/source.json", text: $newRepoURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-                Section {
-                    Button("Add & Fetch Repository") {
-                        Task {
-                            do {
-                                try await store.addRepoURL(newRepoURL)
-                                newRepoURL = ""
-                                showAddRepoSheet = false
-                            } catch {
-                                actionError = error.localizedDescription
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Paste one or many repo URLs. Newlines, commas, and spaces all work.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+
+                    ZStack(alignment: .topLeading) {
+                        if bulkText.isEmpty {
+                            Text("https://example.com/source.json\nhttps://another.example.com/repo.json")
+                                .font(.body)
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 10)
+                        }
+                        TextEditor(text: $bulkText)
+                            .frame(minHeight: 170)
+                            .scrollContentBackground(.hidden)
+                            .padding(4)
+                    }
+                    .background(Color.white.opacity(0.05))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                    )
+
+                    HStack(spacing: 12) {
+                        Button {
+                            if let pasted = UIPasteboard.general.string {
+                                bulkText = pasted
+                            }
+                        } label: {
+                            Label("Paste", systemImage: "doc.on.clipboard")
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            Task { await store.importBulk(text: bulkText) }
+                        } label: {
+                            if store.isBulkImporting {
+                                ProgressView()
+                                    .padding(.horizontal, 10)
+                            } else {
+                                Label("Import \(RepoURLTools.extractURLs(from: bulkText).count) URL(s)", systemImage: "arrow.down.circle")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.purple)
+                        .disabled(store.isBulkImporting || RepoURLTools.extractURLs(from: bulkText).isEmpty)
+                    }
+
+                    if !store.bulkItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Results")
+                                .font(.headline)
+                            ForEach(store.bulkItems) { item in
+                                bulkResultRow(item)
                             }
                         }
                     }
-                    .disabled(newRepoURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if let status = store.statusMessage {
+                        Text(status)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                .padding()
             }
-            .navigationTitle("Add Source Repo")
+            .background(Color(red: 0.03, green: 0.04, blue: 0.06))
+            .navigationTitle("Add Repos")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { showAddRepoSheet = false }
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showAddRepoSheet = false }
+                        .disabled(store.isBulkImporting)
+                }
             }
+        }
+    }
+
+    private func bulkResultRow(_ item: BulkRepoImportItem) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: bulkIcon(item.status))
+                .foregroundStyle(bulkColor(item.status))
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.input)
+                    .font(.caption)
+                    .lineLimit(1)
+                    .foregroundStyle(.secondary)
+                Text(bulkText(item.status))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(bulkColor(item.status))
+            }
+            Spacer()
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.04))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func bulkIcon(_ status: BulkRepoImportItem.Status) -> String {
+        switch status {
+        case .pending: return "clock"
+        case .validating: return "arrow.triangle.2.circlepath"
+        case .added: return "checkmark.circle.fill"
+        case .duplicate: return "equal.circle"
+        case .failed: return "xmark.octagon.fill"
+        }
+    }
+
+    private func bulkColor(_ status: BulkRepoImportItem.Status) -> Color {
+        switch status {
+        case .pending, .validating: return .secondary
+        case .added: return .green
+        case .duplicate: return .orange
+        case .failed: return .red
+        }
+    }
+
+    private func bulkText(_ status: BulkRepoImportItem.Status) -> String {
+        switch status {
+        case .pending: return "Queued"
+        case .validating: return "Checking…"
+        case let .added(name, count): return "Added \(name) (\(count) apps)"
+        case .duplicate: return "Already added"
+        case let .failed(reason): return "Failed: \(reason)"
         }
     }
 
     private var manageReposSheet: some View {
         NavigationStack {
             List {
-                ForEach(store.repos) { repo in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(repo.name).font(.headline)
-                            Text(repo.sourceURL ?? repo.identifier ?? "")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                Section("Repos") {
+                    ForEach(store.repos) { repo in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(repo.name).font(.headline)
+                                    if store.isDefault(repo) {
+                                        Text("DEFAULT")
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.purple.opacity(0.18))
+                                            .foregroundStyle(.purple)
+                                            .clipShape(Capsule())
+                                    }
+                                }
+                                Text(repo.sourceURL ?? repo.identifier ?? "")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Text("\(repo.apps.count) apps")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.purple)
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { store.isEnabled(repo) },
+                                    set: { store.setRepoEnabled(repo, enabled: $0) }
+                                )
+                            )
+                            .labelsHidden()
+                            .disabled(repo.sourceURL?.hasPrefix("uploaded://") == true)
                         }
-                        Spacer()
-                        Text("\(repo.apps.count) apps")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.purple)
+                    }
+                    .onDelete { offsets in
+                        for index in offsets {
+                            store.removeRepo(store.repos[index])
+                        }
                     }
                 }
-                .onDelete { offsets in
-                    for idx in offsets {
-                        store.removeRepo(store.repos[idx])
+
+                if !unavailableURLs.isEmpty {
+                    Section("Unavailable") {
+                        ForEach(unavailableURLs, id: \.self) { url in
+                            HStack {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                Text(url)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .onDelete { offsets in
+                            for index in offsets {
+                                store.removeSavedURL(unavailableURLs[index])
+                            }
+                        }
                     }
+                }
+
+                Section {
+                    Text("Defaults are seeded once and cached locally. Turn one off or delete it and it will not come back on the next launch.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Connected Repos")
@@ -601,7 +1065,7 @@ struct SourcesView: View {
                                 .foregroundStyle(.secondary)
                             HStack(spacing: 8) {
                                 Text("v\(activeVer?.version ?? app.effectiveVersion)")
-                                if let sz = app.formattedSize { Text("• \(sz)") }
+                                if let size = app.formattedSize { Text("• \(size)") }
                             }
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -611,10 +1075,18 @@ struct SourcesView: View {
 
                     HStack(spacing: 10) {
                         Button {
-                            Task { await handleGetAction(app, version: activeVer, installImmediately: service.isAuthenticated && service.tunnelConnected) }
+                            Task {
+                                await handleGetAction(
+                                    app,
+                                    version: activeVer,
+                                    installImmediately: service.isAuthenticated && service.tunnelConnected
+                                )
+                            }
                         } label: {
                             Label(
-                                service.isAuthenticated && service.tunnelConnected ? "Install Now" : "Download & Sign",
+                                service.isAuthenticated && service.tunnelConnected
+                                    ? "Install Now"
+                                    : "Download & Sign",
                                 systemImage: "arrow.down.circle.fill"
                             )
                             .frame(maxWidth: .infinity)
@@ -624,13 +1096,37 @@ struct SourcesView: View {
                         .disabled(store.downloadingAppID != nil)
 
                         Button {
-                            Task { await handleGetAction(app, version: activeVer, installImmediately: false) }
+                            Task {
+                                await handleGetAction(
+                                    app,
+                                    version: activeVer,
+                                    installImmediately: false
+                                )
+                            }
                         } label: {
-                            Label("Customize", systemImage: "wand.and.stars")
+                            Label("Open in Signer", systemImage: "wand.and.stars")
                         }
                         .buttonStyle(.bordered)
                         .disabled(store.downloadingAppID != nil)
                     }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        LabeledContent("Bundle ID", value: app.bundleIdentifier)
+                        LabeledContent("Version", value: activeVer?.version ?? app.effectiveVersion)
+                        if let size = app.formattedSize {
+                            LabeledContent("Size", value: size)
+                        }
+                        if let minOS = activeVer?.minOSVersion ?? app.effectiveMinOSVersion {
+                            LabeledContent("Minimum iOS", value: minOS)
+                        }
+                        if let selectedRepoName {
+                            LabeledContent("Source", value: selectedRepoName)
+                        }
+                    }
+                    .font(.callout)
+                    .padding(14)
+                    .background(Color.white.opacity(0.05))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                     if app.allVersions.count > 1 {
                         VStack(alignment: .leading, spacing: 6) {
@@ -638,7 +1134,7 @@ struct SourcesView: View {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
                                     ForEach(app.allVersions) { ver in
-                                        let isSel = activeVer?.id == ver.id
+                                        let isSelected = activeVer?.id == ver.id
                                         Button {
                                             chosenVersion = ver
                                         } label: {
@@ -646,8 +1142,12 @@ struct SourcesView: View {
                                                 .font(.caption.weight(.semibold))
                                                 .padding(.horizontal, 12)
                                                 .padding(.vertical, 6)
-                                                .background(isSel ? Color.purple.opacity(0.28) : Color.white.opacity(0.06))
-                                                .foregroundStyle(isSel ? .purple : .primary)
+                                                .background(
+                                                    isSelected
+                                                        ? Color.purple.opacity(0.28)
+                                                        : Color.white.opacity(0.06)
+                                                )
+                                                .foregroundStyle(isSelected ? .purple : .primary)
                                                 .clipShape(Capsule())
                                         }
                                     }
@@ -678,8 +1178,8 @@ struct SourcesView: View {
                                 ForEach(shots, id: \.self) { shot in
                                     if let url = URL(string: shot) {
                                         AsyncImage(url: url) { phase in
-                                            if case .success(let img) = phase {
-                                                img.resizable().scaledToFit()
+                                            if case let .success(image) = phase {
+                                                image.resizable().scaledToFit()
                                             }
                                         }
                                         .frame(height: 280)

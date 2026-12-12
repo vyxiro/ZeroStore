@@ -38,10 +38,18 @@ jobs:
         working-directory: core-rust
         run: cargo check --bin zerostore-cli
 
+  repo-core-tests:
+    name: RepoCore Swift Tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run swift test
+        run: swift test --package-path ios-app/RepoCore
+
   build-ios-ipa:
     name: Build XCFramework & Unsigned IPA
     runs-on: macos-latest
-    needs: rust-tests
+    needs: [rust-tests, repo-core-tests]
     outputs:
       version: ${{ steps.meta.outputs.version }}
       sha256: ${{ steps.meta.outputs.sha256 }}
@@ -129,6 +137,7 @@ jobs:
         run: |
           mkdir -p pages
           cp config/client-config.json pages/client-config.json
+          cp config/default-repos.json pages/default-repos.json
           cp dist/source.json pages/source.json
           cp dist/ZeroStore.ipa pages/ZeroStore.ipa
 
@@ -151,6 +160,7 @@ jobs:
               <a class="btn" href="ZeroStore.ipa">Download Unsigned ZeroStore.ipa</a>
               <a class="btn" href="source.json">View source.json</a>
               <a class="btn" href="client-config.json">View client-config.json</a>
+              <a class="btn" href="default-repos.json">View default-repos.json</a>
             </p>
             <p>SHA-256: <code>${{ needs.build-ios-ipa.outputs.sha256 }}</code></p>
           </body>
