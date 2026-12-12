@@ -383,6 +383,11 @@ fn sign_in_workdir(
 
     let mut settings = SigningSettings::default();
     settings.set_signing_key(&signing_key, signing_cert);
+    // Apple's codesign embeds the WWDR intermediate (and Apple root) in the CMS
+    // signature. iOS 17+ AMFI/CoreTrust rejects signatures that only carry the
+    // leaf certificate with "Unrecoverable CT signature issue", even when the
+    // certificate itself is valid and trusted.
+    settings.chain_apple_certificates();
     if let Some(team_id) = &cfg.team_id {
         settings.set_team_id(team_id);
     } else {
