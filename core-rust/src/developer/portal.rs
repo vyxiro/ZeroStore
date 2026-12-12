@@ -519,6 +519,37 @@ impl DeveloperPortalClient {
                 .await
                 .unwrap_or_default(),
         };
+
+        // Cert lock (default on): never silently revoke a certificate owned by
+        // another sideloading tool (SideStore/Sideloadly/AltStore/…), nor mint a
+        // replacement while one is active. Free Apple IDs get a single
+        // development-cert slot, so issuing our cert would force-revoke theirs.
+        // Refuse with a one-line receipt instead of burning their certificate.
+        if !state.allow_cert_rotation {
+            if let Some(foreign) = certs_to_check
+                .iter()
+                .find(|c| !c.is_zerostore && c.status_code == 0 && !c.serial_number.is_empty())
+            {
+                let protected = state
+                    .cert_serial
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("none");
+                let node = state
+                    .adi_pb_node_id
+                    .as_deref()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("unknown");
+                return Err(ZeroStoreError::Portal {
+                    code: 7460,
+                    message: format!(
+                        "[ensure_certificate] apple=7460 node={node} cert={protected} blocked: another sideloading tool owns this Apple ID — active development cert serial {} (machine \"{}\", name \"{}\"). Cert rotation is LOCKED; ZeroStore will not revoke it. Unlock cert rotation to replace it, or free the slot in the other tool first.",
+                        foreign.serial_number, foreign.machine_name, foreign.name
+                    ),
+                });
+            }
+        }
+
         for cert in certs_to_check {
             if cert.is_zerostore && !cert.serial_number.is_empty() && cert.status_code == 0 {
                 let _ = self
@@ -542,7 +573,12 @@ impl DeveloperPortalClient {
                     .list_development_certificates(apple_id, team_id)
                     .await?;
                 for cert in live_on_7460 {
-                    if !cert.serial_number.is_empty() {
+                    // While the cert lock is engaged only ZeroStore-owned certs
+                    // may be auto-revoked here; a foreign certificate is never
+                    // burned silently (the guard above already errored out).
+                    if !cert.serial_number.is_empty()
+                        && (state.allow_cert_rotation || cert.is_zerostore)
+                    {
                         let _ = self
                             .revoke_development_certificate(apple_id, team_id, &cert.serial_number)
                             .await;
@@ -1178,6 +1214,191 @@ mod tests {
         assert!(cert.cert_pem.contains("BEGIN CERTIFICATE"));
     }
 
+    /// Builds a portal/anisette mock environment whose `listAllDevelopmentCerts`
+    /// returns one FOREIGN active certificate owned by another tool, and a client
+    /// whose cached cert is stale (so a new cert would need to be minted).
+    /// `revoked_called`/`csr_called` tripwires record any revocation or CSR.
+    struct ForeignCertEnv {
+        portal: DeveloperPortalClient,
+        keychain: Arc<MemoryKeychainStore>,
+        revoked_called: Arc<std::sync::atomic::AtomicBool>,
+        csr_called: Arc<std::sync::atomic::AtomicBool>,
+        // Held so the mock servers stay alive for the duration of the test.
+        _portal_server: wiremock::MockServer,
+        _anisette_server: wiremock::MockServer,
+    }
+
+    async fn foreign_cert_env() -> ForeignCertEnv {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        use crate::auth::anisette::{
+            AnisetteNodeConfig, ClientConfig, EMBEDDED_CLIENT_CONFIG_JSON,
+        };
+        use crate::auth::keychain::CLIENT_CONFIG_CACHE_KEY;
+
+        let portal_server = MockServer::start().await;
+        let anisette_server = MockServer::start().await;
+        let revoked_called = Arc::new(AtomicBool::new(false));
+        let csr_called = Arc::new(AtomicBool::new(false));
+
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "X-Apple-I-MD": "OTP",
+                "X-Apple-I-MD-M": "MID"
+            })))
+            .mount(&anisette_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path_regex(".*listAllDevelopmentCerts\\.action"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes({
+                let mut foreign = plist::Dictionary::new();
+                foreign.insert("serialNumber".into(), plist::Value::String("FOREIGN1".into()));
+                foreign.insert("name".into(), plist::Value::String("Apple Development".into()));
+                foreign.insert("machineName".into(), plist::Value::String("SideStore".into()));
+                foreign.insert("statusCode".into(), plist::Value::Integer(0.into()));
+                let mut d = plist::Dictionary::new();
+                d.insert("resultCode".into(), plist::Value::Integer(0.into()));
+                d.insert(
+                    "certificates".into(),
+                    plist::Value::Array(vec![plist::Value::Dictionary(foreign)]),
+                );
+                let mut buf = Vec::new();
+                plist::Value::Dictionary(d).to_writer_xml(&mut buf).unwrap();
+                buf
+            }))
+            .mount(&portal_server)
+            .await;
+
+        let revoked_flag = revoked_called.clone();
+        Mock::given(method("POST"))
+            .and(path_regex(".*revokeDevelopmentCert\\.action"))
+            .respond_with(move |_req: &Request| {
+                revoked_flag.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(200)
+            })
+            .mount(&portal_server)
+            .await;
+
+        let csr_flag = csr_called.clone();
+        Mock::given(method("POST"))
+            .and(path_regex(".*submitDevelopmentCSR\\.action"))
+            .respond_with(move |_req: &Request| {
+                csr_flag.store(true, Ordering::SeqCst);
+                let kp = rcgen::KeyPair::generate().unwrap();
+                let cert_der = rcgen::CertificateParams::new(vec!["zerostore".into()])
+                    .unwrap()
+                    .self_signed(&kp)
+                    .unwrap()
+                    .der()
+                    .to_vec();
+                let mut cert_req = plist::Dictionary::new();
+                cert_req.insert("certContent".into(), plist::Value::Data(cert_der));
+                let mut d = plist::Dictionary::new();
+                d.insert("resultCode".into(), plist::Value::Integer(0.into()));
+                d.insert("certRequest".into(), plist::Value::Dictionary(cert_req));
+                let mut buf = Vec::new();
+                plist::Value::Dictionary(d).to_writer_xml(&mut buf).unwrap();
+                ResponseTemplate::new(200).set_body_bytes(buf)
+            })
+            .mount(&portal_server)
+            .await;
+
+        let mut cfg: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON).unwrap();
+        cfg.endpoints.get_mut("developerPortal").unwrap().url =
+            format!("{}/services/QH65B2", portal_server.uri());
+        cfg.anisette_nodes = vec![AnisetteNodeConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            url: anisette_server.uri(),
+            platform: "windows".into(),
+            protocol: "v1".into(),
+            priority: 1,
+            health_path: "/".into(),
+            timeout_ms: 2000,
+            enabled: true,
+        }];
+
+        let keychain = Arc::new(MemoryKeychainStore::new());
+        keychain
+            .set_bytes(
+                CLIENT_CONFIG_CACHE_KEY.to_string(),
+                serde_json::to_vec(&cfg).unwrap(),
+            )
+            .unwrap();
+        let anisette = Arc::new(AnisetteClient::new(keychain.clone(), None).unwrap());
+        let portal = DeveloperPortalClient::new(anisette, keychain.clone()).unwrap();
+
+        ForeignCertEnv {
+            portal,
+            keychain,
+            revoked_called,
+            csr_called,
+            _portal_server: portal_server,
+            _anisette_server: anisette_server,
+        }
+    }
+
+    fn seed_stale_cached_cert(keychain: &MemoryKeychainStore, allow_rotation: bool) {
+        let mut state = UserAccountState::new_isolated("dev@example.com");
+        state.adsid = Some("adsid".into());
+        state.gs_tokens.insert(GS_APP_XCODE.into(), "tok".into());
+        state.cached_cert_pem = Some("STALE".into());
+        state.cached_key_pem = Some("STALEKEY".into());
+        state.cert_team_id = Some("TEAM99".into());
+        state.cert_serial = Some("STALE999".into());
+        state.cert_expiry_epoch = Some(Utc::now().timestamp() + 300 * 86_400);
+        state.allow_cert_rotation = allow_rotation;
+        save_user_state(keychain, &state).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cert_lock_refuses_to_revoke_foreign_certificate() {
+        use std::sync::atomic::Ordering;
+        let env = foreign_cert_env().await;
+        seed_stale_cached_cert(env.keychain.as_ref(), false);
+
+        let err = env
+            .portal
+            .ensure_development_certificate("dev@example.com", "TEAM99")
+            .await
+            .expect_err("locked rotation over a foreign cert must fail");
+        let msg = format!("{err}");
+        assert!(msg.contains("Cert rotation is LOCKED"), "unexpected: {msg}");
+        assert!(
+            msg.contains("FOREIGN1"),
+            "receipt should name the foreign serial: {msg}"
+        );
+        assert!(
+            !env.revoked_called.load(Ordering::SeqCst),
+            "must not revoke any cert while locked"
+        );
+        assert!(
+            !env.csr_called.load(Ordering::SeqCst),
+            "must not submit a CSR while locked"
+        );
+    }
+
+    #[tokio::test]
+    async fn cert_unlock_permits_rotation_past_foreign_certificate() {
+        use std::sync::atomic::Ordering;
+        let env = foreign_cert_env().await;
+        seed_stale_cached_cert(env.keychain.as_ref(), true);
+
+        let (cert, reused) = env
+            .portal
+            .ensure_development_certificate("dev@example.com", "TEAM99")
+            .await
+            .expect("unlocked rotation should mint a fresh cert");
+        assert!(!reused);
+        assert!(cert.cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(
+            env.csr_called.load(Ordering::SeqCst),
+            "unlocking should allow the CSR through"
+        );
+    }
+
     #[tokio::test]
     async fn prioritizes_personal_free_team_and_maps_4550_pla_error() {
         use wiremock::matchers::{method, path_regex};
@@ -1389,6 +1610,9 @@ mod tests {
         let mut state = UserAccountState::new_isolated("dev7460@example.com");
         state.adsid = Some("adsid".into());
         state.gs_tokens.insert(GS_APP_XCODE.into(), "tok".into());
+        // The 7460 revoke-and-retry recovery rotates a foreign cert, so it only
+        // runs once the user has explicitly unlocked cert rotation.
+        state.allow_cert_rotation = true;
         save_user_state(keychain.as_ref(), &state).unwrap();
 
         let anisette = Arc::new(AnisetteClient::new(keychain.clone(), None).unwrap());

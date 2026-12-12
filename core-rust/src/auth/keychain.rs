@@ -104,6 +104,12 @@ pub struct UserAccountState {
     /// Binary `c` cookie returned inside decrypted `spd` for `o="apptokens"`.
     #[serde(default)]
     pub gs_cookie: Option<Vec<u8>>,
+    /// When `false` (the default, "cert lock"), ZeroStore refuses to revoke a
+    /// development certificate it does not own (machine name other than
+    /// ZeroStore/ZeroLoader) or mint a replacement while another sideloading
+    /// tool's certificate is active. Silent rotation must be explicitly unlocked.
+    #[serde(default)]
+    pub allow_cert_rotation: bool,
 }
 
 impl UserAccountState {
@@ -140,6 +146,7 @@ impl UserAccountState {
             selected_team_id: None,
             session_key: None,
             gs_cookie: None,
+            allow_cert_rotation: false,
         }
     }
 

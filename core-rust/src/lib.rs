@@ -203,6 +203,22 @@ impl ZeroStoreEngine {
         self.portal.select_team(&apple_id, &team_id)
     }
 
+    /// Whether silent development-certificate rotation is unlocked for this
+    /// account. Defaults to `false` (cert lock engaged).
+    pub fn allow_cert_rotation(&self, apple_id: String) -> Result<bool> {
+        let state = load_or_create_user_state(self.keychain.as_ref(), &apple_id)?;
+        Ok(state.allow_cert_rotation)
+    }
+
+    /// Explicitly locks/unlocks development-certificate rotation. While locked,
+    /// ZeroStore refuses to revoke certificates owned by other sideloading tools
+    /// or mint a replacement over them.
+    pub fn set_allow_cert_rotation(&self, apple_id: String, allow: bool) -> Result<()> {
+        let mut state = load_or_create_user_state(self.keychain.as_ref(), &apple_id)?;
+        state.allow_cert_rotation = allow;
+        save_user_state(self.keychain.as_ref(), &state)
+    }
+
     pub async fn list_development_certificates(
         &self,
         apple_id: String,
