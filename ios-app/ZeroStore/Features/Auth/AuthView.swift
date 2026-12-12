@@ -1,4 +1,28 @@
 import SwiftUI
+import UIKit
+
+struct P12ShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// UIActivityViewController wrapper for handing the exported `.p12` to the
+/// Files app / Share Sheet. The completion deletes the temporary file.
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    var onComplete: () -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(
+            activityItems: items,
+            applicationActivities: nil
+        )
+        controller.completionWithItemsHandler = { _, _, _, _ in onComplete() }
+        return controller
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
 
 struct AuthView: View {
     @EnvironmentObject private var service: ZeroStoreService
@@ -6,6 +30,8 @@ struct AuthView: View {
     @State private var password = ""
     @State private var twoFactorCode = ""
     @State private var useSMS = false
+    @State private var p12Password = ""
+    @State private var p12ShareItem: P12ShareItem?
 
     var body: some View {
         NavigationStack {
@@ -60,6 +86,33 @@ struct AuthView: View {
                             }
                         }
                     }
+                }
+
+                Section("Signing Certificate (.p12)") {
+                    if let serial = service.cachedCertSerial {
+                        LabeledContent("Active Cert Serial", value: serial)
+                    } else {
+                        Text("No cached signing certificate yet — install an app once and the 365-day cert is minted.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    SecureField("Export Password", text: $p12Password)
+
+                    Button {
+                        Task {
+                            if let url = await service.exportSigningCertificate(password: p12Password) {
+                                p12ShareItem = P12ShareItem(url: url)
+                            }
+                        }
+                    } label: {
+                        Label("Export Signing Certificate (.p12)", systemImage: "key.fill")
+                    }
+                    .disabled(p12Password.isEmpty || service.cachedCertSerial == nil)
+
+                    Text("Save under On My iPhone, then open LiveContainer: Settings → JIT-less → Import Certificate. Never rotate the cert afterwards, or LiveContainer's imported copy dies too.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section("Dynamic Remote Client Config") {
@@ -123,6 +176,15 @@ struct AuthView: View {
             .onAppear {
                 if appleID.isEmpty, let active = service.activeAppleID {
                     appleID = active
+                }
+                service.refreshCertSerial()
+            }
+            .onChange(of: service.p12ShareURL) { url in
+                p12ShareItem = url.map(P12ShareItem.init)
+            }
+            .sheet(item: $p12ShareItem) { item in
+                ShareSheet(items: [item.url]) {
+                    service.cleanupExportedP12(item.url)
                 }
             }
             .sheet(isPresented: $service.requiresTwoFactor) {

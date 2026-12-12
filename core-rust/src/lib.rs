@@ -22,6 +22,11 @@ use developer::portal::{
     AppIdRecord, DeveloperPortalClient, DeveloperTeam, DevelopmentCertificateInfo,
     ExtensionTarget, ProvisioningBundle,
 };
+use developer::sign_plan::{
+    build_sign_plan as build_sign_plan_core, find_sign_plan as find_sign_plan_store,
+    upsert_sign_plan as persist_sign_plan, verify_signed_bundle as verify_signed_bundle_core,
+    verify_signed_ipa as verify_signed_ipa_core, SignOverrides, SignPlan, VerifyReport,
+};
 use developer::signer::{
     inspect_ipa as signer_inspect_ipa, inspect_ipa_extensions as signer_inspect_ipa_extensions,
     sign_and_repack_ipa, sign_and_repack_ipa_with_extensions, IpaMetadata, NestedExtensionInfo,
@@ -217,6 +222,101 @@ impl ZeroStoreEngine {
         let mut state = load_or_create_user_state(self.keychain.as_ref(), &apple_id)?;
         state.allow_cert_rotation = allow;
         save_user_state(self.keychain.as_ref(), &state)
+    }
+
+    /// Read-only accessor for the cached development certificate's serial so
+    /// UIs can show which identity is in use without touching the portal.
+    pub fn cached_cert_serial(&self, apple_id: String) -> Result<Option<String>> {
+        let state = load_or_create_user_state(self.keychain.as_ref(), &apple_id)?;
+        Ok(state.cert_serial.clone().filter(|s| !s.is_empty()))
+    }
+
+    /// Dry-run signing plan: inspects the `.ipa`, marks each nested extension
+    /// keep/strip, and fails when the kept bundle count would exceed the free
+    /// account's remaining weekly App IDs. No portal calls, no mutations.
+    pub fn build_sign_plan(
+        &self,
+        ipa_path: String,
+        overrides: Option<SignOverrides>,
+        registered_app_ids: Vec<String>,
+        remaining_app_ids: u32,
+    ) -> Result<SignPlan> {
+        build_sign_plan_core(
+            Path::new(&ipa_path),
+            overrides,
+            &registered_app_ids,
+            remaining_app_ids,
+        )
+    }
+
+    /// Persists an accepted plan keyed by `(original_bundle_id, version)` so a
+    /// later refresh can reuse the same decisions.
+    pub fn accept_sign_plan(&self, plan: SignPlan) -> Result<()> {
+        persist_sign_plan(self.keychain.as_ref(), plan);
+        Ok(())
+    }
+
+    /// Looks up a previously accepted plan for refresh reuse.
+    pub fn find_sign_plan(
+        &self,
+        original_bundle_id: String,
+        version: String,
+    ) -> Result<Option<SignPlan>> {
+        Ok(find_sign_plan_store(
+            self.keychain.as_ref(),
+            &original_bundle_id,
+            &version,
+        ))
+    }
+
+    /// Post-sign verification of an unpacked `.app` directory before `installd`
+    /// sees it: profile presence, application-identifier authorization,
+    /// CodeResources sanity, and embedded certificate serial.
+    pub fn verify_signed_bundle(
+        &self,
+        app_dir: String,
+        expected_cert_serial: String,
+    ) -> Result<VerifyReport> {
+        Ok(verify_signed_bundle_core(
+            Path::new(&app_dir),
+            &expected_cert_serial,
+        ))
+    }
+
+    /// [`Self::verify_signed_bundle`] over a signed `.ipa`, unpacking
+    /// `Payload/*.app` (and every kept nested bundle) into a temp dir first.
+    pub fn verify_signed_ipa(
+        &self,
+        ipa_path: String,
+        expected_cert_serial: String,
+    ) -> Result<VerifyReport> {
+        verify_signed_ipa_core(Path::new(&ipa_path), &expected_cert_serial)
+    }
+
+    /// Exports the currently cached development certificate + private key as a
+    /// password-protected `.p12` (LiveContainer JIT-less compatible). Never
+    /// requests a new CSR or rotates anything.
+    pub fn export_active_p12(&self, apple_id: String, password: String) -> Result<Vec<u8>> {
+        if password.trim().is_empty() {
+            return Err(ZeroStoreError::InvalidInput {
+                message: "A non-empty password is required to export the signing certificate."
+                    .to_string(),
+            });
+        }
+        let state = load_or_create_user_state(self.keychain.as_ref(), &apple_id)?;
+        let (Some(cert_pem), Some(key_pem)) = (&state.cached_cert_pem, &state.cached_key_pem)
+        else {
+            return Err(ZeroStoreError::InvalidInput {
+                message: format!(
+                    "No cached signing certificate for {apple_id}. Install an app once to mint one, then re-export."
+                ),
+            });
+        };
+        build_pkcs12_der_with_password(cert_pem, key_pem, &password).ok_or_else(|| {
+            ZeroStoreError::Signing {
+                message: "Failed to build PKCS#12 from the cached certificate and key".to_string(),
+            }
+        })
     }
 
     pub async fn list_development_certificates(
@@ -443,9 +543,15 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
 }
 
 fn build_pkcs12_der(cert_pem: &str, key_pem: &str) -> Option<Vec<u8>> {
+    build_pkcs12_der_with_password(cert_pem, key_pem, "zerostore")
+}
+
+/// Builds a PKCS#12 (`.p12`) DER from PEM cert + key using 3DES-CBC / SHA-1
+/// PBE — the legacy encoding iOS `SecPKCS12Import` accepts reliably.
+fn build_pkcs12_der_with_password(cert_pem: &str, key_pem: &str, password: &str) -> Option<Vec<u8>> {
     let cert_der = pem_to_der(cert_pem).ok()?;
     let key_der = pem_to_der(key_pem).ok()?;
-    p12::PFX::new(&cert_der, &key_der, None, "zerostore", "ZeroStore").map(|pfx| pfx.to_der())
+    p12::PFX::new(&cert_der, &key_der, None, password, "ZeroStore").map(|pfx| pfx.to_der())
 }
 
 #[cfg(test)]

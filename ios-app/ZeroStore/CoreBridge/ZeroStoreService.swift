@@ -48,6 +48,13 @@ final class ZeroStoreService: ObservableObject {
     @Published var pairingBytes: Data?
     @Published var pairingFileName: String?
 
+    /// Serial of the cached 365-day development certificate (read-only from the
+    /// engine), surfaced beside the `.p12` export button so users can verify the
+    /// identity they hand to LiveContainer matches the one ZeroStore signs with.
+    @Published private(set) var cachedCertSerial: String?
+    /// Temporary `.p12` handed to the share sheet; deleted once sharing ends.
+    @Published private(set) var p12ShareURL: URL?
+
     @Published var tunnelConnected = false
     @Published var installedApps: [InstalledAppInfo] = []
 
@@ -165,6 +172,7 @@ final class ZeroStoreService: ObservableObject {
                 trustedPhoneNumbers = []
                 statusMessage = "Signed in via \(result.activeAnisetteNode)"
                 errorMessage = nil
+                refreshCertSerial()
                 await refreshDeveloperTeams()
             case .twoFactorRequired:
                 isAuthenticated = false
@@ -200,6 +208,7 @@ final class ZeroStoreService: ObservableObject {
             trustedPhoneNumbers = []
             statusMessage = "2FA verified via \(result.activeAnisetteNode)"
             errorMessage = nil
+            refreshCertSerial()
             await refreshDeveloperTeams()
         } catch {
             errorMessage = error.localizedDescription
@@ -276,6 +285,50 @@ final class ZeroStoreService: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    // MARK: - Signing Certificate (.p12) Export
+
+    func refreshCertSerial() {
+        guard let engine, let appleID = activeAppleID else {
+            cachedCertSerial = nil
+            return
+        }
+        cachedCertSerial = (try? engine.cachedCertSerial(appleId: appleID)) ?? nil
+    }
+
+    /// Exports the cached development certificate + private key as a
+    /// password-protected `.p12` (LiveContainer JIT-less compatible). Never
+    /// requests a new CSR or rotates anything. The temp file is removed as soon
+    /// as the share sheet completes — see `cleanupExportedP12`.
+    @discardableResult
+    func exportSigningCertificate(password: String) async -> URL? {
+        guard let engine, let appleID = activeAppleID else {
+            signerErrorMessage = "Sign in with your Apple ID in Account first."
+            return nil
+        }
+        do {
+            let data = try engine.exportActiveP12(appleId: appleID, password: password)
+            let serial = (cachedCertSerial ?? "cert")
+                .replacingOccurrences(of: "[^A-Za-z0-9]", with: "", options: .regularExpression)
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ZeroStore-\(serial).p12", isDirectory: false)
+            try data.write(to: url, options: .atomic)
+            p12ShareURL = url
+            signerErrorMessage = nil
+            signerStatusMessage = "Exported signing certificate \(cachedCertSerial ?? "")"
+            return url
+        } catch {
+            signerErrorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Removes the temporary `.p12` once the share sheet finishes so no key
+    /// material lingers on disk.
+    func cleanupExportedP12(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+        if p12ShareURL == url { p12ShareURL = nil }
     }
 
     // MARK: - Pairing Files (iLoader / Impactor / Sideloadly / iOS 27+ Wireless)

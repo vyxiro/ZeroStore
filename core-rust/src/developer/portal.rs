@@ -543,8 +543,10 @@ impl DeveloperPortalClient {
                 return Err(ZeroStoreError::Portal {
                     code: 7460,
                     message: format!(
-                        "[ensure_certificate] apple=7460 node={node} cert={protected} blocked: another sideloading tool owns this Apple ID — active development cert serial {} (machine \"{}\", name \"{}\"). Cert rotation is LOCKED; ZeroStore will not revoke it. Unlock cert rotation to replace it, or free the slot in the other tool first.",
-                        foreign.serial_number, foreign.machine_name, foreign.name
+                        "[ensure_certificate] apple=7460 node={node} cert={protected} CertOwnedElsewhere(serial={foreign_serial}) blocked: another sideloading tool owns this Apple ID — active development cert serial {foreign_serial} (machine \"{foreign_machine}\", name \"{foreign_name}\"). Cert rotation is LOCKED; ZeroStore will not revoke it. Unlock cert rotation to replace it, or free the slot in the other tool first.",
+                        foreign_serial = foreign.serial_number,
+                        foreign_machine = foreign.machine_name,
+                        foreign_name = foreign.name
                     ),
                 });
             }
@@ -1012,7 +1014,7 @@ fn generate_rsa_csr(common_name: &str) -> Result<(String, String)> {
     Ok((pkcs8_pem, csr_pem))
 }
 
-fn parse_x509_serial_and_expiry(der: &[u8]) -> Option<(String, i64)> {
+pub(crate) fn parse_x509_serial_and_expiry(der: &[u8]) -> Option<(String, i64)> {
     let (_, cert) = X509Certificate::from_der(der).ok()?;
     let serial = cert.raw_serial_as_string();
     let expiry = cert.validity().not_after.timestamp();
@@ -1036,7 +1038,7 @@ fn is_team_usable(team: &DeveloperTeam) -> bool {
     st != "expired" && st != "inactive" && st != "revoked" && st != "pla_pending"
 }
 
-fn normalize_serial(serial: &str) -> String {
+pub(crate) fn normalize_serial(serial: &str) -> String {
     let stripped: String = serial
         .trim()
         .chars()

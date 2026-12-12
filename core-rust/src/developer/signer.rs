@@ -644,7 +644,7 @@ fn patch_single_macho_64(slice: &mut [u8], base: usize, dylib_path: &str) -> Res
 
 /// Parses the `<plist>...</plist>` dictionary embedded in a CMS-signed `.mobileprovision`
 /// file. Returns `None` when the payload is not an embedded plist.
-fn profile_plist_dict(profile_bytes: &[u8]) -> Result<Option<plist::Dictionary>> {
+pub(crate) fn profile_plist_dict(profile_bytes: &[u8]) -> Result<Option<plist::Dictionary>> {
     let text = String::from_utf8_lossy(profile_bytes);
     let Some(start) = text.find("<?xml").or_else(|| text.find("<plist")) else {
         return Ok(None);
@@ -1057,7 +1057,7 @@ fn find_app_bundle_dir(payload_dir: &Path) -> Result<PathBuf> {
     })
 }
 
-fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
+pub(crate) fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
     let file = fs::File::open(zip_path)?;
     let mut archive = ZipArchive::new(file).map_err(|e| ZeroStoreError::Signing {
         message: format!("Failed opening IPA zip: {e}"),
@@ -1133,7 +1133,7 @@ fn pack_directory_to_zip(src_dir: &Path, out_zip_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn tempfile_work_dir() -> Result<PathBuf> {
+pub(crate) fn tempfile_work_dir() -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("zerostore_sign_{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir)?;
     Ok(dir)
