@@ -330,7 +330,11 @@ final class RepoStoreManager: ObservableObject {
             ])
         }
         downloadingAppID = app.id
-        defer { downloadingAppID = nil }
+        statusMessage = "Downloading \(app.name)…"
+        defer {
+            downloadingAppID = nil
+            statusMessage = nil
+        }
 
         let (tempURL, _) = try await URLSession.shared.download(from: remoteURL)
         let safeName = app.name
@@ -382,6 +386,18 @@ final class RepoStoreManager: ObservableObject {
                    !(200..<300).contains(http.statusCode)
                 {
                     lastError = "HTTP \(http.statusCode)"
+                    continue
+                }
+                // HTML pages (repo index pages, Wayback snapshots, shortener
+                // interstitials) are common in pasted lists — name them.
+                let contentType = (response as? HTTPURLResponse)?
+                    .value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+                let head = String(decoding: data.prefix(200), as: UTF8.self).lowercased()
+                if contentType.contains("text/html")
+                    || head.contains("<!doctype html")
+                    || head.contains("<html")
+                {
+                    lastError = "Not repo JSON (got an HTML page)"
                     continue
                 }
                 var manifest = try RepoFeedParser.parse(data: data, sourceURL: rawURL)
@@ -842,8 +858,8 @@ struct SourcesView: View {
                     store.bulkItems = []
                     showAddRepoSheet = true
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(ZeroTheme.accent)
+                .buttonStyle(PrimaryMonoButtonStyle())
+                
             }
         }
         .frame(maxWidth: .infinity)
@@ -898,8 +914,8 @@ struct SourcesView: View {
                                 Label("Import \(RepoURLTools.extractURLs(from: bulkText).count) URL(s)", systemImage: "arrow.down.circle")
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(ZeroTheme.accent)
+                        .buttonStyle(PrimaryMonoButtonStyle())
+                        
                         .disabled(store.isBulkImporting || RepoURLTools.extractURLs(from: bulkText).isEmpty)
                     }
 
@@ -1112,8 +1128,8 @@ struct SourcesView: View {
                             )
                             .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(ZeroTheme.accent)
+                        .buttonStyle(PrimaryMonoButtonStyle())
+                        
                         .disabled(store.downloadingAppID != nil)
 
                         Button {

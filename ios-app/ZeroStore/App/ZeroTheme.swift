@@ -12,3 +12,28 @@ enum ZeroTheme {
     static let muted = Color.white.opacity(0.62)
     static let accentSoft = Color.white.opacity(0.16)
 }
+
+/// Primary action button: #FAFAFA fill with #09090B ink — .borderedProminent
+/// keeps the system white label on a near-white tint, which is unreadable.
+struct PrimaryMonoButtonStyle: ButtonStyle {
+    var compact = false
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(compact ? .subheadline.weight(.bold) : .headline)
+            .foregroundStyle(ZeroTheme.onAccent)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, compact ? 8 : 12)
+            .padding(.horizontal, compact ? 14 : 16)
+            .background(
+                ZeroTheme.accent.opacity(
+                    isEnabled ? (configuration.isPressed ? 0.72 : 1.0) : 0.45
+                ),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+    }
+}

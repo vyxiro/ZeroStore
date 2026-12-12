@@ -126,6 +126,67 @@ final class ZeroStoreService: ObservableObject {
         await loadLibraryIfNeeded()
     }
 
+    /// Installed bundle ID of this very app (rewritten by the signer to
+    /// `dev.zerostore.app.<TEAMID>` on free accounts).
+    var selfBundleID: String {
+        Bundle.main.bundleIdentifier ?? "dev.zerostore.app"
+    }
+
+    /// Builds a My Apps entry for ZeroStore itself from its own embedded
+    /// provisioning profile, so a USB-installed ZeroStore shows up alongside
+    /// the apps installed through it (like SideStore does).
+    private func selfInstalledEntry() -> InstalledAppInfo? {
+        guard let profileURL = Bundle.main.url(
+            forResource: "embedded",
+            withExtension: "mobileprovision"
+        ), let profileData = try? Data(contentsOf: profileURL) else {
+            return nil
+        }
+
+        var profileUUID: String?
+        var expiresAt: Date?
+        if let xmlStart = profileData.range(of: Data("<?xml".utf8)),
+           let xmlEnd = profileData.range(
+               of: Data("</plist>".utf8),
+               in: xmlStart.lowerBound..<profileData.endIndex
+           ) {
+            let plistData = Data(profileData[xmlStart.lowerBound..<xmlEnd.upperBound])
+            if let plist = try? PropertyListSerialization.propertyList(
+                from: plistData,
+                options: [],
+                format: nil
+            ) as? [String: Any] {
+                profileUUID = plist["UUID"] as? String
+                expiresAt = plist["ExpirationDate"] as? Date
+            }
+        }
+
+        let version = Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleShortVersionString"
+        ) as? String ?? "1.0"
+        let days = expiresAt.map {
+            max(0, Int(ceil($0.timeIntervalSinceNow / 86_400)))
+        }
+
+        return InstalledAppInfo(
+            bundleId: selfBundleID,
+            name: "ZeroStore",
+            version: version,
+            profileUuid: profileUUID,
+            expiresAtEpoch: expiresAt.map { Int($0.timeIntervalSince1970) },
+            daysRemaining: days.map(Int64.init)
+        )
+    }
+
+    /// Merges the self entry into the installed list when the device query
+    /// does not already include it.
+    private func mergeSelfEntryIfNeeded() {
+        guard let selfEntry = selfInstalledEntry() else { return }
+        if !installedApps.contains(where: { $0.bundleId == selfEntry.bundleId }) {
+            installedApps.append(selfEntry)
+        }
+    }
+
     /// Quietly populates My Apps after launch or a tab switch. Does nothing when
     /// there is no pairing file or the loopback route is offline, so it never
     /// replaces the UI with a red error on first launch.
@@ -146,6 +207,7 @@ final class ZeroStoreService: ObservableObject {
             loopbackIp: loopbackIP
         ) {
             installedApps = list
+            mergeSelfEntryIfNeeded()
         }
     }
 
@@ -599,6 +661,7 @@ final class ZeroStoreService: ObservableObject {
                 pairingBytes: pairingBytes,
                 loopbackIp: loopbackIP
             )
+            mergeSelfEntryIfNeeded()
             lastLibraryLoad = Date()
         } catch {
             errorMessage = error.localizedDescription
@@ -750,6 +813,15 @@ final class ZeroStoreService: ObservableObject {
             return 0
         }
 
+        // installd kills the host app when it replaces itself — refresh
+        // everything else first and push ZeroStore's own bundle dead last.
+        let selfArchiveName = "\(selfBundleID).ipa"
+        let orderedArchives = archives.sorted { a, b in
+            if a.lastPathComponent == selfArchiveName { return false }
+            if b.lastPathComponent == selfArchiveName { return true }
+            return a.lastPathComponent.localizedCaseInsensitiveCompare(b.lastPathComponent) == .orderedAscending
+        }
+
         let alreadyBusy = isBusy
         isBusy = true
         progressPercent = 0
@@ -762,9 +834,12 @@ final class ZeroStoreService: ObservableObject {
 
         var refreshedCount = 0
         var lastFailure: String?
-        for (index, ipa) in archives.enumerated() {
-            progressStage = "Refreshing \(index + 1)/\(archives.count)…"
-            progressPercent = Double(index) / Double(archives.count)
+        let totalCount = orderedArchives.count
+        for (index, ipa) in orderedArchives.enumerated() {
+            progressStage = ipa.lastPathComponent == selfArchiveName
+                ? "Refreshing ZeroStore (last)…"
+                : "Refreshing \(index + 1)/\(totalCount)…"
+            progressPercent = Double(index) / Double(totalCount)
             do {
                 let meta = try engine.inspectIpa(ipaPath: ipa.path)
                 let device = try await engine.queryDevice(pairingBytes: pairingBytes, loopbackIp: loopbackIP)

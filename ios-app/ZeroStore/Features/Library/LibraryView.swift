@@ -100,8 +100,8 @@ struct LibraryView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 4)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(ZeroTheme.accent)
+            .buttonStyle(PrimaryMonoButtonStyle())
+            
             .disabled(service.isBusy || !service.isAuthenticated)
 
             if !service.isAuthenticated {

@@ -64,7 +64,7 @@ struct AuthView: View {
                                 Text(service.isAuthenticated ? "Re-Authenticate" : "Sign In")
                             }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(PrimaryMonoButtonStyle(compact: true))
                         .disabled(appleID.isEmpty || password.isEmpty || service.isBusy)
 
                         Spacer()

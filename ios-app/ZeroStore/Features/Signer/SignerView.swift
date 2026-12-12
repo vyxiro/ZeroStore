@@ -14,11 +14,10 @@ struct SignerView: View {
     @State private var showIPAPicker = false
     @State private var showTweakPicker = false
 
-    private let ipaTypes: [UTType] = [
-        UTType(filenameExtension: "ipa") ?? .data,
-        .archive,
-        .data
-    ]
+    /// `.item` keeps every file selectable in Files (strict custom UTIs grey out
+    /// `.ipa`); IPAStaging then validates the extension + ZIP header, and iCloud
+    /// placeholders are materialized before signing.
+    private let ipaTypes: [UTType] = [.item]
 
     private let tweakTypes: [UTType] = [
         UTType(filenameExtension: "dylib") ?? .data,
@@ -113,8 +112,8 @@ struct SignerView: View {
                                 .padding(.vertical, 6)
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(ZeroTheme.accent)
+                    .buttonStyle(PrimaryMonoButtonStyle())
+                    
                     .disabled(selectedIPA == nil || service.isBusy || !service.isAuthenticated)
 
                     if !service.isAuthenticated {
@@ -231,8 +230,8 @@ struct SignerView: View {
                 Button("Browse .ipa File") {
                     showIPAPicker = true
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(ZeroTheme.accent)
+                .buttonStyle(PrimaryMonoButtonStyle())
+                
             }
         }
         .frame(maxWidth: .infinity)

@@ -64,7 +64,7 @@ struct OnboardingView: View {
                             Button(service.tunnelConnected ? "Disconnect" : "Connect") {
                                 Task { await service.toggleLoopbackTunnel() }
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(PrimaryMonoButtonStyle(compact: true))
                         }
                     }
 
