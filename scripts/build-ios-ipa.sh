@@ -38,7 +38,7 @@ xcodebuild -create-xcframework \
   -output "${IOS_DIR}/Frameworks/ZeroStoreCore.xcframework"
 
 echo "==> 4. Generating Xcode project via XcodeGen..."
-(cd "${IOS_DIR}" && xcodegen generate)
+(cd "${IOS_DIR}" && ZEROSTORE_INCLUDE_TUNNEL="${ZEROSTORE_INCLUDE_TUNNEL:-1}" bash ./generate-project.sh)
 
 echo "==> 5. Building unsigned Release app bundle..."
 xcodebuild \
@@ -59,12 +59,17 @@ echo "==> 6. Packaging unsigned ZeroStore.ipa..."
 APP_PATH="${IOS_DIR}/build/Build/Products/Release-iphoneos/ZeroStore.app"
 test -f "${APP_PATH}/ZeroStore"
 test -f "${APP_PATH}/Info.plist"
-test -d "${APP_PATH}/PlugIns/TunnelExtension.appex"
-test -f "${APP_PATH}/PlugIns/TunnelExtension.appex/Info.plist"
+if [[ "${ZEROSTORE_INCLUDE_TUNNEL:-1}" != "0" ]]; then
+  test -d "${APP_PATH}/PlugIns/TunnelExtension.appex"
+  test -f "${APP_PATH}/PlugIns/TunnelExtension.appex/Info.plist"
 
-# Fail fast if Xcode ignored our custom Info.plist (e.g., missing NSExtension causes IXErrorDomain Code=17)
-plutil -p "${APP_PATH}/PlugIns/TunnelExtension.appex/Info.plist" | grep -q "NSExtensionPointIdentifier"
-plutil -p "${APP_PATH}/PlugIns/TunnelExtension.appex/Info.plist" | grep -q "com.apple.networkextension.packet-tunnel"
+  # Fail fast if Xcode ignored our custom Info.plist (e.g., missing NSExtension causes IXErrorDomain Code=17)
+  plutil -p "${APP_PATH}/PlugIns/TunnelExtension.appex/Info.plist" | grep -q "NSExtensionPointIdentifier"
+  plutil -p "${APP_PATH}/PlugIns/TunnelExtension.appex/Info.plist" | grep -q "com.apple.networkextension.packet-tunnel"
+else
+  echo "==> Free-ID build: TunnelExtension.appex intentionally omitted"
+  test ! -d "${APP_PATH}/PlugIns/TunnelExtension.appex"
+fi
 plutil -p "${APP_PATH}/Info.plist" | grep -q "BGTaskSchedulerPermittedIdentifiers"
 plutil -p "${APP_PATH}/Info.plist" | grep -q "dev.zerostore.app.refresh"
 

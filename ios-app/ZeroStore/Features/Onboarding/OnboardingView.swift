@@ -16,23 +16,56 @@ struct OnboardingView: View {
         .data
     ]
 
+    private var statusIcon: String {
+        switch service.loopbackStatus {
+        case .reachable: return "checkmark.shield.fill"
+        case .checking: return "arrow.triangle.2.circlepath"
+        case .unknown: return "shield"
+        case .unreachable: return "shield.slash"
+        }
+    }
+
+    private var statusColor: Color {
+        switch service.loopbackStatus {
+        case .reachable: return .green
+        case .checking: return .secondary
+        case .unknown: return .secondary
+        case .unreachable: return .orange
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("1. Loopback VPN Tunnel (On-Device)") {
+                Section("1. Loopback VPN") {
+                    Picker("Mode", selection: Binding(
+                        get: { service.loopbackMode },
+                        set: { mode in Task { await service.setLoopbackMode(mode) } }
+                    )) {
+                        ForEach(LoopbackMode.availableCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
                     HStack {
-                        Label(
-                            service.tunnelConnected ? "Loopback Active (10.7.0.1)" : "Loopback Disconnected",
-                            systemImage: service.tunnelConnected ? "checkmark.shield.fill" : "shield.slash"
-                        )
-                        .foregroundStyle(service.tunnelConnected ? .green : .secondary)
+                        Label(service.loopbackStatus.label, systemImage: statusIcon)
+                            .foregroundStyle(statusColor)
 
                         Spacer()
 
-                        Button(service.tunnelConnected ? "Disconnect" : "Connect") {
-                            Task { await service.toggleLoopbackTunnel() }
+                        if service.loopbackMode == .external {
+                            Button("Check Connection") {
+                                Task { await service.refreshTunnelStatus(forceProbe: true) }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(service.loopbackStatus == .checking)
+                        } else {
+                            Button(service.tunnelConnected ? "Disconnect" : "Connect") {
+                                Task { await service.toggleLoopbackTunnel() }
+                            }
+                            .buttonStyle(.borderedProminent)
                         }
-                        .buttonStyle(.borderedProminent)
                     }
 
                     TextField("Loopback IP (10.7.0.1 / 127.0.0.1)", text: $service.loopbackIP)
@@ -40,9 +73,19 @@ struct OnboardingView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
-                    Text("Compatible with ZeroStore's built-in NEPacketTunnelProvider or LocalDevVPN routing without external servers.")
+                    Text(service.loopbackMode.detail)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+
+                    if let hint = service.loopbackHint {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(hint)
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                        }
+                    }
                 }
 
                 Section("2. PC Workflow — Pairing File (iOS 16–26+)") {

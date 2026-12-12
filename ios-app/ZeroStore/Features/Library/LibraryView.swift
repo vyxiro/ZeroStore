@@ -12,7 +12,7 @@ struct LibraryView: View {
                     if service.isBusy && service.progressPercent > 0 {
                         VStack(alignment: .leading, spacing: 6) {
                             ProgressView(value: service.progressPercent)
-                                .tint(.purple)
+                                .tint(ZeroTheme.accent)
                             Text(service.progressStage)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -56,7 +56,7 @@ struct LibraryView: View {
                 }
                 .padding()
             }
-            .background(Color(red: 0.03, green: 0.04, blue: 0.06))
+            .background(ZeroTheme.background)
             .navigationTitle("ZeroStore")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -74,16 +74,13 @@ struct LibraryView: View {
     private var statusHeaderCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label(
-                    service.tunnelConnected ? "Loopback Tunnel Active" : "Loopback Disconnected",
-                    systemImage: service.tunnelConnected ? "checkmark.shield.fill" : "shield.slash"
-                )
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background((service.tunnelConnected ? Color.green : Color.orange).opacity(0.16))
-                .foregroundStyle(service.tunnelConnected ? .green : .orange)
-                .clipShape(Capsule())
+                Label(service.loopbackStatus.label, systemImage: loopbackIcon)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(loopbackColor.opacity(0.16))
+                    .foregroundStyle(loopbackColor)
+                    .clipShape(Capsule())
 
                 Spacer()
 
@@ -101,8 +98,27 @@ struct LibraryView: View {
                     .padding(.vertical, 4)
             }
             .buttonStyle(.borderedProminent)
-            .tint(.purple)
+            .tint(ZeroTheme.accent)
             .disabled(service.isBusy || !service.isAuthenticated)
+
+            if let hint = service.loopbackHint {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer(minLength: 0)
+                    if service.loopbackMode == .external {
+                        Button("Check") {
+                            Task { await service.refreshTunnelStatus(forceProbe: true) }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .tint(ZeroTheme.accent)
+                    }
+                }
+            }
 
             Text("Shortcuts tip: trigger 'Refresh All Sideloaded Apps' automatically when charging.")
                 .font(.caption)
@@ -111,7 +127,7 @@ struct LibraryView: View {
         .padding(16)
         .background(
             LinearGradient(
-                colors: [Color.purple.opacity(0.18), Color.white.opacity(0.05)],
+                colors: [ZeroTheme.surfaceRaised, ZeroTheme.surface],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
@@ -119,15 +135,32 @@ struct LibraryView: View {
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(Color.purple.opacity(0.28), lineWidth: 1)
+                .stroke(ZeroTheme.stroke, lineWidth: 1)
         )
+    }
+
+    private var loopbackIcon: String {
+        switch service.loopbackStatus {
+        case .reachable: return "checkmark.shield.fill"
+        case .checking: return "arrow.triangle.2.circlepath"
+        case .unknown: return "shield"
+        case .unreachable: return "shield.slash"
+        }
+    }
+
+    private var loopbackColor: Color {
+        switch service.loopbackStatus {
+        case .reachable: return .green
+        case .checking, .unknown: return .secondary
+        case .unreachable: return .orange
+        }
     }
 
     private var emptyAppsCard: some View {
         VStack(spacing: 10) {
             Image(systemName: "square.stack.3d.up")
                 .font(.largeTitle)
-                .foregroundStyle(.purple)
+                .foregroundStyle(ZeroTheme.accent)
             Text("No Apps Loaded")
                 .font(.headline)
             Text("Browse the Store tab to search & install IPAs from repos, or sign an IPA in Signer.")
@@ -146,13 +179,13 @@ struct LibraryView: View {
         HStack(spacing: 12) {
             ZStack {
                 LinearGradient(
-                    colors: [.purple.opacity(0.75), .indigo.opacity(0.75)],
+                    colors: [ZeroTheme.surfaceRaised, ZeroTheme.surface],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
                 Text(String(app.name.prefix(1)).uppercased())
                     .font(.title3.weight(.bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ZeroTheme.accent)
             }
             .frame(width: 48, height: 48)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))

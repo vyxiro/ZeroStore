@@ -11,7 +11,7 @@
   - **One-Tap `repair_session()`**: Purges stale GS tokens while preserving `adi.pb` and cached 365-day certificates.
 - **PC & Non-PC Universal Compatibility**
   - **PC Loaders**: Compatible with **iLoader**, **Impactor (PlumeImpactor)**, and **Sideloadly**, with `UIFileSharingEnabled` auto-scanning `Documents/` for `.mobiledevicepairing` / `.rppairing` files plus Files / Share Sheet import.
-  - **Non-PC On-Device Loopback & iOS 27+ Pairing**: Includes `TunnelExtension` (`NEPacketTunnelProvider` on `10.7.0.1` / `127.0.0.1` compatible with LocalDevVPN routing) and an iOS 27+ 6-digit wireless debugging pairing wizard (`RemotePairingClient`).
+  - **Non-PC On-Device Loopback & iOS 27+ Pairing**: Defaults to **External VPN** (LocalDevVPN / StosVPN on `10.7.0.1`, no Network Extension entitlement needed) with the bundled `TunnelExtension` (`NEPacketTunnelProvider`) as an opt-in for paid Apple IDs, plus an iOS 27+ 6-digit wireless debugging pairing wizard (`RemotePairingClient`). `ZEROSTORE_INCLUDE_TUNNEL=0 bash ios-app/generate-project.sh` strips the extension so free-ID builds ship with one App ID.
 - **On-Device IPA Signing, Tweak Injection & Auto-Refresh**
   - Bundle ID & display name customization, `.dylib` and `.deb` (`ar` + `data.tar.gz`/`xz`) extraction, Mach-O `LC_LOAD_DYLIB` patching, and `apple-codesign` bundle signing.
   - `BGAppRefreshTask` + Apple Shortcuts `RefreshAllAppsIntent` for silent daily charger-connected refreshes.

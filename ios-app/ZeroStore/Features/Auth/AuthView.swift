@@ -10,7 +10,7 @@ struct AuthView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Apple ID (Zero-Lottery GrandSlam)") {
+                Section("Apple Account") {
                     TextField("Apple ID Email", text: $appleID)
                         .textContentType(.username)
                         .keyboardType(.emailAddress)

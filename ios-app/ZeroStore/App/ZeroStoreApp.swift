@@ -67,7 +67,7 @@ struct ZeroStoreApp: App {
                     }
                     .tag(ZeroStoreTab.setup)
             }
-            .tint(.purple)
+            .tint(ZeroTheme.accent)
             .preferredColorScheme(.dark)
             .environmentObject(service)
             .task {

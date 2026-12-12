@@ -9,6 +9,7 @@ desktop-loader/dist/
 
 # Xcode / iOS build artifacts
 ios-app/ZeroStore.xcodeproj/
+ios-app/.project.free.yml
 ios-app/build/
 ios-app/Frameworks/
 dist/

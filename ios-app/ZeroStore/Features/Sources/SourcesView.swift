@@ -496,14 +496,16 @@ struct SourcesView: View {
                         categoryQuickBar
                     }
 
-                    if let featured = allApps.first, searchQuery.isEmpty {
+                    // Don't repeat the same single app as both a hero and the
+                    // only row in "All Apps"; it reads as an empty catalog.
+                    if allApps.count > 1, searchQuery.isEmpty, let featured = allApps.first {
                         featuredHeroCard(item: featured)
                     }
 
                     if allApps.isEmpty {
                         if store.isRefreshing {
                             HStack(spacing: 12) {
-                                ProgressView().tint(.purple)
+                                ProgressView().tint(ZeroTheme.accent)
                                 Text("Loading repos…")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
@@ -533,7 +535,7 @@ struct SourcesView: View {
                 }
                 .padding()
             }
-            .background(Color(red: 0.03, green: 0.04, blue: 0.06))
+            .background(ZeroTheme.background)
             .navigationTitle("Store")
             .searchable(text: $searchQuery, prompt: "Search apps, repos, or Bundle IDs")
             .toolbar {
@@ -649,12 +651,12 @@ struct SourcesView: View {
                 .font(.subheadline.weight(.semibold))
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(active ? Color.purple.opacity(0.28) : Color.white.opacity(0.06))
-                .foregroundStyle(active ? Color.purple : Color.primary)
+                .background(active ? ZeroTheme.accentSoft : ZeroTheme.surface)
+                .foregroundStyle(active ? ZeroTheme.accent : Color.primary)
                 .clipShape(Capsule())
                 .overlay(
                     Capsule().stroke(
-                        active ? Color.purple.opacity(0.7) : Color.white.opacity(0.08),
+                        active ? ZeroTheme.accent.opacity(0.6) : ZeroTheme.stroke,
                         lineWidth: 1
                     )
                 )
@@ -666,7 +668,8 @@ struct SourcesView: View {
             HStack {
                 Text("FEATURED • \(item.repoName.uppercased())")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(.purple)
+                    .foregroundStyle(ZeroTheme.muted)
+                    .lineLimit(1)
                 Spacer()
                 if let cat = item.app.category, !cat.isEmpty {
                     Text(cat.uppercased())
@@ -695,7 +698,7 @@ struct SourcesView: View {
         .padding(16)
         .background(
             LinearGradient(
-                colors: [Color.purple.opacity(0.24), Color.indigo.opacity(0.10), Color.white.opacity(0.04)],
+                colors: [ZeroTheme.surfaceRaised, ZeroTheme.surface, Color.clear],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
@@ -703,7 +706,7 @@ struct SourcesView: View {
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(Color.purple.opacity(0.35), lineWidth: 1)
+                .stroke(ZeroTheme.stroke, lineWidth: 1)
         )
         .contentShape(Rectangle())
         .onTapGesture {
@@ -717,26 +720,24 @@ struct SourcesView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.app.name)
                     .font(.headline)
+                    .lineLimit(1)
                 Text(item.app.subtitle ?? item.app.developerName ?? item.repoName)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                HStack(spacing: 6) {
-                    Text(item.repoName)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.purple.opacity(0.16))
-                        .foregroundStyle(.purple)
-                        .clipShape(Capsule())
-                        .lineLimit(1)
-                    Text("v\(item.app.effectiveVersion)")
-                    if let size = item.app.formattedSize {
-                        Text("• \(size)")
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+                Text(versionAndSize(for: item.app))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                Text(item.repoName)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(ZeroTheme.accentSoft)
+                    .foregroundStyle(ZeroTheme.accent)
+                    .clipShape(Capsule())
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
             Spacer()
             getInstallButton(for: item.app)
@@ -752,6 +753,13 @@ struct SourcesView: View {
         .onTapGesture {
             openDetails(for: item)
         }
+    }
+
+    private func versionAndSize(for app: RepoAppEntry) -> String {
+        if let size = app.formattedSize {
+            return "v\(app.effectiveVersion) · \(size)"
+        }
+        return "v\(app.effectiveVersion)"
     }
 
     private func openDetails(for item: CatalogItem) {
@@ -779,8 +787,8 @@ struct SourcesView: View {
                     .font(.subheadline.weight(.bold))
                     .padding(.horizontal, 18)
                     .padding(.vertical, 7)
-                    .background(Color.purple)
-                    .foregroundStyle(.white)
+                    .background(ZeroTheme.accent)
+                    .foregroundStyle(ZeroTheme.onAccent)
                     .clipShape(Capsule())
             }
         }
@@ -808,10 +816,10 @@ struct SourcesView: View {
 
     private var fallbackIcon: some View {
         ZStack {
-            Color.purple.opacity(0.22)
+            ZeroTheme.surface
             Image(systemName: "app.dashed")
                 .font(.title2)
-                .foregroundStyle(.purple)
+                .foregroundStyle(ZeroTheme.muted)
         }
     }
 
@@ -819,7 +827,7 @@ struct SourcesView: View {
         VStack(spacing: 14) {
             Image(systemName: "bag.badge.plus")
                 .font(.system(size: 38))
-                .foregroundStyle(.purple)
+                .foregroundStyle(ZeroTheme.muted)
             Text("Add a Repo to Browse Apps")
                 .font(.headline)
             Text("Paste any AltStore / SideStore / Scarlet / KSign source URL, or bulk-paste a whole list at once.")
@@ -835,7 +843,7 @@ struct SourcesView: View {
                     showAddRepoSheet = true
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.purple)
+                .tint(ZeroTheme.accent)
             }
         }
         .frame(maxWidth: .infinity)
@@ -891,7 +899,7 @@ struct SourcesView: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(.purple)
+                        .tint(ZeroTheme.accent)
                         .disabled(store.isBulkImporting || RepoURLTools.extractURLs(from: bulkText).isEmpty)
                     }
 
@@ -913,7 +921,7 @@ struct SourcesView: View {
                 }
                 .padding()
             }
-            .background(Color(red: 0.03, green: 0.04, blue: 0.06))
+            .background(ZeroTheme.background)
             .navigationTitle("Add Repos")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -992,8 +1000,8 @@ struct SourcesView: View {
                                             .font(.caption2.weight(.bold))
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
-                                            .background(Color.purple.opacity(0.18))
-                                            .foregroundStyle(.purple)
+                                            .background(ZeroTheme.accentSoft)
+                                            .foregroundStyle(ZeroTheme.accent)
                                             .clipShape(Capsule())
                                     }
                                 }
@@ -1005,7 +1013,7 @@ struct SourcesView: View {
                             Spacer()
                             Text("\(repo.apps.count) apps")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.purple)
+                                .foregroundStyle(ZeroTheme.muted)
                             Toggle(
                                 "",
                                 isOn: Binding(
@@ -1105,7 +1113,7 @@ struct SourcesView: View {
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(.purple)
+                        .tint(ZeroTheme.accent)
                         .disabled(store.downloadingAppID != nil)
 
                         Button {
@@ -1157,10 +1165,10 @@ struct SourcesView: View {
                                                 .padding(.vertical, 6)
                                                 .background(
                                                     isSelected
-                                                        ? Color.purple.opacity(0.28)
-                                                        : Color.white.opacity(0.06)
+                                                        ? ZeroTheme.accentSoft
+                                                        : ZeroTheme.surface
                                                 )
-                                                .foregroundStyle(isSelected ? .purple : .primary)
+                                                .foregroundStyle(isSelected ? ZeroTheme.accent : Color.primary)
                                                 .clipShape(Capsule())
                                         }
                                     }

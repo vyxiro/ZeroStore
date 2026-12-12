@@ -26,6 +26,13 @@ final class ZeroStoreService: ObservableObject {
         }
     }
 
+    @Published private(set) var loopbackMode: LoopbackMode
+    @Published private(set) var loopbackStatus: LoopbackStatus = .unknown
+    @Published var loopbackHint: String?
+
+    @Published var signerStatusMessage: String?
+    @Published var signerErrorMessage: String?
+
     @Published var activeAppleID: String?
     @Published var isAuthenticated = false
     @Published var requiresTwoFactor = false
@@ -54,7 +61,16 @@ final class ZeroStoreService: ObservableObject {
         self.remoteConfigURL = UserDefaults.standard.string(forKey: "zerostore.remote_config_url")
             ?? Self.defaultRemoteConfigURL
         self.loopbackIP = UserDefaults.standard.string(forKey: "zerostore.loopback_ip")
-            ?? "10.7.0.1"
+            ?? LoopbackMode.defaultHost
+        self.loopbackMode = {
+            let stored = UserDefaults.standard.string(forKey: "zerostore.loopback_mode")
+                .flatMap(LoopbackMode.init(rawValue:))
+            let resolved = stored ?? LoopbackMode.defaultForCurrentBuild()
+            if resolved == .builtIn, !LoopbackMode.isTunnelExtensionBundled {
+                return .external
+            }
+            return resolved
+        }()
 
         do {
             let eng = try ZeroStoreEngine(
@@ -316,20 +332,58 @@ final class ZeroStoreService: ObservableObject {
 
     // MARK: - Loopback VPN Tunnel
 
-    func refreshTunnelStatus() async {
-        let managers = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
-        if let active = managers.first(where: {
-            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
-                == tunnelProviderBundleID
-        }) {
-            tunnelConnected = active.connection.status == .connected
-        } else {
-            tunnelConnected = false
+    func setLoopbackMode(_ mode: LoopbackMode) async {
+        guard mode != loopbackMode else { return }
+        loopbackMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "zerostore.loopback_mode")
+        loopbackHint = nil
+        await refreshTunnelStatus(forceProbe: true)
+    }
+
+    /// In external mode this probes the LocalDevVPN/StosVPN route without ever
+    /// touching `NETunnelProviderManager`, which free Apple IDs cannot use.
+    func refreshTunnelStatus(forceProbe: Bool = false) async {
+        switch loopbackMode {
+        case .external:
+            guard loopbackStatus != .checking else { return }
+            loopbackStatus = .checking
+            let reachable = await Self.probeLoopback(host: loopbackIP)
+            tunnelConnected = reachable
+            if reachable {
+                loopbackStatus = .reachable
+                loopbackHint = nil
+            } else {
+                loopbackStatus = .unreachable(
+                    "No response from \(loopbackIP):\(LoopbackProbe.lockdowndPort)"
+                )
+                loopbackHint = "Turn on LocalDevVPN (or StosVPN) so it routes \(loopbackIP), then tap Check Connection."
+            }
+        case .builtIn:
+            let managers = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
+            let active = managers.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                    == tunnelProviderBundleID
+            })
+            let connected = active?.connection.status == .connected
+            tunnelConnected = connected
+            if connected {
+                loopbackStatus = .reachable
+                loopbackHint = nil
+            } else {
+                loopbackStatus = .unreachable("Built-in tunnel is not connected")
+                loopbackHint = "Connect the built-in tunnel below. Free Apple IDs must use External VPN."
+            }
         }
     }
 
+    /// Starts/stops the built-in tunnel. In external mode this falls back to a
+    /// connectivity check so the Setup button stays useful.
     func toggleLoopbackTunnel() async {
-        errorMessage = nil
+        guard loopbackMode == .builtIn else {
+            await refreshTunnelStatus(forceProbe: true)
+            return
+        }
+        loopbackHint = nil
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             let manager = managers.first(where: {
@@ -351,13 +405,23 @@ final class ZeroStoreService: ObservableObject {
             if manager.connection.status == .connected {
                 manager.connection.stopVPNTunnel()
                 tunnelConnected = false
+                loopbackStatus = .unreachable("Built-in tunnel is not connected")
             } else {
                 try manager.connection.startVPNTunnel()
                 tunnelConnected = true
+                loopbackStatus = .reachable
             }
         } catch {
-            errorMessage = "Loopback VPN error: \(error.localizedDescription)"
+            tunnelConnected = false
+            loopbackStatus = .unreachable(error.localizedDescription)
+            loopbackHint = "This build can't start the built-in tunnel because free Apple IDs lack the Network Extension entitlement. Switch Loopback Mode to External VPN and enable LocalDevVPN."
         }
+    }
+
+    private nonisolated static func probeLoopback(host: String) async -> Bool {
+        await Task.detached(priority: .utility) {
+            LoopbackProbe.tcpReachable(host: host)
+        }.value
     }
 
     // MARK: - Library, Signing & 7-Day Refresh
@@ -422,12 +486,21 @@ final class ZeroStoreService: ObservableObject {
         customDisplayName: String?,
         tweakURLs: [URL]
     ) async {
+        signerStatusMessage = nil
+        signerErrorMessage = nil
         guard let engine, let appleID = activeAppleID else {
-            errorMessage = "Sign in with your Apple ID first."
+            signerErrorMessage = "Sign in with your Apple ID in Account first."
             return
         }
         guard let pairingBytes else {
-            errorMessage = "Import a pairing file or complete wireless pairing first."
+            signerErrorMessage = "Import a pairing file in Setup first."
+            return
+        }
+        if !tunnelConnected {
+            await refreshTunnelStatus(forceProbe: true)
+        }
+        guard tunnelConnected else {
+            signerErrorMessage = loopbackHint ?? "Loopback is offline. Turn on LocalDevVPN and retry."
             return
         }
 
@@ -507,14 +580,27 @@ final class ZeroStoreService: ObservableObject {
             progressPercent = 1.0
             progressStage = "Installed \(signedMeta.appName)"
             statusMessage = "Successfully installed \(signedMeta.appName) (\(signedMeta.bundleId))"
+            signerStatusMessage = statusMessage
             await refreshInstalledAppsList()
         } catch {
             errorMessage = error.localizedDescription
+            signerErrorMessage = error.localizedDescription
         }
     }
 
     func refreshAllCachedApps() async -> Int {
         guard let engine, let appleID = activeAppleID, let pairingBytes else { return 0 }
+        if !tunnelConnected {
+            await refreshTunnelStatus(forceProbe: true)
+        }
+        guard tunnelConnected else {
+            statusMessage = nil
+            errorMessage = nil
+            if loopbackHint == nil {
+                loopbackHint = "Loopback is offline. Turn on LocalDevVPN (External VPN mode) and retry."
+            }
+            return 0
+        }
         let signedDir = refreshCacheDirectory()
         guard let archives = try? FileManager.default.contentsOfDirectory(
             at: signedDir,

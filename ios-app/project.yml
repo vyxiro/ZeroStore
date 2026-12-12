@@ -45,11 +45,17 @@ targets:
           - "-framework NetworkExtension"
           - "-framework BackgroundTasks"
     dependencies:
+      # <tunnel-extension-dependency>
+      # Free Apple IDs cannot receive the Network Extension entitlement, so
+      # `ZEROSTORE_INCLUDE_TUNNEL=0 ./generate-project.sh` removes this
+      # dependency (and the target below) to ship with a single App ID.
       - target: TunnelExtension
+      # </tunnel-extension-dependency>
       - package: RepoCore
       - framework: Frameworks/ZeroStoreCore.xcframework
         embed: false
 
+  # <tunnel-extension-target>
   TunnelExtension:
     type: app-extension
     platform: iOS
@@ -66,3 +72,5 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.zerostore.app.TunnelExtension
         PRODUCT_NAME: TunnelExtension
         SKIP_INSTALL: YES
+  # </tunnel-extension-target>
+

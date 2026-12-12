@@ -55,7 +55,7 @@ struct SignerView: View {
                                         showTweakPicker = true
                                     }
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.purple)
+                                    .foregroundStyle(ZeroTheme.accent)
                                 }
 
                                 if tweakURLs.isEmpty {
@@ -114,7 +114,7 @@ struct SignerView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(.purple)
+                    .tint(ZeroTheme.accent)
                     .disabled(selectedIPA == nil || service.isBusy || !service.isAuthenticated)
 
                     if !service.isAuthenticated {
@@ -128,19 +128,19 @@ struct SignerView: View {
                             Text("\(Int(service.progressPercent * 100))% — \(service.progressStage)")
                                 .font(.caption)
                         }
-                        .tint(.purple)
+                        .tint(ZeroTheme.accent)
                     }
 
-                    if let msg = service.statusMessage {
+                    if let msg = service.signerStatusMessage {
                         Text(msg).font(.footnote).foregroundStyle(.green)
                     }
-                    if let err = service.errorMessage {
+                    if let err = service.signerErrorMessage {
                         Text(err).font(.footnote).foregroundStyle(.red)
                     }
                 }
                 .padding()
             }
-            .background(Color(red: 0.03, green: 0.04, blue: 0.06))
+            .background(ZeroTheme.background)
             .navigationTitle("Quick Sign")
             .onChange(of: preselectedIPA) { newValue in
                 if let newValue {
@@ -172,7 +172,7 @@ struct SignerView: View {
         VStack(spacing: 12) {
             Image(systemName: selectedIPA == nil ? "arrow.up.doc.fill" : "checkmark.seal.fill")
                 .font(.system(size: 34))
-                .foregroundStyle(.purple)
+                .foregroundStyle(ZeroTheme.accent)
 
             if let ipa = selectedIPA {
                 Text(ipa.lastPathComponent)
@@ -182,7 +182,7 @@ struct SignerView: View {
                     showIPAPicker = true
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.purple)
+                .foregroundStyle(ZeroTheme.accent)
             } else {
                 Text("Select any .ipa to sign & install")
                     .font(.headline)
@@ -193,7 +193,7 @@ struct SignerView: View {
                     showIPAPicker = true
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.purple)
+                .tint(ZeroTheme.accent)
             }
         }
         .frame(maxWidth: .infinity)
@@ -204,7 +204,7 @@ struct SignerView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [6]))
-                .foregroundStyle(Color.purple.opacity(0.45))
+                .foregroundStyle(ZeroTheme.stroke)
         )
     }
 }

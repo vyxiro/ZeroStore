@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      include_tunnel:
+        description: "Bundle TunnelExtension.appex (turn off for free-Apple-ID builds)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -20,6 +25,7 @@ concurrency:
 env:
   IPHONEOS_DEPLOYMENT_TARGET: "16.0"
   RUST_TARGET: "aarch64-apple-ios"
+  ZEROSTORE_INCLUDE_TUNNEL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.include_tunnel == 'false' && '0' || '1' }}
 
 jobs:
   rust-tests:
@@ -67,6 +73,15 @@ jobs:
 
       - name: Install XcodeGen
         run: brew install xcodegen
+
+      - name: Validate free-ID project generation
+        run: |
+          cd ios-app
+          ZEROSTORE_INCLUDE_TUNNEL=0 bash ./generate-project.sh
+          if grep -q "TunnelExtension" ZeroStore.xcodeproj/project.pbxproj; then
+            echo "TunnelExtension must not be linked in a free-ID build" >&2
+            exit 1
+          fi
 
       - name: Build Rust staticlib, XCFramework & unsigned ZeroStore.ipa
         run: |
