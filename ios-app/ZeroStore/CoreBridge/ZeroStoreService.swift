@@ -174,7 +174,7 @@ final class ZeroStoreService: ObservableObject {
             version: version,
             profileUuid: profileUUID,
             expiresAtEpoch: expiresAt.map { Int($0.timeIntervalSince1970) },
-            daysRemaining: days.map(Int64.init)
+            daysRemaining: days.map { Int64($0) }
         )
     }
 
