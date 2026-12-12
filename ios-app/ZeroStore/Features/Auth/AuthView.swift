@@ -87,7 +87,7 @@ struct AuthView: View {
                                     .font(.caption2.bold())
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(node.platform.lowercased() == "windows" ? Color.blue.opacity(0.18) : Color.gray.opacity(0.2))
+                                    .background(node.platform.lowercased() == "windows" ? ZeroTheme.accentSoft : ZeroTheme.surface)
                                     .clipShape(Capsule())
                             }
                             Text(node.url)
