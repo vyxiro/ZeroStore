@@ -79,7 +79,11 @@ final class ZeroStoreService: ObservableObject {
     @Published private(set) var isProbingPairing = false
 
     var canInstallDirectly: Bool {
-        isAuthenticated && tunnelConnected && pairingReadyForLockdown
+        guard isAuthenticated, tunnelConnected, pairingReadyForLockdown else { return false }
+        // A failed staged check means install would die at the same TLS step;
+        // fall back to download & sign so the user gets a saved IPA instead.
+        guard let probe = pairingProbe else { return true }
+        return probe.sessionOk && probe.udidMatches
     }
 
     static let lockdownPairingHint =
