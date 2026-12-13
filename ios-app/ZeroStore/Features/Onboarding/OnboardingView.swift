@@ -34,6 +34,19 @@ struct OnboardingView: View {
         }
     }
 
+    private func probeRow(_ title: String, ok: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                .foregroundStyle(ok ? Color.green : Color.orange)
+            Text(title)
+                .font(.footnote)
+            Spacer()
+            Text(ok ? "OK" : "Failed")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -96,14 +109,30 @@ struct OnboardingView: View {
                             LabeledContent("Device UDID", value: udid)
                         }
                         LabeledContent("Host ID", value: summary.hostId)
-                        LabeledContent(
-                            "Install/Refresh Ready",
-                            value: service.lockdownPairingBytes != nil ? "Yes" : "No — import a .mobiledevicepairing"
-                        )
+                        LabeledContent("Install/Refresh Ready", value: service.pairingVerdict)
                         if service.lockdownPairingBytes == nil {
                             Text(".rppairing only covers wireless pairing. Install and 7-day refresh need the USB record that ZeroLoader exports (Export Pairing → .mobiledevicepairing).")
                                 .font(.footnote)
                                 .foregroundStyle(.orange)
+                        } else if service.isProbingPairing {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text("Testing pairing record…")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if let probe = service.pairingProbe {
+                            VStack(alignment: .leading, spacing: 6) {
+                                probeRow("VPN route", ok: probe.transportOk)
+                                probeRow("lockdownd", ok: probe.lockdowndOk)
+                                probeRow("TLS session", ok: probe.sessionOk)
+                                probeRow("Device UDID", ok: probe.udidMatches)
+                            }
+                            Text(probe.message)
+                                .font(.footnote)
+                                .foregroundStyle(
+                                    probe.sessionOk && probe.udidMatches ? Color.green : Color.orange
+                                )
                         }
                     } else {
                         Text("No pairing record imported yet. iLoader / Impactor / Sideloadly can inject pairing files directly into Documents/, or import manually below.")
@@ -121,6 +150,20 @@ struct OnboardingView: View {
                             service.scanDocumentsForPairingFiles()
                         }
                         .buttonStyle(.bordered)
+                    }
+
+                    if service.lockdownPairingBytes != nil {
+                        Button {
+                            Task { await service.runPairingProbe() }
+                        } label: {
+                            if service.isProbingPairing {
+                                ProgressView()
+                            } else {
+                                Label("Test Pairing", systemImage: "checkmark.shield")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(service.isProbingPairing)
                     }
                 }
 
@@ -166,6 +209,9 @@ struct OnboardingView: View {
                 }
             }
             .navigationTitle("Device Setup")
+            .task {
+                await service.probePairingIfUntested()
+            }
             .fileImporter(
                 isPresented: $showPairingImporter,
                 allowedContentTypes: pairingTypes,

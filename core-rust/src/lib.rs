@@ -34,8 +34,8 @@ use developer::signer::{
 };
 use device::installer::{
     inspect_pairing_bytes as installer_inspect_pairing, install_ipa_over_loopback,
-    list_installed_apps_with_expiry, pair_wireless_with_pin, query_device_details, DeviceDetails,
-    InstallProgressCallback, InstalledAppInfo, PairingSummary,
+    list_installed_apps_with_expiry, pair_wireless_with_pin, probe_pairing, query_device_details,
+    DeviceDetails, InstallProgressCallback, InstalledAppInfo, PairingProbe, PairingSummary,
 };
 use error::{Result, ZeroStoreError};
 
@@ -559,6 +559,12 @@ impl ZeroStoreEngine {
         loopback_ip: String,
     ) -> Result<DeviceDetails> {
         query_device_details(&pairing_bytes, &loopback_ip).await
+    }
+
+    /// Stage-by-stage pairing check for Setup. Non-throwing: the returned
+    /// record carries the verdict and an actionable message.
+    pub async fn probe_pairing(&self, pairing_bytes: Vec<u8>, loopback_ip: String) -> PairingProbe {
+        probe_pairing(&pairing_bytes, &loopback_ip).await
     }
 
     pub async fn list_installed_apps(

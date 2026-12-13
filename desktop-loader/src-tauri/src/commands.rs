@@ -341,9 +341,9 @@ pub async fn bootstrap_zerostore(
         &app,
         "bootstrap-progress",
         15,
-        "Generating USB .mobiledevicepairing & .rppairing files...",
+        "Verifying USB pairing record (re-pairs if the iPhone no longer trusts it)...",
     );
-    let (mdp_bytes, rp_bytes) = ensure_usb_pairing_bundle(&udid)
+    let mdp_bytes = ensure_usb_pairing_bundle(&udid)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -365,7 +365,7 @@ pub async fn bootstrap_zerostore(
     let dev_name = resolve_device_name(&udid).await;
 
     let ipa_str = ipa_path.to_string_lossy().into_owned();
-    let mut attempt_bundle = async |bid: String| -> Result<_, String> {
+    let attempt_bundle = async |bid: String| -> Result<_, String> {
         let b = state
             .engine
             .prepare_signing_bundle(
@@ -457,16 +457,15 @@ pub async fn bootstrap_zerostore(
         &app,
         "bootstrap-progress",
         92,
-        "Injecting pairing files & unified adi.pb/.p12 session into ZeroStore Documents...",
+        "Injecting the USB pairing record & unified adi.pb/.p12 session into ZeroStore Documents...",
     );
     let session_bundle = state
         .engine
-        .export_session_bundle(apple_id, Some(mdp_bytes.clone()), Some(rp_bytes.clone()))
+        .export_session_bundle(apple_id, Some(mdp_bytes.clone()), None)
         .map_err(|e| e.to_string())?;
 
     let pushed_names = vec![
         "ZeroStore.mobiledevicepairing".to_string(),
-        "ZeroStore.rppairing".to_string(),
         "zerostore-session.zsbundle".to_string(),
     ];
     push_files_to_app_documents(
@@ -474,7 +473,6 @@ pub async fn bootstrap_zerostore(
         &signed_meta.bundle_id,
         &[
             ("ZeroStore.mobiledevicepairing", &mdp_bytes),
-            ("ZeroStore.rppairing", &rp_bytes),
             ("zerostore-session.zsbundle", &session_bundle),
         ],
     )

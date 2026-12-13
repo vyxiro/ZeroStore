@@ -62,12 +62,28 @@ final class ZeroStoreService: ObservableObject {
         lockdownPairingBytes != nil
     }
 
+    /// One-line verdict for Setup. `pairingProbe` is filled by the staged check
+    /// (auto after import, or via Test Pairing).
+    var pairingVerdict: String {
+        guard lockdownPairingBytes != nil else {
+            return "No — import a .mobiledevicepairing"
+        }
+        guard let probe = pairingProbe else { return "Not tested yet" }
+        return probe.sessionOk && probe.udidMatches ? "Yes" : "No — pairing rejected"
+    }
+
+    /// Last staged check of the USB pairing record (loopback → lockdownd →
+    /// TLS session → UDID). Setup renders it so a failure names the broken
+    /// link instead of surfacing `device socket io failed`.
+    @Published private(set) var pairingProbe: PairingProbe?
+    @Published private(set) var isProbingPairing = false
+
     var canInstallDirectly: Bool {
         isAuthenticated && tunnelConnected && pairingReadyForLockdown
     }
 
     static let lockdownPairingHint =
-        "Direct install and 7-day refresh need a .mobiledevicepairing file (USB). Your .rppairing file only covers wireless pairing — import the USB pairing file in Setup (ZeroLoader → Export Pairing) and retry."
+        "Direct install and 7-day refresh need a .mobiledevicepairing file (USB). Your .rppairing file only covers wireless pairing — run ZeroLoader → Bootstrap (it re-pairs if the iPhone no longer trusts the old record), then import ZeroStore.mobiledevicepairing in Setup."
 
     /// Serial of the cached 365-day development certificate (read-only from the
     /// engine), surfaced beside the `.p12` export button so users can verify the
@@ -222,6 +238,11 @@ final class ZeroStoreService: ObservableObject {
             await refreshTunnelStatus(forceProbe: true)
         }
         guard tunnelConnected, let engine, let pairingBytes = lockdownPairingBytes else { return }
+        if let probe = await runPairingProbe(showReceipt: false),
+           !(probe.sessionOk && probe.udidMatches)
+        {
+            return
+        }
         lastLibraryLoad = Date()
         if let list = try? await engine.listInstalledApps(
             pairingBytes: pairingBytes,
@@ -494,8 +515,18 @@ final class ZeroStoreService: ObservableObject {
             let ext = url.pathExtension.lowercased()
             return ext == "mobiledevicepairing" || ext == "rppairing" || ext == "plist"
         }
+        // Prefer the lockdownd record: a `.rppairing` file can only take the
+        // "current pairing" slot and must never hide the USB record from Setup.
+        let ordered = candidates.sorted { lhs, rhs in
+            let lhsIsRemote = lhs.pathExtension.lowercased() == "rppairing"
+            let rhsIsRemote = rhs.pathExtension.lowercased() == "rppairing"
+            return !lhsIsRemote && rhsIsRemote
+        }
 
-        for url in candidates {
+        for url in ordered {
+            if url.pathExtension.lowercased() == "rppairing", lockdownPairingBytes != nil {
+                continue
+            }
             if (try? importPairingFile(url: url)) != nil {
                 break
             }
@@ -524,8 +555,56 @@ final class ZeroStoreService: ObservableObject {
             statusMessage = "Imported \(url.lastPathComponent) — RemotePairing only. Add the USB .mobiledevicepairing file to install/refresh."
         } else {
             statusMessage = "Imported \(url.lastPathComponent)"
+            Task { await self.probeAfterImport() }
         }
         errorMessage = nil
+    }
+
+    /// Stage-by-stage check of the USB pairing record. This is the same chain
+    /// install/refresh use, so a failure here is the failure those actions would
+    /// hit — reported by stage instead of as a raw socket error.
+    @discardableResult
+    func runPairingProbe(showReceipt: Bool = true) async -> PairingProbe? {
+        guard let engine, let bytes = lockdownPairingBytes else {
+            pairingProbe = nil
+            if showReceipt { errorMessage = Self.lockdownPairingHint }
+            return nil
+        }
+        isProbingPairing = true
+        defer { isProbingPairing = false }
+
+        let probe = await engine.probePairing(pairingBytes: bytes, loopbackIp: loopbackIP)
+        pairingProbe = probe
+        let verified = probe.sessionOk && probe.udidMatches
+        if verified {
+            if showReceipt {
+                statusMessage = probe.message
+                errorMessage = nil
+            }
+        } else if showReceipt {
+            errorMessage = probe.message
+        }
+        return probe
+    }
+
+    /// Probes once the loopback route is known to be up, so an import receipt
+    /// reflects the pairing record rather than a VPN that hasn't connected yet.
+    private func probeAfterImport(showReceipt: Bool = true) async {
+        if !tunnelConnected {
+            await refreshTunnelStatus(forceProbe: true)
+        }
+        guard tunnelConnected else { return }
+        await runPairingProbe(showReceipt: showReceipt)
+    }
+
+    /// Probes once when Setup appears so the readiness row isn't stuck on
+    /// "Not tested yet". Re-probing is explicit (Test Pairing) to avoid hitting
+    /// the device on every tab switch.
+    func probePairingIfUntested() async {
+        guard lockdownPairingBytes != nil, pairingProbe == nil, !isProbingPairing else {
+            return
+        }
+        await probeAfterImport(showReceipt: false)
     }
 
     func pairWirelesslyIOS27(pin: String, hostIP: String = "127.0.0.1", port: UInt16 = 49152) async {
@@ -699,6 +778,12 @@ final class ZeroStoreService: ObservableObject {
             errorMessage = Self.lockdownPairingHint
             return
         }
+        if let probe = await runPairingProbe(showReceipt: false),
+           !(probe.sessionOk && probe.udidMatches)
+        {
+            errorMessage = probe.message
+            return
+        }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
@@ -736,6 +821,13 @@ final class ZeroStoreService: ObservableObject {
         }
         guard tunnelConnected else {
             signerErrorMessage = loopbackHint ?? "Loopback is offline. Turn on LocalDevVPN and retry."
+            return
+        }
+        if let probe = await runPairingProbe(showReceipt: false),
+           !(probe.sessionOk && probe.udidMatches)
+        {
+            errorMessage = probe.message
+            signerErrorMessage = probe.message
             return
         }
 
@@ -845,6 +937,12 @@ final class ZeroStoreService: ObservableObject {
             if loopbackHint == nil {
                 loopbackHint = "Loopback is offline. Turn on LocalDevVPN (External VPN mode) and retry."
             }
+            return 0
+        }
+        if let probe = await runPairingProbe(showReceipt: false),
+           !(probe.sessionOk && probe.udidMatches)
+        {
+            errorMessage = probe.message
             return 0
         }
 

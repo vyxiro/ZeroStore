@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use idevice::afc::opcode::AfcFopenMode;
@@ -19,6 +20,7 @@ use idevice::usbmuxd::{Connection as UsbmuxConnection, UsbmuxdAddr, UsbmuxdConne
 use idevice::IdeviceService;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 use uuid::Uuid;
 
 use crate::error::{Result, ZeroStoreError};
@@ -47,6 +49,39 @@ pub struct DeviceDetails {
     pub device_name: String,
     pub product_type: String,
     pub ios_version: String,
+}
+
+/// Stage-by-stage result of validating a lockdownd pairing record over the
+/// local loopback route. Setup surfaces this so a failed install names the
+/// broken link ("no route", "lockdownd silent", "cert rejected") instead of
+/// handing back a raw `device socket io failed` string.
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct PairingProbe {
+    pub format_ok: bool,
+    pub transport_ok: bool,
+    pub lockdownd_ok: bool,
+    pub session_ok: bool,
+    pub udid_matches: bool,
+    pub device_udid: Option<String>,
+    pub device_name: Option<String>,
+    pub ios_version: Option<String>,
+    pub message: String,
+}
+
+impl PairingProbe {
+    fn new() -> Self {
+        Self {
+            format_ok: false,
+            transport_ok: false,
+            lockdownd_ok: false,
+            session_ok: false,
+            udid_matches: false,
+            device_udid: None,
+            device_name: None,
+            ios_version: None,
+            message: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +233,134 @@ pub async fn query_device_details(
         product_type,
         ios_version,
     })
+}
+
+/// Walks the loopback → lockdownd → TLS session → UDID chain and reports the
+/// first broken link. Never throws: the probe itself is the diagnostic.
+pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingProbe {
+    let mut probe = PairingProbe::new();
+
+    let pairing_file = match PairingFile::from_bytes(pairing_bytes) {
+        Ok(pf) => pf,
+        Err(_) => {
+            probe.message = "This is not a .mobiledevicepairing record. .rppairing only covers \
+                             wireless debugging — install and 7-day refresh need the USB record \
+                             that ZeroLoader exports (Export Pairing → ZeroStore.mobiledevicepairing)."
+                .to_string();
+            return probe;
+        }
+    };
+    probe.format_ok = true;
+
+    let addr: IpAddr = match loopback_ip.trim().parse() {
+        Ok(addr) => addr,
+        Err(_) => {
+            probe.message =
+                format!("'{loopback_ip}' is not a valid loopback IP. Use 10.7.0.1 with LocalDevVPN.");
+            return probe;
+        }
+    };
+
+    let socket = SocketAddr::new(addr, LockdownClient::LOCKDOWND_PORT);
+    match tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(socket)).await {
+        Ok(Ok(_)) => probe.transport_ok = true,
+        _ => {
+            probe.message = format!(
+                "No route to {socket}. Turn on LocalDevVPN (or StosVPN), wait until it shows \
+                 Connected, then tap Test Pairing again."
+            );
+            return probe;
+        }
+    }
+
+    let provider = TcpProvider {
+        addr,
+        scope_id: None,
+        pairing_file: pairing_file.clone(),
+        label: "ZeroStoreProbe".to_string(),
+    };
+
+    let mut lockdown =
+        match tokio::time::timeout(Duration::from_secs(10), LockdownClient::connect(&provider)).await
+        {
+            Ok(Ok(lockdown)) => lockdown,
+            _ => {
+                probe.message = format!(
+                    "{socket} accepted the connection but lockdownd did not answer. Toggle \
+                     LocalDevVPN off/on and retry."
+                );
+                return probe;
+            }
+        };
+
+    let version = match tokio::time::timeout(
+        Duration::from_secs(10),
+        lockdown.get_value(Some("ProductVersion"), None),
+    )
+    .await
+    {
+        Ok(Ok(value)) => value.as_string().map(str::to_string),
+        _ => None,
+    };
+    let Some(version) = version else {
+        probe.message = format!(
+            "{socket} accepted the connection but lockdownd did not answer. Toggle LocalDevVPN \
+             off/on and retry."
+        );
+        return probe;
+    };
+    probe.lockdownd_ok = true;
+
+    match tokio::time::timeout(
+        Duration::from_secs(15),
+        lockdown.start_session(&pairing_file),
+    )
+    .await
+    {
+        Ok(Ok(_)) => probe.session_ok = true,
+        _ => {
+            probe.message = "The iPhone answered lockdownd but rejected this pairing certificate. \
+                             Re-run ZeroLoader → Bootstrap (or Repair Pairing) with the iPhone \
+                             unlocked, tap Trust, then import the new ZeroStore.mobiledevicepairing \
+                             here."
+                .to_string();
+            return probe;
+        }
+    }
+
+    probe.device_udid = lockdown
+        .get_value(Some("UniqueDeviceID"), None)
+        .await
+        .ok()
+        .and_then(|value| value.as_string().map(str::to_string));
+    probe.device_name = lockdown
+        .get_value(Some("DeviceName"), None)
+        .await
+        .ok()
+        .and_then(|value| value.as_string().map(str::to_string));
+    probe.ios_version = Some(version);
+
+    probe.udid_matches = match (&pairing_file.udid, &probe.device_udid) {
+        (Some(expected), Some(actual)) => expected.eq_ignore_ascii_case(actual),
+        (None, _) => true,
+        _ => false,
+    };
+
+    probe.message = if probe.udid_matches {
+        format!(
+            "Pairing verified: {} · iOS {}. Install and 7-day refresh are ready.",
+            probe.device_name.as_deref().unwrap_or("iPhone"),
+            probe.ios_version.as_deref().unwrap_or("?")
+        )
+    } else {
+        format!(
+            "This pairing record belongs to {}, but the iPhone reports {}. Re-export it from \
+             ZeroLoader for this device.",
+            pairing_file.udid.as_deref().unwrap_or("an unknown device"),
+            probe.device_udid.as_deref().unwrap_or("an unknown UDID")
+        )
+    };
+    probe
 }
 
 /// Lists sideloaded user applications and correlates their embedded provisioning profile
@@ -478,9 +641,12 @@ pub async fn list_connected_usbmux_devices() -> Result<Vec<ConnectedDeviceInfo>>
     Ok(out)
 }
 
-/// Ensures the device is paired over `usbmuxd` (reading existing pair record or running
-/// `lockdownd.pair`) and returns `(mobiledevicepairing_bytes, rppairing_bytes)`.
-pub async fn ensure_usb_pairing_bundle(udid: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+/// Returns a `usbmuxd` pairing record that this iPhone's lockdownd actually
+/// accepts. The record cached by Apple's daemon can outlive a trust reset or a
+/// device restore, and a stale record only fails later — on-device, inside the
+/// TLS upgrade, as `device socket io failed`. So the cached record is verified
+/// with a real lockdown session over USB first and re-paired when it fails.
+pub async fn ensure_usb_pairing_bundle(udid: &str) -> Result<Vec<u8>> {
     let mut conn = UsbmuxdConnection::default()
         .await
         .map_err(|e| ZeroStoreError::Pairing {
@@ -493,15 +659,15 @@ pub async fn ensure_usb_pairing_bundle(udid: &str) -> Result<(Vec<u8>, Vec<u8>)>
             message: format!("Device '{udid}' not found on usbmuxd: {e}"),
         })?;
 
+    let provider = dev.to_provider(UsbmuxdAddr::default(), "ZeroLoader");
     let pairing_file = match conn.get_pair_record(udid).await {
-        Ok(pf) => pf,
-        Err(_) => {
+        Ok(pf) if verify_mobile_pairing(&provider, &pf).await => pf,
+        _ => {
             let buid = conn
                 .get_buid()
                 .await
                 .unwrap_or_else(|_| Uuid::new_v4().to_string().to_uppercase());
             let host_id = Uuid::new_v4().to_string().to_uppercase();
-            let provider = dev.to_provider(UsbmuxdAddr::default(), "ZeroLoader");
             let mut lockdown =
                 LockdownClient::connect(&provider)
                     .await
@@ -525,13 +691,26 @@ pub async fn ensure_usb_pairing_bundle(udid: &str) -> Result<(Vec<u8>, Vec<u8>)>
         }
     };
 
-    let mobiledevice_bytes = pairing_file
+    pairing_file
         .serialize()
         .map_err(|e| ZeroStoreError::Pairing {
             message: format!("Failed serializing .mobiledevicepairing: {e}"),
-        })?;
-    let rp_bytes = RpPairingFile::generate("ZeroLoader").to_bytes();
-    Ok((mobiledevice_bytes, rp_bytes))
+        })
+}
+
+/// True when the device accepts this pairing record for a real lockdown
+/// session (the same TLS upgrade the phone performs on loopback).
+async fn verify_mobile_pairing(
+    provider: &impl IdeviceProvider,
+    pairing_file: &PairingFile,
+) -> bool {
+    let Ok(mut lockdown) = LockdownClient::connect(provider).await else {
+        return false;
+    };
+    tokio::time::timeout(Duration::from_secs(12), lockdown.start_session(pairing_file))
+        .await
+        .map(|result| result.is_ok())
+        .unwrap_or(false)
 }
 
 pub async fn reveal_developer_mode_usbmux(udid: &str) -> Result<()> {
@@ -737,5 +916,14 @@ mod tests {
         assert!(summary.valid);
 
         assert!(inspect_pairing_bytes(b"not a plist").is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_names_the_missing_usb_record_without_touching_the_network() {
+        let rp = RpPairingFile::generate("ZeroStore-iPhone");
+        let probe = probe_pairing(&rp.to_bytes(), "10.7.0.1").await;
+        assert!(!probe.format_ok);
+        assert!(!probe.session_ok);
+        assert!(probe.message.contains(".mobiledevicepairing"));
     }
 }

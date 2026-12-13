@@ -170,7 +170,7 @@ async fn dispatch_route(path: &str, ctx: &RelayContext) -> (&'static str, &'stat
                 return ("404 Not Found", "application/json", err.to_string().into_bytes());
             };
             match ensure_usb_pairing_bundle(udid).await {
-                Ok((mdp, _rp)) => ("200 OK", "application/x-plist", mdp),
+                Ok(mdp) => ("200 OK", "application/x-plist", mdp),
                 Err(e) => {
                     let err = serde_json::json!({ "error": e.to_string() });
                     ("500 Internal Server Error", "application/json", err.to_string().into_bytes())
@@ -186,15 +186,15 @@ async fn dispatch_route(path: &str, ctx: &RelayContext) -> (&'static str, &'stat
                 let err = serde_json::json!({ "error": "No signed-in Apple ID to export" });
                 return ("404 Not Found", "application/json", err.to_string().into_bytes());
             };
-            let (mdp, rp) = if let Some(udid) = &ctx.udid {
+            let mdp = if let Some(udid) = &ctx.udid {
                 match ensure_usb_pairing_bundle(udid).await {
-                    Ok((m, r)) => (Some(m), Some(r)),
-                    Err(_) => (None, None),
+                    Ok(m) => Some(m),
+                    Err(_) => None,
                 }
             } else {
-                (None, None)
+                None
             };
-            match ctx.engine.export_session_bundle(apple_id, mdp, rp) {
+            match ctx.engine.export_session_bundle(apple_id, mdp, None) {
                 Ok(bytes) => ("200 OK", "application/json", bytes),
                 Err(e) => {
                     let err = serde_json::json!({ "error": e.to_string() });
