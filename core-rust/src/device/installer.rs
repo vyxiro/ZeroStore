@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +20,6 @@ use idevice::usbmuxd::{Connection as UsbmuxConnection, UsbmuxdAddr, UsbmuxdConne
 use idevice::IdeviceService;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use uuid::Uuid;
 
 use crate::error::{Result, ZeroStoreError};
@@ -173,7 +172,10 @@ async fn connect_lockdown(provider: &TcpProvider) -> Result<LockdownClient> {
     let mut lockdown = LockdownClient::connect(provider)
         .await
         .map_err(|e| ZeroStoreError::DeviceInstall {
-            message: format!("Loopback lockdownd connect failed: {e}"),
+            message: format!(
+                "Loopback lockdownd connect failed: {}",
+                describe_idevice_error(&e)
+            ),
         })?;
     let pairing_file = provider
         .get_pairing_file()
@@ -185,7 +187,10 @@ async fn connect_lockdown(provider: &TcpProvider) -> Result<LockdownClient> {
         .start_session(&pairing_file)
         .await
         .map_err(|e| ZeroStoreError::Pairing {
-            message: format!("Lockdownd start_session failed: {e}"),
+            message: format!(
+                "Lockdownd start_session failed: {}",
+                describe_idevice_error(&e)
+            ),
         })?;
     Ok(lockdown)
 }
@@ -235,8 +240,26 @@ pub async fn query_device_details(
     })
 }
 
+/// Human-readable idevice error. The `Socket` variant's Display is just
+/// "device socket io failed", which hides the actual io error (reset, EOF,
+/// timed out) that distinguishes a dead route from a rejected pairing.
+fn describe_idevice_error(e: &idevice::IdeviceError) -> String {
+    match e {
+        idevice::IdeviceError::Socket(io_err) => format!("socket error: {io_err}"),
+        _ => e.to_string(),
+    }
+}
+
 /// Walks the loopback → lockdownd → TLS session → UDID chain and reports the
 /// first broken link. Never throws: the probe itself is the diagnostic.
+///
+/// The stages deliberately mirror the proven install path (`connect_lockdown`):
+/// idevice's `start_session` treats its internal pre-session
+/// `GetValue(ProductVersion)` as optional (it ignores failure and proceeds to
+/// `StartSession`), so the probe must not gate on that call either. The
+/// pre-check runs on the same connection `StartSession` will use; a fresh
+/// connection is opened only when the pre-check times out or dies at the
+/// socket level, so a partial plist read cannot desync the session attempt.
 pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingProbe {
     let mut probe = PairingProbe::new();
 
@@ -260,56 +283,106 @@ pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingPr
             return probe;
         }
     };
+    let port = LockdownClient::LOCKDOWND_PORT;
 
-    let socket = SocketAddr::new(addr, LockdownClient::LOCKDOWND_PORT);
-    match tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(socket)).await {
-        Ok(Ok(_)) => probe.transport_ok = true,
-        _ => {
-            probe.message = format!(
-                "No route to {socket}. Turn on LocalDevVPN (or StosVPN), wait until it shows \
-                 Connected, then tap Test Pairing again."
-            );
-            return probe;
-        }
-    }
-
-    let provider = TcpProvider {
+    let make_provider = |label: &str| TcpProvider {
         addr,
         scope_id: None,
         pairing_file: pairing_file.clone(),
-        label: "ZeroStoreProbe".to_string(),
+        label: label.to_string(),
     };
 
-    let mut lockdown =
-        match tokio::time::timeout(Duration::from_secs(10), LockdownClient::connect(&provider)).await
+    // Transport: LockdownClient::connect is a plain TCP connect to the
+    // lockdownd port (no handshake yet). One retry absorbs a VPN tunnel that
+    // is still warming up.
+    let provider_a = make_provider("ZeroStoreProbe");
+    let mut lockdown_a = None;
+    let mut connect_error = String::new();
+    for attempt in 0..2 {
+        match tokio::time::timeout(Duration::from_secs(8), LockdownClient::connect(&provider_a))
+            .await
         {
-            Ok(Ok(lockdown)) => lockdown,
-            _ => {
-                probe.message = format!(
-                    "{socket} accepted the connection but lockdownd did not answer. Toggle \
-                     LocalDevVPN off/on and retry."
-                );
-                return probe;
+            Ok(Ok(client)) => {
+                lockdown_a = Some(client);
+                break;
             }
-        };
-
-    let version = match tokio::time::timeout(
-        Duration::from_secs(10),
-        lockdown.get_value(Some("ProductVersion"), None),
-    )
-    .await
-    {
-        Ok(Ok(value)) => value.as_string().map(str::to_string),
-        _ => None,
-    };
-    let Some(version) = version else {
+            Ok(Err(e)) => connect_error = describe_idevice_error(&e),
+            Err(_) => connect_error = "timed out after 8s".to_string(),
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+    }
+    let Some(mut lockdown_a) = lockdown_a else {
         probe.message = format!(
-            "{socket} accepted the connection but lockdownd did not answer. Toggle LocalDevVPN \
-             off/on and retry."
+            "No route to {addr}:{port} — lockdownd TCP connect failed ({connect_error}). Turn on \
+             LocalDevVPN (or StosVPN), wait until it shows Connected, then tap Test Pairing again."
         );
         return probe;
     };
-    probe.lockdownd_ok = true;
+    probe.transport_ok = true;
+
+    // Optional pre-session check on this connection. Not gating: start_session
+    // itself ignores a failed ProductVersion lookup. Only a socket-level
+    // failure or an elapsed timeout forces a reconnect below, because either
+    // can leave the plist framing desynced.
+    let mut version: Option<String> = None;
+    let mut pre_session_error: Option<String> = None;
+    let mut needs_reconnect = false;
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        lockdown_a.get_value(Some("ProductVersion"), None),
+    )
+    .await
+    {
+        Ok(Ok(value)) => match value.as_string() {
+            Some(s) => {
+                probe.lockdownd_ok = true;
+                version = Some(s.to_string());
+            }
+            None => {
+                probe.lockdownd_ok = true;
+                pre_session_error = Some("ProductVersion was not a string".to_string());
+            }
+        },
+        Ok(Err(e)) => {
+            needs_reconnect = matches!(e, idevice::IdeviceError::Socket(_));
+            pre_session_error = Some(describe_idevice_error(&e));
+        }
+        Err(_) => {
+            needs_reconnect = true;
+            pre_session_error = Some("timed out after 10s".to_string());
+        }
+    }
+
+    // Session attempt. Reconnect only when the pre-check left the framing
+    // unusable; otherwise reuse this connection like connect_lockdown does.
+    let mut lockdown = if needs_reconnect {
+        drop(lockdown_a);
+        let provider_b = make_provider("ZeroStoreProbeSession");
+        match tokio::time::timeout(Duration::from_secs(8), LockdownClient::connect(&provider_b))
+            .await
+        {
+            Ok(Ok(client)) => client,
+            Ok(Err(e)) => {
+                probe.message = format!(
+                    "{addr}:{port} answered the pre-check but the session connection failed ({}). \
+                     Toggle LocalDevVPN off/on and tap Test Pairing again.",
+                    describe_idevice_error(&e)
+                );
+                return probe;
+            }
+            Err(_) => {
+                probe.message = format!(
+                    "{addr}:{port} answered the pre-check but opening the session connection \
+                     timed out. Toggle LocalDevVPN off/on and tap Test Pairing again."
+                );
+                return probe;
+            }
+        }
+    } else {
+        lockdown_a
+    };
 
     match tokio::time::timeout(
         Duration::from_secs(15),
@@ -317,13 +390,36 @@ pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingPr
     )
     .await
     {
-        Ok(Ok(_)) => probe.session_ok = true,
-        _ => {
-            probe.message = "The iPhone answered lockdownd but rejected this pairing certificate. \
-                             Re-run ZeroLoader → Bootstrap (or Repair Pairing) with the iPhone \
-                             unlocked, tap Trust, then import the new ZeroStore.mobiledevicepairing \
-                             here."
-                .to_string();
+        Ok(Ok(_)) => {
+            probe.session_ok = true;
+            probe.lockdownd_ok = true;
+        }
+        Ok(Err(e)) => {
+            let detail = describe_idevice_error(&e);
+            probe.message = if probe.lockdownd_ok {
+                format!(
+                    "lockdownd answered its pre-check but StartSession/TLS failed ({detail}). The \
+                     pairing certificate in this file is not trusted by this iPhone — re-run \
+                     ZeroLoader → Bootstrap with the iPhone unlocked, tap Trust, then import the \
+                     fresh ZeroStore.mobiledevicepairing here."
+                )
+            } else {
+                format!(
+                    "{addr}:{port} accepted TCP but lockdownd did not complete a session \
+                     (pre-check: {}; StartSession: {detail}). Toggle LocalDevVPN off/on and tap \
+                     Test Pairing again; if it persists, re-run ZeroLoader → Bootstrap and import \
+                     the fresh record.",
+                    pre_session_error.as_deref().unwrap_or("unknown error")
+                )
+            };
+            return probe;
+        }
+        Err(_) => {
+            probe.message = format!(
+                "{addr}:{port} accepted TCP but StartSession timed out after 15s \
+                 (pre-check: {}). Toggle LocalDevVPN off/on and tap Test Pairing again.",
+                pre_session_error.as_deref().unwrap_or("unknown error")
+            );
             return probe;
         }
     }
@@ -338,7 +434,14 @@ pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingPr
         .await
         .ok()
         .and_then(|value| value.as_string().map(str::to_string));
-    probe.ios_version = Some(version);
+    if version.is_none() {
+        version = lockdown
+            .get_value(Some("ProductVersion"), None)
+            .await
+            .ok()
+            .and_then(|value| value.as_string().map(str::to_string));
+    }
+    probe.ios_version = version;
 
     probe.udid_matches = match (&pairing_file.udid, &probe.device_udid) {
         (Some(expected), Some(actual)) => expected.eq_ignore_ascii_case(actual),
