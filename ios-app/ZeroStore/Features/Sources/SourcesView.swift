@@ -49,7 +49,10 @@ final class RepoStoreManager: ObservableObject {
     private static let disabledURLsKey = "zerostore.disabled_repo_urls"
     private static let uploadedManifestsKey = "zerostore.uploaded_repo_manifests"
     private static let defaultCatalogCacheKey = "zerostore.default_repo_catalog"
-    private static let defaultsSeededKey = "zerostore.default_repos_seeded_v2"
+    // v3: adds LiveContainer's official AltSource to the defaults; bumping the
+    // key re-seeds defaults for existing installs (merge-only, so a default the
+    // user deleted comes back — that is the price of shipping new must-haves).
+    private static let defaultsSeededKey = "zerostore.default_repos_seeded_v3"
 
     @Published var repos: [RepoSourceManifest] = []
     @Published var savedURLs: [String] = []

@@ -1,10 +1,14 @@
 {
-  "schemaVersion": 1,
-  "updatedAt": "2026-12-12T00:00:00Z",
+  "schemaVersion": 2,
+  "updatedAt": "2026-12-13T00:00:00Z",
   "repos": [
     {
       "name": "ZeroStore Official Repo",
       "url": "https://vyxiro.github.io/ZeroStore/source.json"
+    },
+    {
+      "name": "LiveContainer (official)",
+      "url": "https://github.com/LiveContainer/LiveContainer/releases/download/1.0/apps.json"
     },
     {
       "name": "AltStore Official Repo",
