@@ -116,7 +116,9 @@ struct LibraryView: View {
                         : "Import a pairing file in Setup before installing or refreshing."
                 )
                 .font(.caption)
-                .foregroundStyle(service.pairingSummary?.format == .remotePairing ? .orange : .secondary)
+                .foregroundStyle(
+                    service.pairingSummary?.format == .remotePairing ? Color.orange : Color.secondary
+                )
             }
 
             if let hint = service.loopbackHint {

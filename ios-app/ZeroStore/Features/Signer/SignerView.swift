@@ -14,7 +14,7 @@ struct SignerView: View {
     /// One importer at a time, driven by the button that opened it. Two
     /// `.fileImporter` modifiers on the same view conflict in SwiftUI (the
     /// second silently wins), which is why "Browse .ipa File" looked dead.
-    private enum FilePickerMode { case ipa, tweaks }
+    private enum FilePickerMode: Equatable { case ipa, tweaks }
 
     @State private var pickerMode: FilePickerMode?
 
