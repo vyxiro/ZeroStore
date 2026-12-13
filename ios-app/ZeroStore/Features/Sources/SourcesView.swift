@@ -30,6 +30,26 @@ private enum RepoFetchOutcome: Sendable {
     case failure(String)
 }
 
+/// Feeds real download fractions to the Store's App Store-style progress ring.
+private final class DownloadProgressObserver: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let handler: (Double) -> Void
+
+    init(handler: @escaping (Double) -> Void) {
+        self.handler = handler
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        handler(min(1, max(0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))))
+    }
+}
+
 private struct CatalogItem: Identifiable {
     let id: String
     let repoID: String
@@ -60,6 +80,8 @@ final class RepoStoreManager: ObservableObject {
     @Published var defaultURLs: Set<String> = []
     @Published var isRefreshing = false
     @Published var downloadingAppID: String?
+    @Published var downloadProgress: Double = 0
+    @Published var installingAppID: String?
     @Published var statusMessage: String?
     @Published var bulkItems: [BulkRepoImportItem] = []
     @Published var isBulkImporting = false
@@ -333,13 +355,43 @@ final class RepoStoreManager: ObservableObject {
             ])
         }
         downloadingAppID = app.id
+        downloadProgress = 0
         statusMessage = "Downloading \(app.name)…"
         defer {
             downloadingAppID = nil
+            downloadProgress = 0
             statusMessage = nil
         }
 
-        let (tempURL, _) = try await URLSession.shared.download(from: remoteURL)
+        var request = URLRequest(url: remoteURL)
+        request.timeoutInterval = 60
+        request.setValue("ZeroStore/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        let observer = DownloadProgressObserver { [weak self] fraction in
+            Task { @MainActor [weak self] in
+                self?.downloadProgress = fraction
+            }
+        }
+
+        let (tempURL, response) = try await URLSession.shared.download(
+            for: request,
+            delegate: observer
+        )
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw NSError(domain: "ZeroStoreRepo", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "Download failed (HTTP \(http.statusCode)) for \(app.name)"
+            ])
+        }
+
+        // Reject HTML error pages / redirect stubs before they reach the signer.
+        let handle = try FileHandle(forReadingFrom: tempURL)
+        let magic = (try? handle.read(upToCount: 4)) ?? Data()
+        try? handle.close()
+        guard magic == Data([0x50, 0x4B, 0x03, 0x04]) else {
+            throw NSError(domain: "ZeroStoreRepo", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "\(app.name) did not download as a .ipa (not a ZIP archive)"
+            ])
+        }
+
         let safeName = app.name
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: " ", with: "_")
@@ -348,6 +400,7 @@ final class RepoStoreManager: ObservableObject {
             .appendingPathComponent("\(safeName)-\(ver).ipa")
         try? FileManager.default.removeItem(at: dest)
         try FileManager.default.moveItem(at: tempURL, to: dest)
+        downloadProgress = 1
         return dest
     }
 
@@ -547,9 +600,13 @@ struct SourcesView: View {
                     }
 
                     if let status = store.statusMessage {
-                        Text(status)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                        Text(
+                            store.downloadingAppID != nil
+                                ? "\(status) \(Int(store.downloadProgress * 100))%"
+                                : status
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                     }
                 }
                 .padding()
@@ -793,14 +850,50 @@ struct SourcesView: View {
                 await handleGetAction(
                     app,
                     version: nil,
-                    installImmediately: service.isAuthenticated && service.tunnelConnected
+                    installImmediately: service.canInstallDirectly
                 )
             }
         } label: {
             if store.downloadingAppID == app.id {
-                ProgressView()
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
+                ZStack {
+                    Circle()
+                        .stroke(ZeroTheme.stroke, lineWidth: 3)
+                    Circle()
+                        .trim(from: 0, to: max(0.04, store.downloadProgress))
+                        .stroke(
+                            ZeroTheme.accent,
+                            style: StrokeStyle(lineWidth: 3, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                        .animation(.easeOut(duration: 0.2), value: store.downloadProgress)
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(ZeroTheme.accent)
+                }
+                .frame(width: 30, height: 30)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .accessibilityLabel("Downloading \(Int(store.downloadProgress * 100)) percent")
+            } else if store.installingAppID == app.id {
+                ZStack {
+                    Circle()
+                        .stroke(ZeroTheme.stroke, lineWidth: 3)
+                    Circle()
+                        .trim(from: 0, to: max(0.04, service.progressPercent))
+                        .stroke(
+                            ZeroTheme.accent,
+                            style: StrokeStyle(lineWidth: 3, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                        .animation(.easeOut(duration: 0.2), value: service.progressPercent)
+                    Image(systemName: "hammer.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(ZeroTheme.accent)
+                }
+                .frame(width: 30, height: 30)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .accessibilityLabel("Installing")
             } else {
                 Text("GET")
                     .font(.subheadline.weight(.bold))
@@ -811,7 +904,11 @@ struct SourcesView: View {
                     .clipShape(Capsule())
             }
         }
-        .disabled(store.downloadingAppID != nil || app.effectiveDownloadURL == nil)
+        .disabled(
+            store.downloadingAppID != nil
+                || store.installingAppID != nil
+                || app.effectiveDownloadURL == nil
+        )
     }
 
     private func appIcon(urlString: String?, size: CGFloat) -> some View {
@@ -1119,12 +1216,12 @@ struct SourcesView: View {
                                 await handleGetAction(
                                     app,
                                     version: activeVer,
-                                    installImmediately: service.isAuthenticated && service.tunnelConnected
+                                    installImmediately: service.canInstallDirectly
                                 )
                             }
                         } label: {
                             Label(
-                                service.isAuthenticated && service.tunnelConnected
+                                service.canInstallDirectly
                                     ? "Install Now"
                                     : "Download & Sign",
                                 systemImage: "arrow.down.circle.fill"
@@ -1133,7 +1230,7 @@ struct SourcesView: View {
                         }
                         .buttonStyle(PrimaryMonoButtonStyle())
                         
-                        .disabled(store.downloadingAppID != nil)
+                        .disabled(store.downloadingAppID != nil || store.installingAppID != nil)
 
                         Button {
                             Task {
@@ -1147,7 +1244,7 @@ struct SourcesView: View {
                             Label("Open in Signer", systemImage: "wand.and.stars")
                         }
                         .buttonStyle(.bordered)
-                        .disabled(store.downloadingAppID != nil)
+                        .disabled(store.downloadingAppID != nil || store.installingAppID != nil)
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
@@ -1247,6 +1344,7 @@ struct SourcesView: View {
         version: RepoAppVersion?,
         installImmediately: Bool
     ) async {
+        service.signerErrorMessage = nil
         do {
             let localURL = try await store.downloadIPA(
                 for: app,
@@ -1255,6 +1353,7 @@ struct SourcesView: View {
             )
             selectedApp = nil
             if installImmediately {
+                store.installingAppID = app.id
                 selectedTab = .library
                 await service.signAndInstallIPA(
                     ipaURL: localURL,
@@ -1262,11 +1361,13 @@ struct SourcesView: View {
                     customDisplayName: nil,
                     tweakURLs: []
                 )
+                store.installingAppID = nil
             } else {
                 pendingExternalIPA = localURL
                 selectedTab = .signer
             }
         } catch {
+            store.installingAppID = nil
             actionError = error.localizedDescription
         }
     }

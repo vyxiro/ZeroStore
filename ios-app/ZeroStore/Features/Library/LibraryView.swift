@@ -109,10 +109,14 @@ struct LibraryView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if service.pairingSummary == nil {
-                Text("Import a pairing file in Setup before installing or refreshing.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if service.lockdownPairingBytes == nil {
+                Text(
+                    service.pairingSummary?.format == .remotePairing
+                        ? "RemotePairing (.rppairing) imported. Also import the USB .mobiledevicepairing file in Setup to install/refresh."
+                        : "Import a pairing file in Setup before installing or refreshing."
+                )
+                .font(.caption)
+                .foregroundStyle(service.pairingSummary?.format == .remotePairing ? .orange : .secondary)
             }
 
             if let hint = service.loopbackHint {

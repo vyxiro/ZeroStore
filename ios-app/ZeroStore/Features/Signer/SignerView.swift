@@ -11,8 +11,12 @@ struct SignerView: View {
     @State private var tweakURLs: [URL] = []
     @State private var showAdvanced = false
 
-    @State private var showIPAPicker = false
-    @State private var showTweakPicker = false
+    /// One importer at a time, driven by the button that opened it. Two
+    /// `.fileImporter` modifiers on the same view conflict in SwiftUI (the
+    /// second silently wins), which is why "Browse .ipa File" looked dead.
+    private enum FilePickerMode { case ipa, tweaks }
+
+    @State private var pickerMode: FilePickerMode?
 
     /// `.item` keeps every file selectable in Files (strict custom UTIs grey out
     /// `.ipa`); IPAStaging then validates the extension + ZIP header, and iCloud
@@ -51,7 +55,7 @@ struct SignerView: View {
                                         .font(.subheadline.weight(.semibold))
                                     Spacer()
                                     Button("+ Add Tweak") {
-                                        showTweakPicker = true
+                                        pickerMode = .tweaks
                                     }
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(ZeroTheme.accent)
@@ -122,6 +126,16 @@ struct SignerView: View {
                             .foregroundStyle(.orange)
                     }
 
+                    if service.lockdownPairingBytes == nil {
+                        Text(
+                            service.pairingSummary?.format == .remotePairing
+                                ? "Your pairing file is a RemotePairing (.rppairing) record. Installing and 7-day refresh also need the USB .mobiledevicepairing file — import it in Setup."
+                                : "Import a .mobiledevicepairing file in Setup before installing."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
+
                     if service.isBusy && service.progressPercent > 0 {
                         ProgressView(value: service.progressPercent) {
                             Text("\(Int(service.progressPercent * 100))% — \(service.progressStage)")
@@ -148,21 +162,24 @@ struct SignerView: View {
                 consumePreselectedIPA()
             }
             .fileImporter(
-                isPresented: $showIPAPicker,
-                allowedContentTypes: ipaTypes,
-                allowsMultipleSelection: false
+                isPresented: Binding(
+                    get: { pickerMode != nil },
+                    set: { presented in if !presented { pickerMode = nil } }
+                ),
+                allowedContentTypes: pickerMode == .tweaks ? tweakTypes : ipaTypes,
+                allowsMultipleSelection: pickerMode == .tweaks
             ) { result in
-                if case .success(let urls) = result, let first = urls.first {
-                    selectedIPA = stageImmediately(first)
-                }
-            }
-            .fileImporter(
-                isPresented: $showTweakPicker,
-                allowedContentTypes: tweakTypes,
-                allowsMultipleSelection: true
-            ) { result in
-                if case .success(let urls) = result {
+                let mode = pickerMode
+                pickerMode = nil
+                switch (mode, result) {
+                case (.some(.tweaks), .success(let urls)):
                     tweakURLs.append(contentsOf: urls.compactMap { stageImmediately($0) })
+                case (.some(.ipa), .success(let urls)):
+                    if let first = urls.first {
+                        selectedIPA = stageImmediately(first)
+                    }
+                default:
+                    break
                 }
             }
         }
@@ -217,7 +234,7 @@ struct SignerView: View {
                     .font(.headline)
                     .lineLimit(1)
                 Button("Choose Different .ipa") {
-                    showIPAPicker = true
+                    pickerMode = .ipa
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(ZeroTheme.accent)
@@ -228,7 +245,7 @@ struct SignerView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button("Browse .ipa File") {
-                    showIPAPicker = true
+                    pickerMode = .ipa
                 }
                 .buttonStyle(PrimaryMonoButtonStyle())
                 

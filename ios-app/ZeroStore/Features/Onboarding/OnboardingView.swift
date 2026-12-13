@@ -96,6 +96,15 @@ struct OnboardingView: View {
                             LabeledContent("Device UDID", value: udid)
                         }
                         LabeledContent("Host ID", value: summary.hostId)
+                        LabeledContent(
+                            "Install/Refresh Ready",
+                            value: service.lockdownPairingBytes != nil ? "Yes" : "No — import a .mobiledevicepairing"
+                        )
+                        if service.lockdownPairingBytes == nil {
+                            Text(".rppairing only covers wireless pairing. Install and 7-day refresh need the USB record that ZeroLoader exports (Export Pairing → .mobiledevicepairing).")
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                        }
                     } else {
                         Text("No pairing record imported yet. iLoader / Impactor / Sideloadly can inject pairing files directly into Documents/, or import manually below.")
                             .font(.footnote)

@@ -48,6 +48,27 @@ final class ZeroStoreService: ObservableObject {
     @Published var pairingBytes: Data?
     @Published var pairingFileName: String?
 
+    /// The lockdownd half of the pairing material, kept separately from a
+    /// RemotePairing (`.rppairing`) record. Importing the wireless file must
+    /// never clobber the USB record that install/refresh depend on.
+    @Published private(set) var lockdownPairingBytes: Data?
+
+    /// Direct install/refresh talks lockdownd over the loopback route, which
+    /// requires a `.mobiledevicepairing` record. A RemotePairing (`.rppairing`)
+    /// file alone cannot start a lockdownd session — using one produces a raw
+    /// "failed to parse raw pairing file" error, so gate on the format and
+    /// explain the missing half instead.
+    var pairingReadyForLockdown: Bool {
+        lockdownPairingBytes != nil
+    }
+
+    var canInstallDirectly: Bool {
+        isAuthenticated && tunnelConnected && pairingReadyForLockdown
+    }
+
+    static let lockdownPairingHint =
+        "Direct install and 7-day refresh need a .mobiledevicepairing file (USB). Your .rppairing file only covers wireless pairing — import the USB pairing file in Setup (ZeroLoader → Export Pairing) and retry."
+
     /// Serial of the cached 365-day development certificate (read-only from the
     /// engine), surfaced beside the `.p12` export button so users can verify the
     /// identity they hand to LiveContainer matches the one ZeroStore signs with.
@@ -193,14 +214,14 @@ final class ZeroStoreService: ObservableObject {
     private var lastLibraryLoad: Date?
 
     func loadLibraryIfNeeded(force: Bool = false) async {
-        guard engine != nil, pairingBytes != nil else { return }
+        guard engine != nil, lockdownPairingBytes != nil else { return }
         if !force, let last = lastLibraryLoad, Date().timeIntervalSince(last) < 30 {
             return
         }
         if !tunnelConnected {
             await refreshTunnelStatus(forceProbe: true)
         }
-        guard tunnelConnected, let engine, let pairingBytes else { return }
+        guard tunnelConnected, let engine, let pairingBytes = lockdownPairingBytes else { return }
         lastLibraryLoad = Date()
         if let list = try? await engine.listInstalledApps(
             pairingBytes: pairingBytes,
@@ -452,8 +473,10 @@ final class ZeroStoreService: ObservableObject {
                 selectedTeamID = summary.selectedTeamId
                 if let mdp = summary.mobiledevicepairingBytes {
                     try? keychain.setBytes(key: "zerostore.pairing_file", value: mdp)
+                    try? keychain.setBytes(key: "zerostore.pairing_file.mobile", value: mdp)
                     UserDefaults.standard.set("zerostore.mobiledevicepairing", forKey: "zerostore.pairing_filename")
                     pairingBytes = mdp
+                    lockdownPairingBytes = mdp
                     pairingSummary = try? engine.inspectPairingFile(pairingBytes: mdp)
                     pairingFileName = "zerostore.mobiledevicepairing"
                 } else if let rp = summary.rppairingBytes {
@@ -489,11 +512,19 @@ final class ZeroStoreService: ObservableObject {
 
         try keychain.setBytes(key: "zerostore.pairing_file", value: data)
         UserDefaults.standard.set(url.lastPathComponent, forKey: "zerostore.pairing_filename")
+        if summary.format == .mobileDevicePairing {
+            lockdownPairingBytes = data
+            try? keychain.setBytes(key: "zerostore.pairing_file.mobile", value: data)
+        }
 
         pairingBytes = data
         pairingSummary = summary
         pairingFileName = url.lastPathComponent
-        statusMessage = "Imported \(url.lastPathComponent)"
+        if summary.format == .remotePairing {
+            statusMessage = "Imported \(url.lastPathComponent) — RemotePairing only. Add the USB .mobiledevicepairing file to install/refresh."
+        } else {
+            statusMessage = "Imported \(url.lastPathComponent)"
+        }
         errorMessage = nil
     }
 
@@ -524,14 +555,30 @@ final class ZeroStoreService: ObservableObject {
     }
 
     private func loadPersistedPairingFile() {
-        guard let engine,
-              let data = try? keychain.getBytes(key: "zerostore.pairing_file"),
+        guard let engine else { return }
+
+        // Restore the lockdownd record independently; a wireless pairing
+        // import may have replaced the "current" file since it was stored.
+        if let mobile = try? keychain.getBytes(key: "zerostore.pairing_file.mobile"),
+           (try? engine.inspectPairingFile(pairingBytes: mobile))?.format == .mobileDevicePairing
+        {
+            lockdownPairingBytes = mobile
+        }
+
+        guard let data = try? keychain.getBytes(key: "zerostore.pairing_file"),
               let summary = try? engine.inspectPairingFile(pairingBytes: data)
         else { return }
         self.pairingBytes = data
         self.pairingSummary = summary
         self.pairingFileName = UserDefaults.standard.string(forKey: "zerostore.pairing_filename")
             ?? "pairing.mobiledevicepairing"
+
+        // Migrate installs from before the split: a mobile record in the old
+        // single slot becomes the lockdownd record too.
+        if summary.format == .mobileDevicePairing, lockdownPairingBytes == nil {
+            lockdownPairingBytes = data
+            try? keychain.setBytes(key: "zerostore.pairing_file.mobile", value: data)
+        }
     }
 
     // MARK: - Loopback VPN Tunnel
@@ -648,8 +695,8 @@ final class ZeroStoreService: ObservableObject {
     }
 
     func refreshInstalledAppsList() async {
-        guard let engine, let pairingBytes else {
-            errorMessage = "Import a pairing file in Setup first."
+        guard let engine, let pairingBytes = lockdownPairingBytes else {
+            errorMessage = Self.lockdownPairingHint
             return
         }
         isBusy = true
@@ -680,8 +727,8 @@ final class ZeroStoreService: ObservableObject {
             signerErrorMessage = "Sign in with your Apple ID in Account first."
             return
         }
-        guard let pairingBytes else {
-            signerErrorMessage = "Import a pairing file in Setup first."
+        guard let pairingBytes = lockdownPairingBytes else {
+            signerErrorMessage = Self.lockdownPairingHint
             return
         }
         if !tunnelConnected {
@@ -785,8 +832,8 @@ final class ZeroStoreService: ObservableObject {
             errorMessage = "Sign in with your Apple ID in Account before refreshing."
             return 0
         }
-        guard let pairingBytes else {
-            errorMessage = "Import a pairing file in Setup before refreshing."
+        guard let pairingBytes = lockdownPairingBytes else {
+            errorMessage = Self.lockdownPairingHint
             return 0
         }
         if !tunnelConnected {
