@@ -168,8 +168,50 @@ fn build_tcp_provider(pairing_bytes: &[u8], loopback_ip: &str) -> Result<TcpProv
     })
 }
 
+/// Opens a lockdownd connection and performs the canonical `QueryType`
+/// handshake. idevice's service-connect flow goes straight to
+/// `GetValue`/`StartSession`, which usbmuxd-forwarded lockdownd accepts but
+/// direct-TCP lockdownd (the `10.7.0.1` loopback route) may not. A device
+/// error reply is consumed and framing stays in sync; a socket failure or
+/// timeout falls back to a fresh connection with the legacy flow.
+async fn lockdown_with_handshake(
+    provider: &dyn IdeviceProvider,
+) -> std::result::Result<LockdownClient, idevice::IdeviceError> {
+    let mut lockdown = LockdownClient::connect(provider).await?;
+    match tokio::time::timeout(Duration::from_secs(6), lockdown.idevice.get_type()).await {
+        Ok(Ok(_)) => Ok(lockdown),
+        Ok(Err(e)) if !matches!(e, idevice::IdeviceError::Socket(_)) => Ok(lockdown),
+        _ => LockdownClient::connect(provider).await,
+    }
+}
+
+/// `IdeviceService::connect` with the `QueryType` handshake (see above).
+async fn connect_service_with_handshake<T: IdeviceService>(
+    provider: &dyn IdeviceProvider,
+) -> std::result::Result<T, idevice::IdeviceError> {
+    let mut lockdown = lockdown_with_handshake(provider).await?;
+    let legacy = lockdown
+        .start_session(&provider.get_pairing_file().await?)
+        .await?;
+    let udid_value = match lockdown.get_value(Some("UniqueDeviceID"), None).await {
+        Ok(v) => v.as_string().map(|s| s.to_string()),
+        Err(_) => None,
+    };
+    let (port, ssl) = lockdown.start_service(T::service_name()).await?;
+    let mut idevice_conn = provider.connect(port).await?;
+    if ssl {
+        idevice_conn
+            .start_session(&provider.get_pairing_file().await?, legacy)
+            .await?;
+    }
+    if let Some(udid) = udid_value {
+        idevice_conn.set_udid(udid);
+    }
+    T::from_stream(idevice_conn).await
+}
+
 async fn connect_lockdown(provider: &TcpProvider) -> Result<LockdownClient> {
-    let mut lockdown = LockdownClient::connect(provider)
+    let mut lockdown = lockdown_with_handshake(provider)
         .await
         .map_err(|e| ZeroStoreError::DeviceInstall {
             message: format!(
@@ -322,36 +364,55 @@ pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingPr
     };
     probe.transport_ok = true;
 
-    // Optional pre-session check on this connection. Not gating: start_session
-    // itself ignores a failed ProductVersion lookup. Only a socket-level
-    // failure or an elapsed timeout forces a reconnect below, because either
-    // can leave the plist framing desynced.
+    // Canonical QueryType handshake first: direct-TCP lockdownd may expect
+    // it before any GetValue/StartSession (see lockdown_with_handshake).
     let mut version: Option<String> = None;
     let mut pre_session_error: Option<String> = None;
     let mut needs_reconnect = false;
-    match tokio::time::timeout(
-        Duration::from_secs(10),
-        lockdown_a.get_value(Some("ProductVersion"), None),
-    )
-    .await
-    {
-        Ok(Ok(value)) => match value.as_string() {
-            Some(s) => {
-                probe.lockdownd_ok = true;
-                version = Some(s.to_string());
-            }
-            None => {
-                probe.lockdownd_ok = true;
-                pre_session_error = Some("ProductVersion was not a string".to_string());
-            }
-        },
+    match tokio::time::timeout(Duration::from_secs(6), lockdown_a.idevice.get_type()).await {
+        Ok(Ok(_)) => probe.lockdownd_ok = true,
         Ok(Err(e)) => {
             needs_reconnect = matches!(e, idevice::IdeviceError::Socket(_));
-            pre_session_error = Some(describe_idevice_error(&e));
+            pre_session_error = Some(format!("QueryType: {}", describe_idevice_error(&e)));
         }
         Err(_) => {
             needs_reconnect = true;
-            pre_session_error = Some("timed out after 10s".to_string());
+            pre_session_error = Some("QueryType: timed out after 6s".to_string());
+        }
+    }
+
+    if !needs_reconnect {
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            lockdown_a.get_value(Some("ProductVersion"), None),
+        )
+        .await
+        {
+            Ok(Ok(value)) => match value.as_string() {
+                Some(s) => {
+                    probe.lockdownd_ok = true;
+                    version = Some(s.to_string());
+                }
+                None => {
+                    probe.lockdownd_ok = true;
+                    pre_session_error = Some("ProductVersion was not a string".to_string());
+                }
+            },
+            Ok(Err(e)) => {
+                needs_reconnect = matches!(e, idevice::IdeviceError::Socket(_));
+                let detail = format!("GetValue: {}", describe_idevice_error(&e));
+                pre_session_error = Some(match pre_session_error.take() {
+                    Some(prev) => format!("{prev}; {detail}"),
+                    None => detail,
+                });
+            }
+            Err(_) => {
+                needs_reconnect = true;
+                pre_session_error = Some(match pre_session_error.take() {
+                    Some(prev) => format!("{prev}; GetValue: timed out after 10s"),
+                    None => "GetValue: timed out after 10s".to_string(),
+                });
+            }
         }
     }
 
@@ -363,7 +424,11 @@ pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingPr
         match tokio::time::timeout(Duration::from_secs(8), LockdownClient::connect(&provider_b))
             .await
         {
-            Ok(Ok(client)) => client,
+            Ok(Ok(mut client)) => {
+                let _ = tokio::time::timeout(Duration::from_secs(6), client.idevice.get_type())
+                    .await;
+                client
+            }
             Ok(Err(e)) => {
                 probe.message = format!(
                     "{addr}:{port} answered the pre-check but the session connection failed ({}). \
@@ -474,7 +539,7 @@ pub async fn list_installed_apps_with_expiry(
 ) -> Result<Vec<InstalledAppInfo>> {
     let provider = build_tcp_provider(pairing_bytes, loopback_ip)?;
 
-    let mut inst_client = InstallationProxyClient::connect(&provider)
+    let mut inst_client = connect_service_with_handshake::<InstallationProxyClient>(&provider)
         .await
         .map_err(|e| ZeroStoreError::DeviceInstall {
             message: format!("Failed connecting to installation_proxy: {e}"),
@@ -489,7 +554,7 @@ pub async fn list_installed_apps_with_expiry(
 
     // Map AppID prefix / bundle ID suffix -> (UUID, ExpirationEpoch) via misagent
     let mut profile_expiry_by_bundle: BTreeMap<String, (String, i64)> = BTreeMap::new();
-    if let Ok(mut misagent) = MisagentClient::connect(&provider).await {
+    if let Ok(mut misagent) = connect_service_with_handshake::<MisagentClient>(&provider).await {
         if let Ok(profiles) = misagent.copy_all().await {
             for raw_profile in profiles {
                 if let Some((app_id, uuid, exp)) = parse_profile_summary(&raw_profile) {
@@ -570,7 +635,7 @@ async fn upload_and_install_with_provider<P: IdeviceProvider>(
         cb.on_progress(5, "Connecting to device services".to_string());
     }
 
-    let mut afc = AfcClient::connect(provider)
+    let mut afc = connect_service_with_handshake::<AfcClient>(provider)
         .await
         .map_err(|e| ZeroStoreError::DeviceInstall {
             message: format!("AFC connect failed: {e}"),
@@ -612,7 +677,7 @@ async fn upload_and_install_with_provider<P: IdeviceProvider>(
         cb.on_progress(45, "Installing via installation_proxy".to_string());
     }
 
-    let mut inst = InstallationProxyClient::connect(provider)
+    let mut inst = connect_service_with_handshake::<InstallationProxyClient>(provider)
         .await
         .map_err(|e| ZeroStoreError::DeviceInstall {
             message: format!("InstallationProxy connect failed: {e}"),
