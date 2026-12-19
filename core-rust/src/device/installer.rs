@@ -601,6 +601,21 @@ async fn probe_pairing_addr(
                                  the iPhone unlocked, tap Trust, then import the fresh \
                                  ZeroStore.mobiledevicepairing here."
                             )
+                        } else if pre_session_error
+                            .as_deref()
+                            .is_some_and(|s| s.contains("os error 54") || s.contains("Connection reset"))
+                            && direct_detail.contains("os error 54")
+                        {
+                            format!(
+                                "{addr}:{port} accepted TCP but immediately reset both QueryType \
+                                 and StartSession (TCP RST / os error 54) before any pairing \
+                                 certificate was sent (pre-check: {}; standard: {primary_detail}; \
+                                 direct: {direct_detail}). Re-importing .mobiledevicepairing alone \
+                                 won't fix this: keep Wi-Fi on, disable DNS blockers/other VPNs, \
+                                 toggle LocalDevVPN off/on (verify its target IP matches {addr}), \
+                                 and reboot the iPhone if it persists.",
+                                pre_session_error.as_deref().unwrap_or("none")
+                            )
                         } else {
                             format!(
                                 "{addr}:{port} accepted TCP but lockdownd did not complete a session \

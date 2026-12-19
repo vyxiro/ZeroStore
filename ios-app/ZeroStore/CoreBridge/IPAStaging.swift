@@ -33,7 +33,7 @@ enum IPAStaging {
 
         let values = try? source.resourceValues(forKeys: [.isUbiquitousItemKey])
         if values?.isUbiquitousItem == true {
-            try FileManager.default.startDownloadingUbiquitousItem(at: source)
+            try? FileManager.default.startDownloadingUbiquitousItem(at: source)
         }
 
         let destinationDirectory = directory ?? FileManager.default.temporaryDirectory

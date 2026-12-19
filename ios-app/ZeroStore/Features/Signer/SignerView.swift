@@ -13,10 +13,14 @@ struct SignerView: View {
 
     /// One importer at a time, driven by the button that opened it. Two
     /// `.fileImporter` modifiers on the same view conflict in SwiftUI (the
-    /// second silently wins), which is why "Browse .ipa File" looked dead.
+    /// second silently wins). Keep `showFileImporter` separate from
+    /// `lastPickerMode` because SwiftUI resets `isPresented` to `false` BEFORE
+    /// invoking the completion closure on iOS 17–26 — clearing an optional mode
+    /// in the binding setter drops every picked file silently.
     private enum FilePickerMode: Equatable { case ipa, tweaks }
 
-    @State private var pickerMode: FilePickerMode?
+    @State private var showFileImporter = false
+    @State private var lastPickerMode: FilePickerMode = .ipa
 
     /// `.item` keeps every file selectable in Files (strict custom UTIs grey out
     /// `.ipa`); IPAStaging then validates the extension + ZIP header, and iCloud
@@ -55,7 +59,8 @@ struct SignerView: View {
                                         .font(.subheadline.weight(.semibold))
                                     Spacer()
                                     Button("+ Add Tweak") {
-                                        pickerMode = .tweaks
+                                        lastPickerMode = .tweaks
+                                        showFileImporter = true
                                     }
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(ZeroTheme.accent)
@@ -162,24 +167,23 @@ struct SignerView: View {
                 consumePreselectedIPA()
             }
             .fileImporter(
-                isPresented: Binding(
-                    get: { pickerMode != nil },
-                    set: { presented in if !presented { pickerMode = nil } }
-                ),
-                allowedContentTypes: pickerMode == .tweaks ? tweakTypes : ipaTypes,
-                allowsMultipleSelection: pickerMode == .tweaks
+                isPresented: $showFileImporter,
+                allowedContentTypes: lastPickerMode == .tweaks ? tweakTypes : ipaTypes,
+                allowsMultipleSelection: lastPickerMode == .tweaks
             ) { result in
-                let mode = pickerMode
-                pickerMode = nil
-                switch (mode, result) {
-                case (.some(.tweaks), .success(let urls)):
-                    tweakURLs.append(contentsOf: urls.compactMap { stageImmediately($0) })
-                case (.some(.ipa), .success(let urls)):
-                    if let first = urls.first {
-                        selectedIPA = stageImmediately(first)
+                let mode = lastPickerMode
+                switch result {
+                case .success(let urls):
+                    switch mode {
+                    case .tweaks:
+                        tweakURLs.append(contentsOf: urls.compactMap { stageImmediately($0, isIPA: false) })
+                    case .ipa:
+                        if let first = urls.first {
+                            selectedIPA = stageImmediately(first, isIPA: true)
+                        }
                     }
-                default:
-                    break
+                case .failure(let error):
+                    service.signerErrorMessage = "File picker failed: \(error.localizedDescription)"
                 }
             }
         }
@@ -189,7 +193,7 @@ struct SignerView: View {
     /// created tab would miss a plain `onChange`, so consume it on appear too.
     private func consumePreselectedIPA() {
         guard let url = preselectedIPA else { return }
-        selectedIPA = stageImmediately(url)
+        selectedIPA = stageImmediately(url, isIPA: true)
         customBundleID = ""
         customDisplayName = ""
         tweakURLs = []
@@ -199,10 +203,11 @@ struct SignerView: View {
     /// Copy security-scoped picks into the sandbox while the picker's access
     /// grant is still live. IPAs are also materialized from iCloud and checked
     /// for a real ZIP header before they can reach the signing path.
-    private func stageImmediately(_ source: URL) -> URL? {
-        if source.pathExtension.lowercased() == "ipa" {
+    private func stageImmediately(_ source: URL, isIPA: Bool) -> URL? {
+        if isIPA || source.pathExtension.lowercased() == "ipa" {
             do {
                 service.signerErrorMessage = nil
+                service.signerStatusMessage = nil
                 return try IPAStaging.stageIPA(at: source)
             } catch {
                 service.signerErrorMessage = error.localizedDescription
@@ -217,10 +222,13 @@ struct SignerView: View {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = dir.appendingPathComponent("\(UUID().uuidString)-\(source.lastPathComponent)")
         try? FileManager.default.removeItem(at: dest)
-        if (try? FileManager.default.copyItem(at: source, to: dest)) != nil {
+        do {
+            try FileManager.default.copyItem(at: source, to: dest)
             return dest
+        } catch {
+            service.signerErrorMessage = "Could not import \(source.lastPathComponent): \(error.localizedDescription)"
+            return nil
         }
-        return source
     }
 
     private var ipaPickerCard: some View {
@@ -234,7 +242,8 @@ struct SignerView: View {
                     .font(.headline)
                     .lineLimit(1)
                 Button("Choose Different .ipa") {
-                    pickerMode = .ipa
+                    lastPickerMode = .ipa
+                    showFileImporter = true
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(ZeroTheme.accent)
@@ -245,7 +254,8 @@ struct SignerView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button("Browse .ipa File") {
-                    pickerMode = .ipa
+                    lastPickerMode = .ipa
+                    showFileImporter = true
                 }
                 .buttonStyle(PrimaryMonoButtonStyle())
                 
