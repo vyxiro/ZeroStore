@@ -168,12 +168,14 @@ fn build_tcp_provider(pairing_bytes: &[u8], loopback_ip: &str) -> Result<TcpProv
     })
 }
 
+const MAX_LOCKDOWN_PLIST_BYTES: usize = 1024 * 1024;
+
 /// Opens a lockdownd connection and performs the canonical `QueryType`
 /// handshake. idevice's service-connect flow goes straight to
 /// `GetValue`/`StartSession`, which usbmuxd-forwarded lockdownd accepts but
 /// direct-TCP lockdownd (the `10.7.0.1` loopback route) may not. A device
 /// error reply is consumed and framing stays in sync; a socket failure or
-/// timeout falls back to a fresh connection with the legacy flow.
+/// timeout falls back to a fresh connection without resending `QueryType`.
 async fn lockdown_with_handshake(
     provider: &dyn IdeviceProvider,
 ) -> std::result::Result<LockdownClient, idevice::IdeviceError> {
@@ -185,14 +187,122 @@ async fn lockdown_with_handshake(
     }
 }
 
-/// `IdeviceService::connect` with the `QueryType` handshake (see above).
+/// Sends a framed lockdownd `StartSession` plist directly and performs the TLS
+/// upgrade, bypassing `idevice`'s internal pre-session `GetValue(ProductVersion)`
+/// call (which ignores socket errors via `.ok()` and can leave the socket dead
+/// or desynced before `StartSession` is even written).
+async fn start_session_direct(
+    lockdown: &mut LockdownClient,
+    pairing_file: &PairingFile,
+    label: &str,
+) -> std::result::Result<(), idevice::IdeviceError> {
+    let mut req = plist::Dictionary::new();
+    req.insert("Label".into(), plist::Value::String(label.to_string()));
+    req.insert(
+        "Request".into(),
+        plist::Value::String("StartSession".to_string()),
+    );
+    req.insert(
+        "HostID".into(),
+        plist::Value::String(pairing_file.host_id.clone()),
+    );
+    req.insert(
+        "SystemBUID".into(),
+        plist::Value::String(pairing_file.system_buid.clone()),
+    );
+
+    let mut xml = Vec::new();
+    plist::Value::Dictionary(req).to_writer_xml(&mut xml)?;
+    let len = (xml.len() as u32).to_be_bytes();
+    let mut framed = Vec::with_capacity(4 + xml.len());
+    framed.extend_from_slice(&len);
+    framed.extend_from_slice(&xml);
+
+    lockdown.idevice.send_raw(&framed).await?;
+
+    let len_buf = lockdown.idevice.read_raw(4).await?;
+    let resp_len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]) as usize;
+    if resp_len == 0 || resp_len > MAX_LOCKDOWN_PLIST_BYTES {
+        return Err(idevice::IdeviceError::UnexpectedResponse(format!(
+            "StartSession reply length out of range ({resp_len} bytes)"
+        )));
+    }
+    let resp_bytes = lockdown.idevice.read_raw(resp_len).await?;
+    let response: plist::Dictionary = plist::from_bytes(&resp_bytes)?;
+
+    if let Some(err_val) = response.get("Error") {
+        let err_str = match err_val {
+            plist::Value::String(s) => s.clone(),
+            plist::Value::Integer(i) => response
+                .get("ErrorString")
+                .and_then(|v| v.as_string())
+                .map(str::to_string)
+                .unwrap_or_else(|| i.to_string()),
+            other => format!("{other:?}"),
+        };
+        let msg = match response.get("ErrorDescription").and_then(|v| v.as_string()) {
+            Some(desc) => format!("{err_str} ({desc})"),
+            None => err_str,
+        };
+        return Err(idevice::IdeviceError::UnknownErrorType(msg));
+    }
+
+    match response.get("EnableSessionSSL") {
+        Some(plist::Value::Boolean(true)) => {}
+        Some(plist::Value::Boolean(false)) => {
+            return Err(idevice::IdeviceError::UnexpectedResponse(
+                "EnableSessionSSL is false in StartSession response".into(),
+            ));
+        }
+        _ => {
+            return Err(idevice::IdeviceError::UnexpectedResponse(
+                "missing EnableSessionSSL in StartSession response".into(),
+            ));
+        }
+    }
+
+    lockdown.idevice.start_session(pairing_file, false).await
+}
+
+fn should_retry_start_session_direct(e: &idevice::IdeviceError) -> bool {
+    !matches!(
+        e,
+        idevice::IdeviceError::Rustls(_)
+            | idevice::IdeviceError::PemParseFailed(_)
+            | idevice::IdeviceError::TlsBuilderFailed(_)
+            | idevice::IdeviceError::InvalidHostID
+            | idevice::IdeviceError::PairingDialogResponsePending
+            | idevice::IdeviceError::PasswordProtected
+            | idevice::IdeviceError::UnknownErrorType(_)
+    )
+}
+
+async fn start_lockdown_session_with_fallback(
+    provider: &dyn IdeviceProvider,
+    mut lockdown: LockdownClient,
+    pairing_file: &PairingFile,
+) -> std::result::Result<(LockdownClient, bool), idevice::IdeviceError> {
+    match lockdown.start_session(pairing_file).await {
+        Ok(legacy) => Ok((lockdown, legacy)),
+        Err(e) if should_retry_start_session_direct(&e) => {
+            drop(lockdown);
+            let mut fresh = LockdownClient::connect(provider).await?;
+            start_session_direct(&mut fresh, pairing_file, provider.label()).await?;
+            Ok((fresh, false))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `IdeviceService::connect` with the `QueryType` handshake and direct
+/// `StartSession` fallback (see above).
 async fn connect_service_with_handshake<T: IdeviceService>(
     provider: &dyn IdeviceProvider,
 ) -> std::result::Result<T, idevice::IdeviceError> {
-    let mut lockdown = lockdown_with_handshake(provider).await?;
-    let legacy = lockdown
-        .start_session(&provider.get_pairing_file().await?)
-        .await?;
+    let lockdown = lockdown_with_handshake(provider).await?;
+    let pairing_file = provider.get_pairing_file().await?;
+    let (mut lockdown, legacy) =
+        start_lockdown_session_with_fallback(provider, lockdown, &pairing_file).await?;
     let udid_value = match lockdown.get_value(Some("UniqueDeviceID"), None).await {
         Ok(v) => v.as_string().map(|s| s.to_string()),
         Err(_) => None,
@@ -211,7 +321,7 @@ async fn connect_service_with_handshake<T: IdeviceService>(
 }
 
 async fn connect_lockdown(provider: &TcpProvider) -> Result<LockdownClient> {
-    let mut lockdown = lockdown_with_handshake(provider)
+    let lockdown = lockdown_with_handshake(provider)
         .await
         .map_err(|e| ZeroStoreError::DeviceInstall {
             message: format!(
@@ -225,15 +335,15 @@ async fn connect_lockdown(provider: &TcpProvider) -> Result<LockdownClient> {
         .map_err(|e| ZeroStoreError::Pairing {
             message: e.to_string(),
         })?;
-    lockdown
-        .start_session(&pairing_file)
-        .await
-        .map_err(|e| ZeroStoreError::Pairing {
-            message: format!(
-                "Lockdownd start_session failed: {}",
-                describe_idevice_error(&e)
-            ),
-        })?;
+    let (lockdown, _) =
+        start_lockdown_session_with_fallback(provider, lockdown, &pairing_file)
+            .await
+            .map_err(|e| ZeroStoreError::Pairing {
+                message: format!(
+                    "Lockdownd start_session failed: {}",
+                    describe_idevice_error(&e)
+                ),
+            })?;
     Ok(lockdown)
 }
 
@@ -282,12 +392,16 @@ pub async fn query_device_details(
     })
 }
 
-/// Human-readable idevice error. The `Socket` variant's Display is just
-/// "device socket io failed", which hides the actual io error (reset, EOF,
-/// timed out) that distinguishes a dead route from a rejected pairing.
+/// Human-readable idevice error. Several variants hide their inner source
+/// behind generic Display strings (`device socket io failed`, `TLS error`,
+/// `io on plist`), which obscures whether a route, plist, or cert failed.
 fn describe_idevice_error(e: &idevice::IdeviceError) -> String {
     match e {
         idevice::IdeviceError::Socket(io_err) => format!("socket error: {io_err}"),
+        idevice::IdeviceError::Rustls(tls_err) => format!("TLS error: {tls_err}"),
+        idevice::IdeviceError::Plist(plist_err) => format!("plist error: {plist_err}"),
+        idevice::IdeviceError::PemParseFailed(pem_err) => format!("PEM parse error: {pem_err}"),
+        idevice::IdeviceError::TlsBuilderFailed(tls_err) => format!("TLS setup error: {tls_err}"),
         _ => e.to_string(),
     }
 }
@@ -295,13 +409,13 @@ fn describe_idevice_error(e: &idevice::IdeviceError) -> String {
 /// Walks the loopback → lockdownd → TLS session → UDID chain and reports the
 /// first broken link. Never throws: the probe itself is the diagnostic.
 ///
-/// The stages deliberately mirror the proven install path (`connect_lockdown`):
-/// idevice's `start_session` treats its internal pre-session
-/// `GetValue(ProductVersion)` as optional (it ignores failure and proceeds to
-/// `StartSession`), so the probe must not gate on that call either. The
-/// pre-check runs on the same connection `StartSession` will use; a fresh
-/// connection is opened only when the pre-check times out or dies at the
-/// socket level, so a partial plist read cannot desync the session attempt.
+/// Mirrors the install path (`lockdown_with_handshake` +
+/// `start_lockdown_session_with_fallback`) without any bare TCP pre-connect or
+/// redundant pre-session `GetValue(ProductVersion)`. Uses a single connection
+/// in the common case; reconnects cleanly (without resending `QueryType`) only
+/// if the handshake socket dies or times out, and falls back to a direct
+/// `StartSession` if `idevice`'s internal pre-session `GetValue` breaks the
+/// session.
 pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingProbe {
     let mut probe = PairingProbe::new();
 
@@ -326,24 +440,32 @@ pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingPr
         }
     };
     let port = LockdownClient::LOCKDOWND_PORT;
+    probe_pairing_addr(pairing_file, addr, port, probe).await
+}
 
-    let make_provider = |label: &str| TcpProvider {
-        addr,
-        scope_id: None,
-        pairing_file: pairing_file.clone(),
-        label: label.to_string(),
+async fn probe_pairing_addr(
+    pairing_file: PairingFile,
+    addr: IpAddr,
+    port: u16,
+    mut probe: PairingProbe,
+) -> PairingProbe {
+    let connect_to_port = |label: &str| {
+        let label = label.to_string();
+        async move {
+            let stream =
+                tokio::net::TcpStream::connect(std::net::SocketAddr::new(addr, port)).await?;
+            Ok::<LockdownClient, idevice::IdeviceError>(LockdownClient::new(
+                idevice::Idevice::new(Box::new(stream), label),
+            ))
+        }
     };
 
-    // Transport: LockdownClient::connect is a plain TCP connect to the
-    // lockdownd port (no handshake yet). One retry absorbs a VPN tunnel that
-    // is still warming up.
-    let provider_a = make_provider("ZeroStoreProbe");
+    // Transport: plain TCP connect to lockdownd (no bare pre-connect elsewhere).
+    // One retry absorbs a VPN tunnel that is still warming up.
     let mut lockdown_a = None;
     let mut connect_error = String::new();
     for attempt in 0..2 {
-        match tokio::time::timeout(Duration::from_secs(8), LockdownClient::connect(&provider_a))
-            .await
-        {
+        match tokio::time::timeout(Duration::from_secs(8), connect_to_port("ZeroStoreProbe")).await {
             Ok(Ok(client)) => {
                 lockdown_a = Some(client);
                 break;
@@ -364,15 +486,19 @@ pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingPr
     };
     probe.transport_ok = true;
 
-    // Canonical QueryType handshake first: direct-TCP lockdownd may expect
-    // it before any GetValue/StartSession (see lockdown_with_handshake).
-    let mut version: Option<String> = None;
+    // Canonical QueryType handshake first (no redundant pre-session GetValue;
+    // ProductVersion is read after TLS StartSession succeeds).
     let mut pre_session_error: Option<String> = None;
     let mut needs_reconnect = false;
     match tokio::time::timeout(Duration::from_secs(6), lockdown_a.idevice.get_type()).await {
         Ok(Ok(_)) => probe.lockdownd_ok = true,
         Ok(Err(e)) => {
-            needs_reconnect = matches!(e, idevice::IdeviceError::Socket(_));
+            if matches!(e, idevice::IdeviceError::Socket(_)) {
+                needs_reconnect = true;
+            } else {
+                // lockdownd answered with a valid plist error; framing is intact.
+                probe.lockdownd_ok = true;
+            }
             pre_session_error = Some(format!("QueryType: {}", describe_idevice_error(&e)));
         }
         Err(_) => {
@@ -381,66 +507,31 @@ pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingPr
         }
     }
 
-    if !needs_reconnect {
+    // Reconnect only when QueryType broke the socket or timed out. Do NOT
+    // resend QueryType on the fresh socket — mirror lockdown_with_handshake.
+    let mut lockdown = if needs_reconnect {
+        drop(lockdown_a);
         match tokio::time::timeout(
-            Duration::from_secs(10),
-            lockdown_a.get_value(Some("ProductVersion"), None),
+            Duration::from_secs(8),
+            connect_to_port("ZeroStoreProbeSession"),
         )
         .await
         {
-            Ok(Ok(value)) => match value.as_string() {
-                Some(s) => {
-                    probe.lockdownd_ok = true;
-                    version = Some(s.to_string());
-                }
-                None => {
-                    probe.lockdownd_ok = true;
-                    pre_session_error = Some("ProductVersion was not a string".to_string());
-                }
-            },
-            Ok(Err(e)) => {
-                needs_reconnect = matches!(e, idevice::IdeviceError::Socket(_));
-                let detail = format!("GetValue: {}", describe_idevice_error(&e));
-                pre_session_error = Some(match pre_session_error.take() {
-                    Some(prev) => format!("{prev}; {detail}"),
-                    None => detail,
-                });
-            }
-            Err(_) => {
-                needs_reconnect = true;
-                pre_session_error = Some(match pre_session_error.take() {
-                    Some(prev) => format!("{prev}; GetValue: timed out after 10s"),
-                    None => "GetValue: timed out after 10s".to_string(),
-                });
-            }
-        }
-    }
-
-    // Session attempt. Reconnect only when the pre-check left the framing
-    // unusable; otherwise reuse this connection like connect_lockdown does.
-    let mut lockdown = if needs_reconnect {
-        drop(lockdown_a);
-        let provider_b = make_provider("ZeroStoreProbeSession");
-        match tokio::time::timeout(Duration::from_secs(8), LockdownClient::connect(&provider_b))
-            .await
-        {
-            Ok(Ok(mut client)) => {
-                let _ = tokio::time::timeout(Duration::from_secs(6), client.idevice.get_type())
-                    .await;
-                client
-            }
+            Ok(Ok(client)) => client,
             Ok(Err(e)) => {
                 probe.message = format!(
-                    "{addr}:{port} answered the pre-check but the session connection failed ({}). \
-                     Toggle LocalDevVPN off/on and tap Test Pairing again.",
-                    describe_idevice_error(&e)
+                    "{addr}:{port} accepted TCP but reopening the session connection failed ({}; \
+                     {}). Toggle LocalDevVPN off/on and tap Test Pairing again.",
+                    describe_idevice_error(&e),
+                    pre_session_error.as_deref().unwrap_or("unknown error")
                 );
                 return probe;
             }
             Err(_) => {
                 probe.message = format!(
-                    "{addr}:{port} answered the pre-check but opening the session connection \
-                     timed out. Toggle LocalDevVPN off/on and tap Test Pairing again."
+                    "{addr}:{port} accepted TCP but reopening the session connection timed out ({}). \
+                     Toggle LocalDevVPN off/on and tap Test Pairing again.",
+                    pre_session_error.as_deref().unwrap_or("unknown error")
                 );
                 return probe;
             }
@@ -449,44 +540,127 @@ pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingPr
         lockdown_a
     };
 
-    match tokio::time::timeout(
-        Duration::from_secs(15),
-        lockdown.start_session(&pairing_file),
-    )
-    .await
-    {
+    // Primary StartSession via idevice; on non-TLS failure retry directly
+    // without idevice's hidden pre-session GetValue(ProductVersion).
+    let session_result =
+        tokio::time::timeout(Duration::from_secs(15), lockdown.start_session(&pairing_file)).await;
+
+    let mut primary_error: Option<String> = None;
+    let mut try_direct = false;
+    match session_result {
         Ok(Ok(_)) => {
             probe.session_ok = true;
             probe.lockdownd_ok = true;
         }
         Ok(Err(e)) => {
-            let detail = describe_idevice_error(&e);
-            probe.message = if probe.lockdownd_ok {
-                format!(
-                    "lockdownd answered its pre-check but StartSession/TLS failed ({detail}). The \
-                     pairing certificate in this file is not trusted by this iPhone — re-run \
-                     ZeroLoader → Bootstrap with the iPhone unlocked, tap Trust, then import the \
-                     fresh ZeroStore.mobiledevicepairing here."
-                )
-            } else {
-                format!(
-                    "{addr}:{port} accepted TCP but lockdownd did not complete a session \
-                     (pre-check: {}; StartSession: {detail}). Toggle LocalDevVPN off/on and tap \
-                     Test Pairing again; if it persists, re-run ZeroLoader → Bootstrap and import \
-                     the fresh record.",
-                    pre_session_error.as_deref().unwrap_or("unknown error")
-                )
-            };
-            return probe;
+            try_direct = should_retry_start_session_direct(&e);
+            primary_error = Some(describe_idevice_error(&e));
         }
         Err(_) => {
-            probe.message = format!(
-                "{addr}:{port} accepted TCP but StartSession timed out after 15s \
-                 (pre-check: {}). Toggle LocalDevVPN off/on and tap Test Pairing again.",
-                pre_session_error.as_deref().unwrap_or("unknown error")
-            );
-            return probe;
+            try_direct = true;
+            primary_error = Some("timed out after 15s".to_string());
         }
+    }
+
+    if !probe.session_ok && try_direct {
+        drop(lockdown);
+        match tokio::time::timeout(
+            Duration::from_secs(8),
+            connect_to_port("ZeroStoreProbeDirect"),
+        )
+        .await
+        {
+            Ok(Ok(mut fresh)) => {
+                match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    start_session_direct(&mut fresh, &pairing_file, "ZeroStoreProbeDirect"),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        probe.lockdownd_ok = true;
+                        probe.session_ok = true;
+                        lockdown = fresh;
+                    }
+                    Ok(Err(e)) => {
+                        if matches!(
+                            e,
+                            idevice::IdeviceError::Rustls(_)
+                                | idevice::IdeviceError::PemParseFailed(_)
+                                | idevice::IdeviceError::TlsBuilderFailed(_)
+                                | idevice::IdeviceError::UnknownErrorType(_)
+                        ) {
+                            probe.lockdownd_ok = true;
+                        }
+                        let direct_detail = describe_idevice_error(&e);
+                        let primary_detail = primary_error.as_deref().unwrap_or("unknown error");
+                        probe.message = if probe.lockdownd_ok {
+                            format!(
+                                "lockdownd answered but StartSession/TLS failed (direct: {direct_detail}; \
+                                 standard: {primary_detail}). Re-run ZeroLoader → Bootstrap with \
+                                 the iPhone unlocked, tap Trust, then import the fresh \
+                                 ZeroStore.mobiledevicepairing here."
+                            )
+                        } else {
+                            format!(
+                                "{addr}:{port} accepted TCP but lockdownd did not complete a session \
+                                 (pre-check: {}; standard: {primary_detail}; direct: {direct_detail}). \
+                                 Toggle LocalDevVPN off/on and tap Test Pairing again; if it \
+                                 persists, re-run ZeroLoader → Bootstrap and import the fresh record.",
+                                pre_session_error.as_deref().unwrap_or("none")
+                            )
+                        };
+                        return probe;
+                    }
+                    Err(_) => {
+                        probe.message = format!(
+                            "{addr}:{port} accepted TCP but StartSession timed out \
+                             (pre-check: {}; standard: {}; direct: timed out after 15s). Toggle \
+                             LocalDevVPN off/on and tap Test Pairing again.",
+                            pre_session_error.as_deref().unwrap_or("none"),
+                            primary_error.as_deref().unwrap_or("unknown error")
+                        );
+                        return probe;
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                probe.message = format!(
+                    "{addr}:{port} accepted TCP but StartSession failed ({}) and direct retry \
+                     could not connect ({}). Toggle LocalDevVPN off/on and tap Test Pairing again.",
+                    primary_error.as_deref().unwrap_or("unknown error"),
+                    describe_idevice_error(&e)
+                );
+                return probe;
+            }
+            Err(_) => {
+                probe.message = format!(
+                    "{addr}:{port} accepted TCP but StartSession failed ({}) and direct retry \
+                     connect timed out. Toggle LocalDevVPN off/on and tap Test Pairing again.",
+                    primary_error.as_deref().unwrap_or("unknown error")
+                );
+                return probe;
+            }
+        }
+    } else if !probe.session_ok {
+        let detail = primary_error.as_deref().unwrap_or("unknown error");
+        probe.message = if probe.lockdownd_ok {
+            format!(
+                "lockdownd answered but StartSession/TLS failed ({detail}). The pairing \
+                 certificate in this file is not trusted by this iPhone — re-run ZeroLoader → \
+                 Bootstrap with the iPhone unlocked, tap Trust, then import the fresh \
+                 ZeroStore.mobiledevicepairing here."
+            )
+        } else {
+            format!(
+                "{addr}:{port} accepted TCP but lockdownd did not complete a session \
+                 (pre-check: {}; StartSession: {detail}). Toggle LocalDevVPN off/on and tap Test \
+                 Pairing again; if it persists, re-run ZeroLoader → Bootstrap and import the fresh \
+                 record.",
+                pre_session_error.as_deref().unwrap_or("unknown error")
+            )
+        };
+        return probe;
     }
 
     probe.device_udid = lockdown
@@ -499,14 +673,11 @@ pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingPr
         .await
         .ok()
         .and_then(|value| value.as_string().map(str::to_string));
-    if version.is_none() {
-        version = lockdown
-            .get_value(Some("ProductVersion"), None)
-            .await
-            .ok()
-            .and_then(|value| value.as_string().map(str::to_string));
-    }
-    probe.ios_version = version;
+    probe.ios_version = lockdown
+        .get_value(Some("ProductVersion"), None)
+        .await
+        .ok()
+        .and_then(|value| value.as_string().map(str::to_string));
 
     probe.udid_matches = match (&pairing_file.udid, &probe.device_udid) {
         (Some(expected), Some(actual)) => expected.eq_ignore_ascii_case(actual),
@@ -1093,5 +1264,236 @@ mod tests {
         assert!(!probe.format_ok);
         assert!(!probe.session_ok);
         assert!(probe.message.contains(".mobiledevicepairing"));
+    }
+
+    fn make_test_pairing_file() -> PairingFile {
+        use rcgen::{CertificateParams, KeyPair};
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = CertificateParams::new(vec!["TestRoot".to_string()])
+            .unwrap()
+            .self_signed(&ca_key)
+            .unwrap();
+        let host_key = KeyPair::generate().unwrap();
+        let host_cert = CertificateParams::new(vec!["TestHost".to_string()])
+            .unwrap()
+            .self_signed(&host_key)
+            .unwrap();
+        let dev_key = KeyPair::generate().unwrap();
+        let dev_cert = CertificateParams::new(vec!["TestDevice".to_string()])
+            .unwrap()
+            .self_signed(&dev_key)
+            .unwrap();
+
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "DeviceCertificate".into(),
+            plist::Value::Data(dev_cert.pem().into_bytes()),
+        );
+        dict.insert(
+            "HostPrivateKey".into(),
+            plist::Value::Data(host_key.serialize_pem().into_bytes()),
+        );
+        dict.insert(
+            "HostCertificate".into(),
+            plist::Value::Data(host_cert.pem().into_bytes()),
+        );
+        dict.insert(
+            "RootPrivateKey".into(),
+            plist::Value::Data(ca_key.serialize_pem().into_bytes()),
+        );
+        dict.insert(
+            "RootCertificate".into(),
+            plist::Value::Data(ca_cert.pem().into_bytes()),
+        );
+        dict.insert(
+            "SystemBUID".into(),
+            plist::Value::String("00000000-0000-0000-0000-000000000001".into()),
+        );
+        dict.insert(
+            "HostID".into(),
+            plist::Value::String("00000000-0000-0000-0000-000000000002".into()),
+        );
+        dict.insert(
+            "WiFiMACAddress".into(),
+            plist::Value::String("aa:bb:cc:dd:ee:ff".into()),
+        );
+        let mut buf = Vec::new();
+        plist::Value::Dictionary(dict)
+            .to_writer_xml(&mut buf)
+            .unwrap();
+        PairingFile::from_bytes(&buf).unwrap()
+    }
+
+    async fn read_framed_plist(stream: &mut tokio::net::TcpStream) -> Option<plist::Dictionary> {
+        use tokio::io::AsyncReadExt;
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await.ok()?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.ok()?;
+        plist::from_bytes(&payload).ok()
+    }
+
+    async fn write_framed_plist(stream: &mut tokio::net::TcpStream, dict: plist::Dictionary) {
+        use tokio::io::AsyncWriteExt;
+        let mut xml = Vec::new();
+        plist::Value::Dictionary(dict)
+            .to_writer_xml(&mut xml)
+            .unwrap();
+        let len = (xml.len() as u32).to_be_bytes();
+        let _ = stream.write_all(&len).await;
+        let _ = stream.write_all(&xml).await;
+        let _ = stream.flush().await;
+    }
+
+    #[test]
+    fn describe_idevice_error_preserves_inner_causes() {
+        let plist_err = plist::from_bytes::<plist::Dictionary>(b"<broken").unwrap_err();
+        let err = idevice::IdeviceError::Plist(plist_err);
+        let desc = describe_idevice_error(&err);
+        assert!(desc.contains("plist error:"), "got: {desc}");
+        assert!(!desc.eq("io on plist"), "inner cause must not be hidden: {desc}");
+
+        let io = idevice::IdeviceError::Socket(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "peer reset",
+        ));
+        assert!(describe_idevice_error(&io).contains("peer reset"));
+    }
+
+    #[tokio::test]
+    async fn probe_falls_back_to_direct_start_session_when_pre_session_getvalue_drops() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let query_type_count = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+
+        let qt_c = query_type_count.clone();
+        let req_c = requests.clone();
+        let server = tokio::spawn(async move {
+            // Connection 1: accepts QueryType, then drops socket on GetValue(ProductVersion)
+            // (which idevice's start_session calls internally and ignores errors on!).
+            if let Ok((mut s, _)) = listener.accept().await {
+                while let Some(req) = read_framed_plist(&mut s).await {
+                    let kind = req
+                        .get("Request")
+                        .and_then(|v| v.as_string())
+                        .unwrap_or("")
+                        .to_string();
+                    req_c.lock().await.push(format!("c1:{kind}"));
+                    if kind == "QueryType" {
+                        qt_c.fetch_add(1, Ordering::SeqCst);
+                        let mut resp = plist::Dictionary::new();
+                        resp.insert("Type".into(), plist::Value::String("com.apple.mobile.lockdown".into()));
+                        write_framed_plist(&mut s, resp).await;
+                    } else if kind == "GetValue" {
+                        drop(s);
+                        break;
+                    }
+                }
+            }
+            // Connection 2: direct StartSession fallback — receives StartSession with no
+            // preceding QueryType or GetValue, returns EnableSessionSSL: true, then closes
+            // during TLS so we confirm the probe reached the TLS stage.
+            if let Ok((mut s, _)) = listener.accept().await {
+                if let Some(req) = read_framed_plist(&mut s).await {
+                    let kind = req
+                        .get("Request")
+                        .and_then(|v| v.as_string())
+                        .unwrap_or("")
+                        .to_string();
+                    req_c.lock().await.push(format!("c2:{kind}"));
+                    if kind == "StartSession" {
+                        let mut resp = plist::Dictionary::new();
+                        resp.insert("EnableSessionSSL".into(), plist::Value::Boolean(true));
+                        resp.insert("SessionID".into(), plist::Value::String("TEST-SESSION".into()));
+                        write_framed_plist(&mut s, resp).await;
+                    }
+                }
+            }
+        });
+
+        let pf = make_test_pairing_file();
+        let mut probe = PairingProbe::new();
+        probe.format_ok = true;
+        let out = probe_pairing_addr(pf, "127.0.0.1".parse().unwrap(), port, probe).await;
+        server.await.unwrap();
+
+        let seen = requests.lock().await.clone();
+        assert_eq!(query_type_count.load(Ordering::SeqCst), 1);
+        assert_eq!(seen, vec!["c1:QueryType", "c1:GetValue", "c2:StartSession"]);
+        assert!(out.transport_ok);
+        assert!(out.lockdownd_ok);
+        assert!(!out.session_ok);
+        assert!(
+            out.message.contains("StartSession/TLS failed"),
+            "expected TLS-stage diagnostic, got: {}",
+            out.message
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_resend_query_type_on_reconnect_after_socket_drop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_c = seen.clone();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: drop immediately on QueryType.
+            if let Ok((mut s, _)) = listener.accept().await {
+                if let Some(req) = read_framed_plist(&mut s).await {
+                    let kind = req
+                        .get("Request")
+                        .and_then(|v| v.as_string())
+                        .unwrap_or("")
+                        .to_string();
+                    seen_c.lock().await.push(format!("c1:{kind}"));
+                }
+                drop(s);
+            }
+            // Connection 2: must NOT start with QueryType; gets idevice start_session's
+            // GetValue(ProductVersion) then StartSession.
+            if let Ok((mut s, _)) = listener.accept().await {
+                while let Some(req) = read_framed_plist(&mut s).await {
+                    let kind = req
+                        .get("Request")
+                        .and_then(|v| v.as_string())
+                        .unwrap_or("")
+                        .to_string();
+                    seen_c.lock().await.push(format!("c2:{kind}"));
+                    if kind == "GetValue" {
+                        let mut resp = plist::Dictionary::new();
+                        resp.insert("Value".into(), plist::Value::String("26.7.1".into()));
+                        write_framed_plist(&mut s, resp).await;
+                    } else if kind == "StartSession" {
+                        let mut resp = plist::Dictionary::new();
+                        resp.insert("Error".into(), plist::Value::String("InvalidHostID".into()));
+                        write_framed_plist(&mut s, resp).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let pf = make_test_pairing_file();
+        let mut probe = PairingProbe::new();
+        probe.format_ok = true;
+        let out = probe_pairing_addr(pf, "127.0.0.1".parse().unwrap(), port, probe).await;
+        server.await.unwrap();
+
+        let recorded = seen.lock().await.clone();
+        assert_eq!(recorded, vec!["c1:QueryType", "c2:GetValue", "c2:StartSession"]);
+        assert!(out.transport_ok);
+        assert!(!out.session_ok);
+        assert!(
+            out.message.contains("device does not have pairing file"),
+            "expected InvalidHostID message, got: {}",
+            out.message
+        );
     }
 }

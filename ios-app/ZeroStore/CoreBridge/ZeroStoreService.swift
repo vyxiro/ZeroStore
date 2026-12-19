@@ -163,8 +163,14 @@ final class ZeroStoreService: ObservableObject {
         }
         _ = try? await engine.refreshRemoteConfig()
         anisetteNodes = await engine.checkAnisetteNodesHealth()
-        await refreshTunnelStatus()
-        await loadLibraryIfNeeded()
+        if loopbackMode == .external && lockdownPairingBytes != nil {
+            // Avoid a bare TCP connect+close right before probePairing;
+            // loadLibraryIfNeeded will probe lockdownd and sync loopbackStatus.
+            await loadLibraryIfNeeded()
+        } else {
+            await refreshTunnelStatus()
+            await loadLibraryIfNeeded()
+        }
     }
 
     /// Installed bundle ID of this very app (rewritten by the signer to
@@ -236,6 +242,26 @@ final class ZeroStoreService: ObservableObject {
     func loadLibraryIfNeeded(force: Bool = false) async {
         guard engine != nil, lockdownPairingBytes != nil else { return }
         if !force, let last = lastLibraryLoad, Date().timeIntervalSince(last) < 30 {
+            return
+        }
+        if loopbackMode == .external {
+            guard let probe = await runPairingProbe(showReceipt: false),
+                  probe.transportOk,
+                  probe.sessionOk,
+                  probe.udidMatches,
+                  let engine,
+                  let pairingBytes = lockdownPairingBytes
+            else {
+                return
+            }
+            lastLibraryLoad = Date()
+            if let list = try? await engine.listInstalledApps(
+                pairingBytes: pairingBytes,
+                loopbackIp: loopbackIP
+            ) {
+                installedApps = list
+                mergeSelfEntryIfNeeded()
+            }
             return
         }
         if !tunnelConnected {
@@ -579,6 +605,18 @@ final class ZeroStoreService: ObservableObject {
 
         let probe = await engine.probePairing(pairingBytes: bytes, loopbackIp: loopbackIP)
         pairingProbe = probe
+        if loopbackMode == .external {
+            tunnelConnected = probe.transportOk
+            if probe.transportOk {
+                loopbackStatus = .reachable
+                loopbackHint = nil
+            } else {
+                loopbackStatus = .unreachable(
+                    "No response from \(loopbackIP):\(LoopbackProbe.lockdowndPort)"
+                )
+                loopbackHint = "Turn on LocalDevVPN (or StosVPN) so it routes \(loopbackIP), then tap Check Connection."
+            }
+        }
         let verified = probe.sessionOk && probe.udidMatches
         if verified {
             if showReceipt {
@@ -591,13 +629,15 @@ final class ZeroStoreService: ObservableObject {
         return probe
     }
 
-    /// Probes once the loopback route is known to be up, so an import receipt
-    /// reflects the pairing record rather than a VPN that hasn't connected yet.
+    /// Probes lockdownd directly in external mode (no bare TCP connect+close
+    /// before `probePairing` that could disrupt LocalDevVPN's relay socket).
     private func probeAfterImport(showReceipt: Bool = true) async {
-        if !tunnelConnected {
-            await refreshTunnelStatus(forceProbe: true)
+        if loopbackMode == .builtIn {
+            if !tunnelConnected {
+                await refreshTunnelStatus(forceProbe: true)
+            }
+            guard tunnelConnected else { return }
         }
-        guard tunnelConnected else { return }
         await runPairingProbe(showReceipt: showReceipt)
     }
 
@@ -680,6 +720,11 @@ final class ZeroStoreService: ObservableObject {
         switch loopbackMode {
         case .external:
             guard loopbackStatus != .checking else { return }
+            if engine != nil, lockdownPairingBytes != nil {
+                loopbackStatus = .checking
+                _ = await runPairingProbe(showReceipt: false)
+                return
+            }
             loopbackStatus = .checking
             let reachable = await Self.probeLoopback(host: loopbackIP)
             tunnelConnected = reachable
@@ -820,12 +865,14 @@ final class ZeroStoreService: ObservableObject {
             signerErrorMessage = Self.lockdownPairingHint
             return
         }
-        if !tunnelConnected {
-            await refreshTunnelStatus(forceProbe: true)
-        }
-        guard tunnelConnected else {
-            signerErrorMessage = loopbackHint ?? "Loopback is offline. Turn on LocalDevVPN and retry."
-            return
+        if loopbackMode == .builtIn {
+            if !tunnelConnected {
+                await refreshTunnelStatus(forceProbe: true)
+            }
+            guard tunnelConnected else {
+                signerErrorMessage = loopbackHint ?? "Loopback is offline. Turn on LocalDevVPN and retry."
+                return
+            }
         }
         if let probe = await runPairingProbe(showReceipt: false),
            !(probe.sessionOk && probe.udidMatches)
@@ -932,16 +979,18 @@ final class ZeroStoreService: ObservableObject {
             errorMessage = Self.lockdownPairingHint
             return 0
         }
-        if !tunnelConnected {
-            await refreshTunnelStatus(forceProbe: true)
-        }
-        guard tunnelConnected else {
-            statusMessage = nil
-            errorMessage = nil
-            if loopbackHint == nil {
-                loopbackHint = "Loopback is offline. Turn on LocalDevVPN (External VPN mode) and retry."
+        if loopbackMode == .builtIn {
+            if !tunnelConnected {
+                await refreshTunnelStatus(forceProbe: true)
             }
-            return 0
+            guard tunnelConnected else {
+                statusMessage = nil
+                errorMessage = nil
+                if loopbackHint == nil {
+                    loopbackHint = "Loopback is offline. Turn on LocalDevVPN (External VPN mode) and retry."
+                }
+                return 0
+            }
         }
         if let probe = await runPairingProbe(showReceipt: false),
            !(probe.sessionOk && probe.udidMatches)
