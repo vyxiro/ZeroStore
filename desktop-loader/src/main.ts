@@ -505,6 +505,10 @@ el("btn-verify-2fa").addEventListener("click", async () => {
     setFooter("Ready • Signed In & Guided Install Active", 100);
   } catch (err) {
     const msg = String(err);
+    if (msg.includes("2FA code was accepted")) {
+      closeModal("modal-2fa");
+      tfaCodeInput.value = "";
+    }
     setInlineAlert("tfa-error", msg);
     notify(msg, true);
   } finally {

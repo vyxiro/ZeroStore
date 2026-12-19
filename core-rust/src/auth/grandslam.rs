@@ -800,11 +800,23 @@ impl GrandSlamClient {
 
         // Per Apple's post-2FA GrandSlam flow, re-run full SRP login (with cluster failover) using
         // the now-trusted session so Apple mints full-privilege `sk`/`c`/`GsIdmsToken` and unlocks
-        // `com.apple.gs.xcode.auth`.
+        // `com.apple.gs.xcode.auth`. Because the password already passed SRP `complete` to trigger
+        // 2FA, retry once after a brief delay if Apple transiently returns `-22406` immediately
+        // after `validateCode` (replication lag / stale Anisette OTP).
         let mut relogin_err: Option<ZeroStoreError> = None;
         if let Some(password) = &pending.password {
             save_user_state(self.keychain.as_ref(), &state)?;
-            match Box::pin(self.authenticate(&pending.apple_id, password)).await {
+            let mut last_attempt = Box::pin(self.authenticate(&pending.apple_id, password)).await;
+            if let Err(ZeroStoreError::AppleError { code: -22406, .. }) = &last_attempt {
+                if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
+                    eprintln!(
+                        "[gs-debug] post-2FA re-login hit -22406 despite prior SRP success; retrying once after 1500ms"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                last_attempt = Box::pin(self.authenticate(&pending.apple_id, password)).await;
+            }
+            match last_attempt {
                 Ok((res, _))
                     if res.status == AuthStatus::Authenticated
                         && res.available_apps.iter().any(|a| a == GS_APP_XCODE) =>
@@ -833,7 +845,18 @@ impl GrandSlamClient {
         {
             self.fetch_app_token_into_state(&gs_url, &mut state, &anisette, GS_APP_XCODE)
                 .await
-                .map_err(|fallback_err| relogin_err.unwrap_or(fallback_err))?;
+                .map_err(|fallback_err| match relogin_err {
+                    Some(ZeroStoreError::AppleError { code: -22406, message }) => {
+                        ZeroStoreError::AppleError {
+                            code: -22406,
+                            message: format!(
+                                "2FA code was accepted, but Apple rejected post-2FA re-login ({message}) and token exchange failed ({fallback_err}). Wait a moment and sign in again (if it repeats, click Repair Session)."
+                            ),
+                        }
+                    }
+                    Some(err) => err,
+                    None => fallback_err,
+                })?;
         } else if let Some(err) = relogin_err {
             if !state.gs_tokens.contains_key(GS_APP_XCODE) {
                 return Err(err);
