@@ -961,7 +961,8 @@ final class ZeroStoreService: ObservableObject {
             let stagedTweaks = try tweakURLs.map { try stageFileInSandbox($0) }
 
             let meta = try engine.inspectIpa(ipaPath: localIPA.path)
-            let targetBundleID = (customBundleID?.isEmpty == false ? customBundleID! : meta.bundleId)
+            var targetBundleID = (customBundleID?.isEmpty == false ? customBundleID! : meta.bundleId)
+            let targetAppName = customDisplayName?.isEmpty == false ? customDisplayName! : meta.appName
 
             progressPercent = 0.15
             progressStage = "Querying device & developer team..."
@@ -973,14 +974,32 @@ final class ZeroStoreService: ObservableObject {
 
             progressPercent = 0.28
             progressStage = "Preparing provisioning profile (reusing 365-day cert)..."
-            let bundle = try await engine.prepareSigningBundle(
-                appleId: appleID,
-                teamId: team.teamId,
-                udid: device.udid,
-                deviceName: device.deviceName,
-                bundleId: targetBundleID,
-                appName: customDisplayName?.isEmpty == false ? customDisplayName! : meta.appName
-            )
+            let bundle: ProvisioningBundle
+            do {
+                bundle = try await engine.prepareSigningBundle(
+                    appleId: appleID,
+                    teamId: team.teamId,
+                    udid: device.udid,
+                    deviceName: device.deviceName,
+                    bundleId: targetBundleID,
+                    appName: targetAppName
+                )
+            } catch let ZeroStoreError.Portal(code, message)
+                where !targetBundleID.lowercased().hasSuffix(".\(team.teamId.lowercased())")
+                && (code == 9401 || message.lowercased().contains("not available"))
+            {
+                let suffixed = "\(targetBundleID).\(team.teamId)"
+                progressStage = "Bundle ID taken — retrying as \(suffixed)..."
+                targetBundleID = suffixed
+                bundle = try await engine.prepareSigningBundle(
+                    appleId: appleID,
+                    teamId: team.teamId,
+                    udid: device.udid,
+                    deviceName: device.deviceName,
+                    bundleId: targetBundleID,
+                    appName: targetAppName
+                )
+            }
 
             let signedPath = localIPA.deletingLastPathComponent()
                 .appendingPathComponent("signed-\(UUID().uuidString).ipa")

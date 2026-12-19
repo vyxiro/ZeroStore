@@ -514,10 +514,9 @@ async fn open_remote_pairing_rsd(
     Ok((rsd, handle, paired_udid))
 }
 
-fn rsd_prop_str(rsd: &RsdHandshake, key: &str) -> Option<String> {
-    rsd.properties
-        .get(key)
-        .and_then(|v| v.as_string())
+fn rsd_prop_str(rsd: &RsdHandshake, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| rsd.properties.get(*key).and_then(|v| v.as_string()))
         .map(str::to_string)
 }
 
@@ -535,14 +534,15 @@ pub async fn query_device_details(
                 .to_string(),
         })?;
         let (rsd, _handle, paired_udid) = open_remote_pairing_rsd(pairing_bytes, addr, port).await?;
-        let udid = rsd_prop_str(&rsd, "UniqueDeviceID")
+        let udid = rsd_prop_str(&rsd, &["UniqueDeviceID"])
             .or(paired_udid)
             .unwrap_or_default();
-        let device_name = rsd_prop_str(&rsd, "DeviceName").unwrap_or_else(|| "iPhone".to_string());
+        let device_name = rsd_prop_str(&rsd, &["UserAssignedDeviceName", "DeviceName"])
+            .unwrap_or_else(|| "iPhone".to_string());
         let product_type =
-            rsd_prop_str(&rsd, "ProductType").unwrap_or_else(|| "iPhone".to_string());
-        let ios_version =
-            rsd_prop_str(&rsd, "ProductVersion").unwrap_or_else(|| "26.0".to_string());
+            rsd_prop_str(&rsd, &["ProductType"]).unwrap_or_else(|| "iPhone".to_string());
+        let ios_version = rsd_prop_str(&rsd, &["OSVersion", "ProductVersion"])
+            .unwrap_or_else(|| "26.0".to_string());
         return Ok(DeviceDetails {
             udid,
             device_name,
@@ -640,9 +640,9 @@ pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingPr
                 probe.lockdownd_ok = true;
                 probe.session_ok = true;
                 probe.udid_matches = true;
-                probe.device_udid = rsd_prop_str(&rsd, "UniqueDeviceID").or(paired_udid);
-                probe.device_name = rsd_prop_str(&rsd, "DeviceName");
-                probe.ios_version = rsd_prop_str(&rsd, "ProductVersion");
+                probe.device_udid = rsd_prop_str(&rsd, &["UniqueDeviceID"]).or(paired_udid);
+                probe.device_name = rsd_prop_str(&rsd, &["UserAssignedDeviceName", "DeviceName"]);
+                probe.ios_version = rsd_prop_str(&rsd, &["OSVersion", "ProductVersion"]);
                 probe.message = format!(
                     "RemotePairing verified: {} · iOS {} (CDTunnel + RSD ready).",
                     probe.device_name.as_deref().unwrap_or("iPhone"),
