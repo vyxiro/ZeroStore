@@ -49,45 +49,47 @@ final class ZeroStoreService: ObservableObject {
     @Published var pairingFileName: String?
 
     /// The lockdownd half of the pairing material, kept separately from a
-    /// RemotePairing (`.rppairing`) record. Importing the wireless file must
-    /// never clobber the USB record that install/refresh depend on.
+    /// RemotePairing (`.rppairing`) record so importing one never clobbers the other.
     @Published private(set) var lockdownPairingBytes: Data?
 
-    /// Direct install/refresh talks lockdownd over the loopback route, which
-    /// requires a `.mobiledevicepairing` record. A RemotePairing (`.rppairing`)
-    /// file alone cannot start a lockdownd session — using one produces a raw
-    /// "failed to parse raw pairing file" error, so gate on the format and
-    /// explain the missing half instead.
+    /// The RemotePairing (`.rppairing`) record used for CDTunnel + RSD on
+    /// iOS 17.4–26+ devices where raw TCP `lockdownd:62078` returns `os error 54`.
+    @Published private(set) var remotePairingBytes: Data?
+
+    /// Discovered `_remotepairing._tcp` port when RemotePairing is active.
+    private var activeRemotePairingPort: UInt16?
+
+    var hasAnyPairingRecord: Bool {
+        lockdownPairingBytes != nil || remotePairingBytes != nil
+    }
+
     var pairingReadyForLockdown: Bool {
-        lockdownPairingBytes != nil
+        hasAnyPairingRecord
     }
 
     /// One-line verdict for Setup. `pairingProbe` is filled by the staged check
     /// (auto after import, or via Test Pairing).
     var pairingVerdict: String {
-        guard lockdownPairingBytes != nil else {
-            return "No — import a .mobiledevicepairing"
+        guard hasAnyPairingRecord else {
+            return "No — import a pairing file"
         }
         guard let probe = pairingProbe else { return "Not tested yet" }
         return probe.sessionOk && probe.udidMatches ? "Yes" : "No — pairing rejected"
     }
 
-    /// Last staged check of the USB pairing record (loopback → lockdownd →
-    /// TLS session → UDID). Setup renders it so a failure names the broken
-    /// link instead of surfacing `device socket io failed`.
+    /// Last staged check of the pairing record (loopback → lockdownd/RemotePairing →
+    /// TLS/RSD session → UDID).
     @Published private(set) var pairingProbe: PairingProbe?
     @Published private(set) var isProbingPairing = false
 
     var canInstallDirectly: Bool {
-        guard isAuthenticated, tunnelConnected, pairingReadyForLockdown else { return false }
-        // A failed staged check means install would die at the same TLS step;
-        // fall back to download & sign so the user gets a saved IPA instead.
+        guard isAuthenticated, tunnelConnected, hasAnyPairingRecord else { return false }
         guard let probe = pairingProbe else { return true }
         return probe.sessionOk && probe.udidMatches
     }
 
     static let lockdownPairingHint =
-        "Direct install and 7-day refresh need a .mobiledevicepairing file (USB). Your .rppairing file only covers wireless pairing — run ZeroLoader → Bootstrap (it re-pairs if the iPhone no longer trusts the old record), then import ZeroStore.mobiledevicepairing in Setup."
+        "Direct install and 7-day refresh need a pairing file (.mobiledevicepairing or .rppairing). Run ZeroLoader → Bootstrap or import your pairing file in Setup."
 
     /// Serial of the cached 365-day development certificate (read-only from the
     /// engine), surfaced beside the `.p12` export button so users can verify the
@@ -163,9 +165,9 @@ final class ZeroStoreService: ObservableObject {
         }
         _ = try? await engine.refreshRemoteConfig()
         anisetteNodes = await engine.checkAnisetteNodesHealth()
-        if loopbackMode == .external && lockdownPairingBytes != nil {
+        if loopbackMode == .external && hasAnyPairingRecord {
             // Avoid a bare TCP connect+close right before probePairing;
-            // loadLibraryIfNeeded will probe lockdownd and sync loopbackStatus.
+            // loadLibraryIfNeeded will probe lockdownd/RemotePairing and sync loopbackStatus.
             await loadLibraryIfNeeded()
         } else {
             await refreshTunnelStatus()
@@ -240,7 +242,7 @@ final class ZeroStoreService: ObservableObject {
     private var lastLibraryLoad: Date?
 
     func loadLibraryIfNeeded(force: Bool = false) async {
-        guard engine != nil, lockdownPairingBytes != nil else { return }
+        guard engine != nil, hasAnyPairingRecord else { return }
         if !force, let last = lastLibraryLoad, Date().timeIntervalSince(last) < 30 {
             return
         }
@@ -250,14 +252,14 @@ final class ZeroStoreService: ObservableObject {
                   probe.sessionOk,
                   probe.udidMatches,
                   let engine,
-                  let pairingBytes = lockdownPairingBytes
+                  let conn = await activeDeviceConnection()
             else {
                 return
             }
             lastLibraryLoad = Date()
             if let list = try? await engine.listInstalledApps(
-                pairingBytes: pairingBytes,
-                loopbackIp: loopbackIP
+                pairingBytes: conn.bytes,
+                loopbackIp: conn.endpoint
             ) {
                 installedApps = list
                 mergeSelfEntryIfNeeded()
@@ -267,16 +269,17 @@ final class ZeroStoreService: ObservableObject {
         if !tunnelConnected {
             await refreshTunnelStatus(forceProbe: true)
         }
-        guard tunnelConnected, let engine, let pairingBytes = lockdownPairingBytes else { return }
+        guard tunnelConnected, let engine else { return }
         if let probe = await runPairingProbe(showReceipt: false),
            !(probe.sessionOk && probe.udidMatches)
         {
             return
         }
+        guard let conn = await activeDeviceConnection() else { return }
         lastLibraryLoad = Date()
         if let list = try? await engine.listInstalledApps(
-            pairingBytes: pairingBytes,
-            loopbackIp: loopbackIP
+            pairingBytes: conn.bytes,
+            loopbackIp: conn.endpoint
         ) {
             installedApps = list
             mergeSelfEntryIfNeeded()
@@ -530,12 +533,17 @@ final class ZeroStoreService: ObservableObject {
                     lockdownPairingBytes = mdp
                     pairingSummary = try? engine.inspectPairingFile(pairingBytes: mdp)
                     pairingFileName = "zerostore.mobiledevicepairing"
-                } else if let rp = summary.rppairingBytes {
-                    try? keychain.setBytes(key: "zerostore.pairing_file", value: rp)
-                    UserDefaults.standard.set("zerostore.rppairing", forKey: "zerostore.pairing_filename")
-                    pairingBytes = rp
-                    pairingSummary = try? engine.inspectPairingFile(pairingBytes: rp)
-                    pairingFileName = "zerostore.rppairing"
+                }
+                if let rp = summary.rppairingBytes {
+                    try? keychain.setBytes(key: "zerostore.pairing_file.remote", value: rp)
+                    remotePairingBytes = rp
+                    if lockdownPairingBytes == nil {
+                        try? keychain.setBytes(key: "zerostore.pairing_file", value: rp)
+                        UserDefaults.standard.set("zerostore.rppairing", forKey: "zerostore.pairing_filename")
+                        pairingBytes = rp
+                        pairingSummary = try? engine.inspectPairingFile(pairingBytes: rp)
+                        pairingFileName = "zerostore.rppairing"
+                    }
                 }
                 statusMessage = "Imported ZeroLoader session bundle for \(summary.appleId)"
             }
@@ -545,8 +553,7 @@ final class ZeroStoreService: ObservableObject {
             let ext = url.pathExtension.lowercased()
             return ext == "mobiledevicepairing" || ext == "rppairing" || ext == "plist"
         }
-        // Prefer the lockdownd record: a `.rppairing` file can only take the
-        // "current pairing" slot and must never hide the USB record from Setup.
+        // Import both formats independently so RemotePairing can back up lockdownd on iOS 17.4–26+.
         let ordered = candidates.sorted { lhs, rhs in
             let lhsIsRemote = lhs.pathExtension.lowercased() == "rppairing"
             let rhsIsRemote = rhs.pathExtension.lowercased() == "rppairing"
@@ -554,16 +561,11 @@ final class ZeroStoreService: ObservableObject {
         }
 
         for url in ordered {
-            if url.pathExtension.lowercased() == "rppairing", lockdownPairingBytes != nil {
-                continue
-            }
-            if (try? importPairingFile(url: url)) != nil {
-                break
-            }
+            _ = try? importPairingFile(url: url, triggerProbe: false)
         }
     }
 
-    func importPairingFile(url: URL) throws {
+    func importPairingFile(url: URL, triggerProbe: Bool = true) throws {
         guard let engine else { return }
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -576,26 +578,46 @@ final class ZeroStoreService: ObservableObject {
         if summary.format == .mobileDevicePairing {
             lockdownPairingBytes = data
             try? keychain.setBytes(key: "zerostore.pairing_file.mobile", value: data)
+        } else {
+            remotePairingBytes = data
+            activeRemotePairingPort = nil
+            try? keychain.setBytes(key: "zerostore.pairing_file.remote", value: data)
         }
 
         pairingBytes = data
         pairingSummary = summary
         pairingFileName = url.lastPathComponent
-        if summary.format == .remotePairing {
-            statusMessage = "Imported \(url.lastPathComponent) — RemotePairing only. Add the USB .mobiledevicepairing file to install/refresh."
-        } else {
-            statusMessage = "Imported \(url.lastPathComponent)"
+        statusMessage = summary.format == .remotePairing
+            ? "Imported \(url.lastPathComponent) (RemotePairing + RSD ready)"
+            : "Imported \(url.lastPathComponent)"
+        errorMessage = nil
+        if triggerProbe {
             Task { await self.probeAfterImport() }
         }
-        errorMessage = nil
     }
 
-    /// Stage-by-stage check of the USB pairing record. This is the same chain
-    /// install/refresh use, so a failure here is the failure those actions would
-    /// hit — reported by stage instead of as a raw socket error.
+    private func activeDeviceConnection() async -> (bytes: Data, endpoint: String)? {
+        if let port = activeRemotePairingPort, let rp = remotePairingBytes {
+            return (rp, "\(loopbackIP):\(port)")
+        }
+        if let mdp = lockdownPairingBytes {
+            return (mdp, loopbackIP)
+        }
+        if let rp = remotePairingBytes,
+           let port = await RemotePairingDiscovery.discoverPort()
+        {
+            activeRemotePairingPort = port
+            return (rp, "\(loopbackIP):\(port)")
+        }
+        return nil
+    }
+
+    /// Stage-by-stage check of the pairing record. Tries RemotePairing + RSD
+    /// automatically when `.rppairing` is present and legacy `lockdownd:62078`
+    /// resets (`os error 54`) on iOS 17.4–26+.
     @discardableResult
     func runPairingProbe(showReceipt: Bool = true) async -> PairingProbe? {
-        guard let engine, let bytes = lockdownPairingBytes else {
+        guard let engine, hasAnyPairingRecord else {
             pairingProbe = nil
             if showReceipt { errorMessage = Self.lockdownPairingHint }
             return nil
@@ -603,7 +625,37 @@ final class ZeroStoreService: ObservableObject {
         isProbingPairing = true
         defer { isProbingPairing = false }
 
-        let probe = await engine.probePairing(pairingBytes: bytes, loopbackIp: loopbackIP)
+        var chosenProbe: PairingProbe?
+
+        if let mdp = lockdownPairingBytes {
+            let lockdownProbe = await engine.probePairing(pairingBytes: mdp, loopbackIp: loopbackIP)
+            chosenProbe = lockdownProbe
+            if lockdownProbe.sessionOk && lockdownProbe.udidMatches {
+                activeRemotePairingPort = nil
+            }
+        }
+
+        // If lockdownd was unavailable or failed (e.g. os error 54 on iOS 26.7.1)
+        // and we have a RemotePairing record, try CDTunnel + RSD automatically.
+        let lockdownVerified = (chosenProbe?.sessionOk == true && chosenProbe?.udidMatches == true)
+        if !lockdownVerified, let rp = remotePairingBytes {
+            if let port = await RemotePairingDiscovery.discoverPort() {
+                let rpProbe = await engine.probePairing(
+                    pairingBytes: rp,
+                    loopbackIp: "\(loopbackIP):\(port)"
+                )
+                if rpProbe.sessionOk && rpProbe.udidMatches {
+                    activeRemotePairingPort = port
+                    chosenProbe = rpProbe
+                } else if chosenProbe == nil {
+                    chosenProbe = rpProbe
+                }
+            } else if chosenProbe == nil {
+                chosenProbe = await engine.probePairing(pairingBytes: rp, loopbackIp: loopbackIP)
+            }
+        }
+
+        guard let probe = chosenProbe else { return nil }
         pairingProbe = probe
         if loopbackMode == .external {
             tunnelConnected = probe.transportOk
@@ -645,7 +697,7 @@ final class ZeroStoreService: ObservableObject {
     /// "Not tested yet". Re-probing is explicit (Test Pairing) to avoid hitting
     /// the device on every tab switch.
     func probePairingIfUntested() async {
-        guard lockdownPairingBytes != nil, pairingProbe == nil, !isProbingPairing else {
+        guard hasAnyPairingRecord, pairingProbe == nil, !isProbingPairing else {
             return
         }
         await probeAfterImport(showReceipt: false)
@@ -666,12 +718,16 @@ final class ZeroStoreService: ObservableObject {
             )
             let summary = try engine.inspectPairingFile(pairingBytes: rpBytes)
             try keychain.setBytes(key: "zerostore.pairing_file", value: rpBytes)
+            try? keychain.setBytes(key: "zerostore.pairing_file.remote", value: rpBytes)
             UserDefaults.standard.set("ios27-wireless.rppairing", forKey: "zerostore.pairing_filename")
 
+            remotePairingBytes = rpBytes
+            activeRemotePairingPort = port
             pairingBytes = rpBytes
             pairingSummary = summary
             pairingFileName = "ios27-wireless.rppairing"
-            statusMessage = "Wireless pairing complete!"
+            statusMessage = "Wireless pairing complete! RemotePairing + RSD ready."
+            Task { await self.probeAfterImport() }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -680,12 +736,15 @@ final class ZeroStoreService: ObservableObject {
     private func loadPersistedPairingFile() {
         guard let engine else { return }
 
-        // Restore the lockdownd record independently; a wireless pairing
-        // import may have replaced the "current" file since it was stored.
         if let mobile = try? keychain.getBytes(key: "zerostore.pairing_file.mobile"),
            (try? engine.inspectPairingFile(pairingBytes: mobile))?.format == .mobileDevicePairing
         {
             lockdownPairingBytes = mobile
+        }
+        if let remote = try? keychain.getBytes(key: "zerostore.pairing_file.remote"),
+           (try? engine.inspectPairingFile(pairingBytes: remote))?.format == .remotePairing
+        {
+            remotePairingBytes = remote
         }
 
         guard let data = try? keychain.getBytes(key: "zerostore.pairing_file"),
@@ -696,11 +755,12 @@ final class ZeroStoreService: ObservableObject {
         self.pairingFileName = UserDefaults.standard.string(forKey: "zerostore.pairing_filename")
             ?? "pairing.mobiledevicepairing"
 
-        // Migrate installs from before the split: a mobile record in the old
-        // single slot becomes the lockdownd record too.
         if summary.format == .mobileDevicePairing, lockdownPairingBytes == nil {
             lockdownPairingBytes = data
             try? keychain.setBytes(key: "zerostore.pairing_file.mobile", value: data)
+        } else if summary.format == .remotePairing, remotePairingBytes == nil {
+            remotePairingBytes = data
+            try? keychain.setBytes(key: "zerostore.pairing_file.remote", value: data)
         }
     }
 
@@ -720,7 +780,7 @@ final class ZeroStoreService: ObservableObject {
         switch loopbackMode {
         case .external:
             guard loopbackStatus != .checking else { return }
-            if engine != nil, lockdownPairingBytes != nil {
+            if engine != nil, hasAnyPairingRecord {
                 loopbackStatus = .checking
                 _ = await runPairingProbe(showReceipt: false)
                 return
@@ -823,7 +883,7 @@ final class ZeroStoreService: ObservableObject {
     }
 
     func refreshInstalledAppsList() async {
-        guard let engine, let pairingBytes = lockdownPairingBytes else {
+        guard let engine, hasAnyPairingRecord else {
             errorMessage = Self.lockdownPairingHint
             return
         }
@@ -833,14 +893,18 @@ final class ZeroStoreService: ObservableObject {
             errorMessage = probe.message
             return
         }
+        guard let conn = await activeDeviceConnection() else {
+            errorMessage = "Could not discover _remotepairing._tcp service port."
+            return
+        }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
 
         do {
             installedApps = try await engine.listInstalledApps(
-                pairingBytes: pairingBytes,
-                loopbackIp: loopbackIP
+                pairingBytes: conn.bytes,
+                loopbackIp: conn.endpoint
             )
             mergeSelfEntryIfNeeded()
             lastLibraryLoad = Date()
@@ -861,7 +925,7 @@ final class ZeroStoreService: ObservableObject {
             signerErrorMessage = "Sign in with your Apple ID in Account first."
             return
         }
-        guard let pairingBytes = lockdownPairingBytes else {
+        guard hasAnyPairingRecord else {
             signerErrorMessage = Self.lockdownPairingHint
             return
         }
@@ -881,6 +945,10 @@ final class ZeroStoreService: ObservableObject {
             signerErrorMessage = probe.message
             return
         }
+        guard let conn = await activeDeviceConnection() else {
+            signerErrorMessage = "Could not discover _remotepairing._tcp service port."
+            return
+        }
 
         isBusy = true
         errorMessage = nil
@@ -897,7 +965,7 @@ final class ZeroStoreService: ObservableObject {
 
             progressPercent = 0.15
             progressStage = "Querying device & developer team..."
-            let device = try await engine.queryDevice(pairingBytes: pairingBytes, loopbackIp: loopbackIP)
+            let device = try await engine.queryDevice(pairingBytes: conn.bytes, loopbackIp: conn.endpoint)
             let teams = try await engine.listTeams(appleId: appleID)
             guard let team = resolveTeam(from: teams) else {
                 throw ZeroStoreError.Portal(code: -1, message: "No Apple Developer team found for account")
@@ -949,8 +1017,8 @@ final class ZeroStoreService: ObservableObject {
                 }
             }
             try await engine.installIpa(
-                pairingBytes: pairingBytes,
-                loopbackIp: loopbackIP,
+                pairingBytes: conn.bytes,
+                loopbackIp: conn.endpoint,
                 ipaPath: signedPath.path,
                 callback: cb
             )
@@ -975,7 +1043,7 @@ final class ZeroStoreService: ObservableObject {
             errorMessage = "Sign in with your Apple ID in Account before refreshing."
             return 0
         }
-        guard let pairingBytes = lockdownPairingBytes else {
+        guard hasAnyPairingRecord else {
             errorMessage = Self.lockdownPairingHint
             return 0
         }
@@ -996,6 +1064,10 @@ final class ZeroStoreService: ObservableObject {
            !(probe.sessionOk && probe.udidMatches)
         {
             errorMessage = probe.message
+            return 0
+        }
+        guard let conn = await activeDeviceConnection() else {
+            errorMessage = "Could not discover _remotepairing._tcp service port."
             return 0
         }
 
@@ -1040,7 +1112,7 @@ final class ZeroStoreService: ObservableObject {
             progressPercent = Double(index) / Double(totalCount)
             do {
                 let meta = try engine.inspectIpa(ipaPath: ipa.path)
-                let device = try await engine.queryDevice(pairingBytes: pairingBytes, loopbackIp: loopbackIP)
+                let device = try await engine.queryDevice(pairingBytes: conn.bytes, loopbackIp: conn.endpoint)
                 let teams = try await engine.listTeams(appleId: appleID)
                 guard let team = resolveTeam(from: teams) else {
                     throw ZeroStoreError.Portal(code: -1, message: "No Apple Developer team found for account")
@@ -1075,8 +1147,8 @@ final class ZeroStoreService: ObservableObject {
                     targetBundleID: meta.bundleId
                 )
                 try await engine.installIpa(
-                    pairingBytes: pairingBytes,
-                    loopbackIp: loopbackIP,
+                    pairingBytes: conn.bytes,
+                    loopbackIp: conn.endpoint,
                     ipaPath: outURL.path,
                     callback: nil
                 )

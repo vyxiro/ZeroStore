@@ -15,7 +15,13 @@ use idevice::lockdown::LockdownClient;
 use idevice::misagent::MisagentClient;
 use idevice::pairing_file::PairingFile;
 use idevice::provider::{IdeviceProvider, TcpProvider};
-use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocket};
+use idevice::remote_pairing::{
+    connect_tls_psk_tunnel_native, RemotePairingClient, RemotePairingLockdownService,
+    RpPairingFile, RpPairingSocket,
+};
+use idevice::rsd::RsdHandshake;
+use idevice::tcp::adapter::Adapter;
+use idevice::tcp::handle::AdapterHandle;
 use idevice::usbmuxd::{Connection as UsbmuxConnection, UsbmuxdAddr, UsbmuxdConnection};
 use idevice::IdeviceService;
 use serde::{Deserialize, Serialize};
@@ -347,11 +353,204 @@ async fn connect_lockdown(provider: &TcpProvider) -> Result<LockdownClient> {
     Ok(lockdown)
 }
 
+/// Parses `"host"` or `"host:port"` (for RemotePairing `_remotepairing._tcp`).
+fn parse_loopback_endpoint(loopback_ip: &str) -> Result<(IpAddr, Option<u16>)> {
+    let trimmed = loopback_ip.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return Ok((sock.ip(), Some(sock.port())));
+    }
+    if let Ok(addr) = trimmed.parse::<IpAddr>() {
+        return Ok((addr, None));
+    }
+    Err(ZeroStoreError::InvalidInput {
+        message: format!(
+            "Invalid loopback endpoint '{loopback_ip}' (expected IP like 10.7.0.1 or IP:port)"
+        ),
+    })
+}
+
+/// Opens a RemotePairing → TLS-PSK CDTunnel → jktcp → RSD session over the
+/// local loopback route (bypasses legacy `lockdownd:62078`, which iOS 17.4–26+
+/// can reset with `os error 54`).
+async fn open_remote_pairing_rsd(
+    pairing_bytes: &[u8],
+    addr: IpAddr,
+    port: u16,
+) -> Result<(RsdHandshake, AdapterHandle, Option<String>)> {
+    let mut rp_file = RpPairingFile::from_bytes(pairing_bytes).map_err(|e| {
+        ZeroStoreError::Pairing {
+            message: format!("Failed parsing .rppairing: {}", describe_idevice_error(&e)),
+        }
+    })?;
+    let socket_addr = std::net::SocketAddr::new(addr, port);
+    let stream = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio::net::TcpStream::connect(socket_addr),
+    )
+    .await
+    .map_err(|_| ZeroStoreError::DeviceInstall {
+        message: format!("Timed out connecting to RemotePairing at {socket_addr}"),
+    })?
+    .map_err(|e| ZeroStoreError::DeviceInstall {
+        message: format!("TCP connect to RemotePairing {socket_addr} failed: {e}"),
+    })?;
+
+    let mut rp_client = RemotePairingClient::new(RpPairingSocket::new(stream), "ZeroStore");
+    tokio::time::timeout(Duration::from_secs(12), rp_client.attempt_pair_verify())
+        .await
+        .map_err(|_| ZeroStoreError::Pairing {
+            message: "RemotePairing pair-verify timed out".to_string(),
+        })?
+        .map_err(|e| ZeroStoreError::Pairing {
+            message: format!(
+                "RemotePairing pair-verify failed: {}",
+                describe_idevice_error(&e)
+            ),
+        })?;
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        rp_client.validate_pairing(&mut rp_file),
+    )
+    .await
+    .map_err(|_| ZeroStoreError::Pairing {
+        message: "RemotePairing validate_pairing timed out".to_string(),
+    })?
+    .map_err(|e| ZeroStoreError::Pairing {
+        message: format!(
+            "RemotePairing record rejected: {}",
+            describe_idevice_error(&e)
+        ),
+    })?;
+
+    let paired_udid = rp_client
+        .paired_peer_device()
+        .ok()
+        .map(|d| d.remotepairing_udid.clone());
+
+    let tunnel_port = tokio::time::timeout(Duration::from_secs(10), rp_client.create_tcp_listener())
+        .await
+        .map_err(|_| ZeroStoreError::DeviceInstall {
+            message: "RemotePairing createListener timed out".to_string(),
+        })?
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!(
+                "RemotePairing createListener failed: {}",
+                describe_idevice_error(&e)
+            ),
+        })?;
+
+    let tunnel_addr = std::net::SocketAddr::new(addr, tunnel_port);
+    let tunnel_stream = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio::net::TcpStream::connect(tunnel_addr),
+    )
+    .await
+    .map_err(|_| ZeroStoreError::DeviceInstall {
+        message: format!("Timed out connecting to CDTunnel at {tunnel_addr}"),
+    })?
+    .map_err(|e| ZeroStoreError::DeviceInstall {
+        message: format!("TCP connect to CDTunnel {tunnel_addr} failed: {e}"),
+    })?;
+
+    let cd_tunnel = tokio::time::timeout(
+        Duration::from_secs(12),
+        connect_tls_psk_tunnel_native(tunnel_stream, rp_client.encryption_key()),
+    )
+    .await
+    .map_err(|_| ZeroStoreError::DeviceInstall {
+        message: "CDTunnel TLS-PSK handshake timed out".to_string(),
+    })?
+    .map_err(|e| ZeroStoreError::DeviceInstall {
+        message: format!(
+            "CDTunnel TLS-PSK handshake failed: {}",
+            describe_idevice_error(&e)
+        ),
+    })?;
+
+    let our_ip: IpAddr = cd_tunnel
+        .info
+        .client_address
+        .parse()
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!(
+                "Invalid CDTunnel client address '{}': {e}",
+                cd_tunnel.info.client_address
+            ),
+        })?;
+    let their_ip: IpAddr = cd_tunnel
+        .info
+        .server_address
+        .parse()
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!(
+                "Invalid CDTunnel server address '{}': {e}",
+                cd_tunnel.info.server_address
+            ),
+        })?;
+    let rsd_port = cd_tunnel.info.server_rsd_port;
+    let mtu = cd_tunnel.info.mtu as usize;
+    let mut adapter = Adapter::new(Box::new(cd_tunnel.into_inner()), our_ip, their_ip);
+    adapter.set_mss(mtu.saturating_sub(60));
+    let mut handle = adapter.to_async_handle();
+
+    let rsd_stream = tokio::time::timeout(Duration::from_secs(10), handle.connect(rsd_port))
+        .await
+        .map_err(|_| ZeroStoreError::DeviceInstall {
+            message: format!("RSD connect (port {rsd_port}) timed out"),
+        })?
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!("RSD connect (port {rsd_port}) failed: {e}"),
+        })?;
+
+    let rsd = tokio::time::timeout(Duration::from_secs(12), RsdHandshake::new(rsd_stream))
+        .await
+        .map_err(|_| ZeroStoreError::DeviceInstall {
+            message: "RSD handshake timed out".to_string(),
+        })?
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!("RSD handshake failed: {}", describe_idevice_error(&e)),
+        })?;
+
+    Ok((rsd, handle, paired_udid))
+}
+
+fn rsd_prop_str(rsd: &RsdHandshake, key: &str) -> Option<String> {
+    rsd.properties
+        .get(key)
+        .and_then(|v| v.as_string())
+        .map(str::to_string)
+}
+
 /// Queries device identity & OS version over the local loopback VPN (`10.7.0.1` / `127.0.0.1`).
+/// Supports both `.mobiledevicepairing` (`lockdownd:62078`) and `.rppairing`
+/// (`RemotePairing` + `CDTunnel` + `RSD` when passed as `"host:port"`).
 pub async fn query_device_details(
     pairing_bytes: &[u8],
     loopback_ip: &str,
 ) -> Result<DeviceDetails> {
+    if RpPairingFile::from_bytes(pairing_bytes).is_ok() {
+        let (addr, port_opt) = parse_loopback_endpoint(loopback_ip)?;
+        let port = port_opt.ok_or_else(|| ZeroStoreError::Pairing {
+            message: "RemotePairing requires a discovered _remotepairing._tcp port (host:port)."
+                .to_string(),
+        })?;
+        let (rsd, _handle, paired_udid) = open_remote_pairing_rsd(pairing_bytes, addr, port).await?;
+        let udid = rsd_prop_str(&rsd, "UniqueDeviceID")
+            .or(paired_udid)
+            .unwrap_or_default();
+        let device_name = rsd_prop_str(&rsd, "DeviceName").unwrap_or_else(|| "iPhone".to_string());
+        let product_type =
+            rsd_prop_str(&rsd, "ProductType").unwrap_or_else(|| "iPhone".to_string());
+        let ios_version =
+            rsd_prop_str(&rsd, "ProductVersion").unwrap_or_else(|| "26.0".to_string());
+        return Ok(DeviceDetails {
+            udid,
+            device_name,
+            product_type,
+            ios_version,
+        });
+    }
+
     let provider = build_tcp_provider(pairing_bytes, loopback_ip)?;
     let mut lockdown = connect_lockdown(&provider).await?;
 
@@ -419,13 +618,59 @@ fn describe_idevice_error(e: &idevice::IdeviceError) -> String {
 pub async fn probe_pairing(pairing_bytes: &[u8], loopback_ip: &str) -> PairingProbe {
     let mut probe = PairingProbe::new();
 
+    if RpPairingFile::from_bytes(pairing_bytes).is_ok() {
+        probe.format_ok = true;
+        let (addr, port_opt) = match parse_loopback_endpoint(loopback_ip) {
+            Ok(ep) => ep,
+            Err(e) => {
+                probe.message = e.to_string();
+                return probe;
+            }
+        };
+        let Some(port) = port_opt else {
+            probe.message = "RemotePairing (.rppairing) needs the live _remotepairing._tcp port \
+                             (Open Setup with LocalDevVPN connected to auto-discover it, or enter \
+                             host:port)."
+                .to_string();
+            return probe;
+        };
+        match open_remote_pairing_rsd(pairing_bytes, addr, port).await {
+            Ok((rsd, _handle, paired_udid)) => {
+                probe.transport_ok = true;
+                probe.lockdownd_ok = true;
+                probe.session_ok = true;
+                probe.udid_matches = true;
+                probe.device_udid = rsd_prop_str(&rsd, "UniqueDeviceID").or(paired_udid);
+                probe.device_name = rsd_prop_str(&rsd, "DeviceName");
+                probe.ios_version = rsd_prop_str(&rsd, "ProductVersion");
+                probe.message = format!(
+                    "RemotePairing verified: {} · iOS {} (CDTunnel + RSD ready).",
+                    probe.device_name.as_deref().unwrap_or("iPhone"),
+                    probe.ios_version.as_deref().unwrap_or("?")
+                );
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if !msg.contains("TCP connect")
+                    && !msg.contains("Timed out connecting to RemotePairing")
+                {
+                    probe.transport_ok = true;
+                }
+                if msg.contains("CDTunnel") || msg.contains("RSD") {
+                    probe.lockdownd_ok = true;
+                }
+                probe.message = format!("RemotePairing ({addr}:{port}) failed: {msg}");
+            }
+        }
+        return probe;
+    }
+
     let pairing_file = match PairingFile::from_bytes(pairing_bytes) {
         Ok(pf) => pf,
         Err(_) => {
-            probe.message = "This is not a .mobiledevicepairing record. .rppairing only covers \
-                             wireless debugging — install and 7-day refresh need the USB record \
-                             that ZeroLoader exports (Export Pairing → ZeroStore.mobiledevicepairing)."
-                .to_string();
+            probe.message =
+                "Unrecognized pairing file (expected .mobiledevicepairing or .rppairing)."
+                    .to_string();
             return probe;
         }
     };
@@ -723,32 +968,69 @@ pub async fn list_installed_apps_with_expiry(
     pairing_bytes: &[u8],
     loopback_ip: &str,
 ) -> Result<Vec<InstalledAppInfo>> {
-    let provider = build_tcp_provider(pairing_bytes, loopback_ip)?;
-
-    let mut inst_client = connect_service_with_handshake::<InstallationProxyClient>(&provider)
-        .await
-        .map_err(|e| ZeroStoreError::DeviceInstall {
-            message: format!("Failed connecting to installation_proxy: {e}"),
+    let (user_apps, profile_expiry_by_bundle) = if RpPairingFile::from_bytes(pairing_bytes).is_ok()
+    {
+        let (addr, port_opt) = parse_loopback_endpoint(loopback_ip)?;
+        let port = port_opt.ok_or_else(|| ZeroStoreError::Pairing {
+            message: "RemotePairing requires a discovered _remotepairing._tcp port (host:port)."
+                .to_string(),
         })?;
-
-    let user_apps = inst_client
-        .get_apps(Some("User"), None)
-        .await
-        .map_err(|e| ZeroStoreError::DeviceInstall {
-            message: format!("Failed querying installed apps: {e}"),
-        })?;
-
-    // Map AppID prefix / bundle ID suffix -> (UUID, ExpirationEpoch) via misagent
-    let mut profile_expiry_by_bundle: BTreeMap<String, (String, i64)> = BTreeMap::new();
-    if let Ok(mut misagent) = connect_service_with_handshake::<MisagentClient>(&provider).await {
-        if let Ok(profiles) = misagent.copy_all().await {
-            for raw_profile in profiles {
-                if let Some((app_id, uuid, exp)) = parse_profile_summary(&raw_profile) {
-                    profile_expiry_by_bundle.insert(app_id, (uuid, exp));
+        let (mut rsd, mut handle, _) = open_remote_pairing_rsd(pairing_bytes, addr, port).await?;
+        let mut inst_client = rsd
+            .connect::<InstallationProxyClient>(&mut handle)
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!(
+                    "Failed connecting to RSD installation_proxy: {}",
+                    describe_idevice_error(&e)
+                ),
+            })?;
+        let apps = inst_client
+            .get_apps(Some("User"), None)
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!("Failed querying installed apps: {e}"),
+            })?;
+        let mut profiles_map: BTreeMap<String, (String, i64)> = BTreeMap::new();
+        if let Ok(mut misagent) = rsd.connect::<MisagentClient>(&mut handle).await {
+            if let Ok(profiles) = misagent.copy_all().await {
+                for raw_profile in profiles {
+                    if let Some((app_id, uuid, exp)) = parse_profile_summary(&raw_profile) {
+                        profiles_map.insert(app_id, (uuid, exp));
+                    }
                 }
             }
         }
-    }
+        (apps, profiles_map)
+    } else {
+        let provider = build_tcp_provider(pairing_bytes, loopback_ip)?;
+
+        let mut inst_client = connect_service_with_handshake::<InstallationProxyClient>(&provider)
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!("Failed connecting to installation_proxy: {e}"),
+            })?;
+
+        let apps = inst_client
+            .get_apps(Some("User"), None)
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!("Failed querying installed apps: {e}"),
+            })?;
+
+        // Map AppID prefix / bundle ID suffix -> (UUID, ExpirationEpoch) via misagent
+        let mut profiles_map: BTreeMap<String, (String, i64)> = BTreeMap::new();
+        if let Ok(mut misagent) = connect_service_with_handshake::<MisagentClient>(&provider).await {
+            if let Ok(profiles) = misagent.copy_all().await {
+                for raw_profile in profiles {
+                    if let Some((app_id, uuid, exp)) = parse_profile_summary(&raw_profile) {
+                        profiles_map.insert(app_id, (uuid, exp));
+                    }
+                }
+            }
+        }
+        (apps, profiles_map)
+    };
 
     let now = Utc::now().timestamp();
     let mut results = Vec::new();
@@ -802,6 +1084,88 @@ pub async fn install_ipa_over_loopback(
     ipa_path: &Path,
     callback: Option<Arc<dyn InstallProgressCallback>>,
 ) -> Result<()> {
+    if RpPairingFile::from_bytes(pairing_bytes).is_ok() {
+        if !ipa_path.is_file() {
+            return Err(ZeroStoreError::InvalidInput {
+                message: format!("Signed IPA not found: {}", ipa_path.display()),
+            });
+        }
+        let (addr, port_opt) = parse_loopback_endpoint(loopback_ip)?;
+        let port = port_opt.ok_or_else(|| ZeroStoreError::Pairing {
+            message: "RemotePairing requires a discovered _remotepairing._tcp port (host:port)."
+                .to_string(),
+        })?;
+        if let Some(cb) = &callback {
+            cb.on_progress(5, "Opening RemotePairing RSD tunnel".to_string());
+        }
+        let (mut rsd, mut handle, _) = open_remote_pairing_rsd(pairing_bytes, addr, port).await?;
+        let mut afc = rsd
+            .connect::<AfcClient>(&mut handle)
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!("RSD AFC connect failed: {}", describe_idevice_error(&e)),
+            })?;
+        let _ = afc.mk_dir("PublicStaging").await;
+        let staging_name = format!(
+            "PublicStaging/{}",
+            ipa_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ZeroStore.ipa")
+        );
+        if let Some(cb) = &callback {
+            cb.on_progress(15, "Uploading signed IPA via AFC".to_string());
+        }
+        let ipa_bytes = tokio::fs::read(ipa_path).await?;
+        let mut fd = afc
+            .open(&staging_name, AfcFopenMode::WrOnly)
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!("AFC open failed for {staging_name}: {e}"),
+            })?;
+        fd.write_all(&ipa_bytes)
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!("AFC write failed: {e}"),
+            })?;
+        fd.close()
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!("AFC close failed: {e}"),
+            })?;
+        if let Some(cb) = &callback {
+            cb.on_progress(45, "Installing via RSD installation_proxy".to_string());
+        }
+        let mut inst = rsd
+            .connect::<InstallationProxyClient>(&mut handle)
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!(
+                    "RSD InstallationProxy connect failed: {}",
+                    describe_idevice_error(&e)
+                ),
+            })?;
+        inst.install_with_callback(
+            staging_name,
+            None,
+            |(percent, cb_opt)| async move {
+                if let Some(cb) = cb_opt {
+                    let scaled = 45 + ((percent.min(100) * 55) / 100) as u32;
+                    cb.on_progress(scaled, format!("Installing app ({percent}%)"));
+                }
+            },
+            callback.clone(),
+        )
+        .await
+        .map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!("installd failed: {e}"),
+        })?;
+        if let Some(cb) = &callback {
+            cb.on_progress(100, "Installed successfully".to_string());
+        }
+        return Ok(());
+    }
+
     let provider = build_tcp_provider(pairing_bytes, loopback_ip)?;
     upload_and_install_with_provider(&provider, ipa_path, callback).await
 }
@@ -1052,6 +1416,56 @@ pub async fn ensure_usb_pairing_bundle(udid: &str) -> Result<Vec<u8>> {
         })
 }
 
+/// Creates a RemotePairing (`.rppairing`) record over USB via
+/// `com.apple.dt.remotepairingdeviced.lockdown`. Required on iOS 17.4–26+
+/// devices where raw TCP `lockdownd:62078` resets connections (`os error 54`).
+pub async fn ensure_usb_remote_pairing_bundle(udid: &str) -> Result<Vec<u8>> {
+    let mut conn = UsbmuxdConnection::default()
+        .await
+        .map_err(|e| ZeroStoreError::Pairing {
+            message: usbmuxd_recovery_guidance(&e.to_string()),
+        })?;
+    let dev = conn
+        .get_device(udid)
+        .await
+        .map_err(|e| ZeroStoreError::Pairing {
+            message: format!("Device '{udid}' not found on usbmuxd: {e}"),
+        })?;
+    let provider = dev.to_provider(UsbmuxdAddr::default(), "ZeroLoader");
+    let service = RemotePairingLockdownService::connect(&provider)
+        .await
+        .map_err(|e| ZeroStoreError::Pairing {
+            message: format!(
+                "Failed connecting to remotepairingdeviced over USB: {}",
+                describe_idevice_error(&e)
+            ),
+        })?;
+    let mut rp_client = service
+        .into_client("ZeroLoader")
+        .map_err(|e| ZeroStoreError::Pairing {
+            message: format!(
+                "Failed initializing RemotePairing client: {}",
+                describe_idevice_error(&e)
+            ),
+        })?;
+    let mut rp_file = RpPairingFile::generate("ZeroLoader");
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        rp_client.connect(&mut rp_file, || async { "000000".to_string() }),
+    )
+    .await
+    .map_err(|_| ZeroStoreError::Pairing {
+        message: "Timed out waiting for iPhone Trust confirmation for RemotePairing".to_string(),
+    })?
+    .map_err(|e| ZeroStoreError::Pairing {
+        message: format!(
+            "USB RemotePairing failed: {}",
+            describe_idevice_error(&e)
+        ),
+    })?;
+    Ok(rp_file.to_bytes())
+}
+
 /// True when the device accepts this pairing record for a real lockdown
 /// session (the same TLS upgrade the phone performs on loopback).
 async fn verify_mobile_pairing(
@@ -1276,9 +1690,9 @@ mod tests {
     async fn probe_names_the_missing_usb_record_without_touching_the_network() {
         let rp = RpPairingFile::generate("ZeroStore-iPhone");
         let probe = probe_pairing(&rp.to_bytes(), "10.7.0.1").await;
-        assert!(!probe.format_ok);
+        assert!(probe.format_ok);
         assert!(!probe.session_ok);
-        assert!(probe.message.contains(".mobiledevicepairing"));
+        assert!(probe.message.contains("_remotepairing._tcp"));
     }
 
     fn make_test_pairing_file() -> PairingFile {

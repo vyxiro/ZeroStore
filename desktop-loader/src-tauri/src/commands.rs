@@ -16,9 +16,9 @@ use zerostore_core::developer::portal::{
 };
 use zerostore_core::developer::signer::{IpaMetadata, SignConfig};
 use zerostore_core::device::installer::{
-    check_usbmuxd_health, ensure_usb_pairing_bundle, install_ipa_over_usbmux,
-    list_connected_usbmux_devices, push_files_to_app_documents, reveal_developer_mode_usbmux,
-    ConnectedDeviceInfo, InstallProgressCallback, UsbmuxdHealthReport,
+    check_usbmuxd_health, ensure_usb_pairing_bundle, ensure_usb_remote_pairing_bundle,
+    install_ipa_over_usbmux, list_connected_usbmux_devices, push_files_to_app_documents,
+    reveal_developer_mode_usbmux, ConnectedDeviceInfo, InstallProgressCallback, UsbmuxdHealthReport,
 };
 
 use crate::relay::{spawn_lan_relay, LanRelayStatus, RelayContext};
@@ -346,6 +346,18 @@ pub async fn bootstrap_zerostore(
     let mdp_bytes = ensure_usb_pairing_bundle(&udid)
         .await
         .map_err(|e| e.to_string())?;
+    let rp_bytes = match ensure_usb_remote_pairing_bundle(&udid).await {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            emit_progress(
+                &app,
+                "bootstrap-progress",
+                18,
+                &format!("RemotePairing (.rppairing) skipped: {e}"),
+            );
+            None
+        }
+    };
 
     let meta = state
         .engine
@@ -461,23 +473,24 @@ pub async fn bootstrap_zerostore(
     );
     let session_bundle = state
         .engine
-        .export_session_bundle(apple_id, Some(mdp_bytes.clone()), None)
+        .export_session_bundle(apple_id, Some(mdp_bytes.clone()), rp_bytes.clone())
         .map_err(|e| e.to_string())?;
 
-    let pushed_names = vec![
+    let mut pushed_names = vec![
         "ZeroStore.mobiledevicepairing".to_string(),
         "zerostore-session.zsbundle".to_string(),
     ];
-    push_files_to_app_documents(
-        &udid,
-        &signed_meta.bundle_id,
-        &[
-            ("ZeroStore.mobiledevicepairing", &mdp_bytes),
-            ("zerostore-session.zsbundle", &session_bundle),
-        ],
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let mut files_to_push: Vec<(&str, &[u8])> = vec![
+        ("ZeroStore.mobiledevicepairing", &mdp_bytes),
+        ("zerostore-session.zsbundle", &session_bundle),
+    ];
+    if let Some(rp) = rp_bytes.as_deref() {
+        pushed_names.push("ZeroStore.rppairing".to_string());
+        files_to_push.push(("ZeroStore.rppairing", rp));
+    }
+    push_files_to_app_documents(&udid, &signed_meta.bundle_id, &files_to_push)
+        .await
+        .map_err(|e| e.to_string())?;
 
     emit_progress(
         &app,

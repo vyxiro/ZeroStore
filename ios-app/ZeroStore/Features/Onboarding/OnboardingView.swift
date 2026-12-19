@@ -110,11 +110,13 @@ struct OnboardingView: View {
                         }
                         LabeledContent("Host ID", value: summary.hostId)
                         LabeledContent("Install/Refresh Ready", value: service.pairingVerdict)
-                        if service.lockdownPairingBytes == nil {
-                            Text(".rppairing only covers wireless pairing. Install and 7-day refresh need the USB record that ZeroLoader exports (Export Pairing → .mobiledevicepairing).")
-                                .font(.footnote)
-                                .foregroundStyle(.orange)
-                        } else if service.isProbingPairing {
+                        if service.remotePairingBytes != nil {
+                            LabeledContent("RemotePairing (.rppairing)", value: "Loaded")
+                        }
+                        if service.lockdownPairingBytes != nil {
+                            LabeledContent("Lockdown (.mobiledevicepairing)", value: "Loaded")
+                        }
+                        if service.isProbingPairing {
                             HStack(spacing: 8) {
                                 ProgressView()
                                 Text("Testing pairing record…")
@@ -124,8 +126,8 @@ struct OnboardingView: View {
                         } else if let probe = service.pairingProbe {
                             VStack(alignment: .leading, spacing: 6) {
                                 probeRow("VPN route", ok: probe.transportOk)
-                                probeRow("lockdownd", ok: probe.lockdowndOk)
-                                probeRow("TLS session", ok: probe.sessionOk)
+                                probeRow("Daemon / RP", ok: probe.lockdowndOk)
+                                probeRow("TLS / RSD session", ok: probe.sessionOk)
                                 probeRow("Device UDID", ok: probe.udidMatches)
                             }
                             Text(probe.message)
@@ -152,7 +154,7 @@ struct OnboardingView: View {
                         .buttonStyle(.bordered)
                     }
 
-                    if service.lockdownPairingBytes != nil {
+                    if service.hasAnyPairingRecord {
                         Button {
                             Task { await service.runPairingProbe() }
                         } label: {

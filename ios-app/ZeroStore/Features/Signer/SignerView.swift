@@ -131,14 +131,10 @@ struct SignerView: View {
                             .foregroundStyle(.orange)
                     }
 
-                    if service.lockdownPairingBytes == nil {
-                        Text(
-                            service.pairingSummary?.format == .remotePairing
-                                ? "Your pairing file is a RemotePairing (.rppairing) record. Installing and 7-day refresh also need the USB .mobiledevicepairing file — import it in Setup."
-                                : "Import a .mobiledevicepairing file in Setup before installing."
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    if !service.hasAnyPairingRecord {
+                        Text("Import a .mobiledevicepairing or .rppairing file in Setup before installing.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                     }
 
                     if service.isBusy && service.progressPercent > 0 {
