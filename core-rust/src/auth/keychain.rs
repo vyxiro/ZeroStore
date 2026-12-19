@@ -215,6 +215,165 @@ pub fn adi_pb_key(apple_id: &str) -> String {
 pub const CLIENT_CONFIG_CACHE_KEY: &str = "zerostore.client_config.json";
 pub const CLIENT_CONFIG_ETAG_KEY: &str = "zerostore.client_config.etag";
 pub const ACTIVE_APPLE_ID_KEY: &str = "zerostore.active_apple_id";
+pub const SAVED_ACCOUNTS_KEY: &str = "zerostore.saved_accounts";
+
+pub fn saved_password_key(apple_id: &str) -> String {
+    let normalized = normalize_apple_id(apple_id);
+    format!("zerostore.password.{}", account_namespace(&normalized))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+pub struct SavedAccountInfo {
+    pub apple_id: String,
+    pub has_valid_session: bool,
+    pub has_saved_password: bool,
+    pub has_cached_cert: bool,
+    pub selected_team_id: Option<String>,
+    pub is_active: bool,
+}
+
+fn load_saved_account_ids(store: &dyn KeychainStore) -> Result<Vec<String>> {
+    match store.get_bytes(SAVED_ACCOUNTS_KEY.to_string())? {
+        Some(raw) => Ok(serde_json::from_slice::<Vec<String>>(&raw).unwrap_or_default()),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn save_saved_account_ids(store: &dyn KeychainStore, ids: &[String]) -> Result<()> {
+    let encoded = serde_json::to_vec(ids)?;
+    store.set_bytes(SAVED_ACCOUNTS_KEY.to_string(), encoded)
+}
+
+fn register_saved_account(store: &dyn KeychainStore, apple_id: &str) -> Result<()> {
+    let normalized = normalize_apple_id(apple_id);
+    if normalized.is_empty() {
+        return Ok(());
+    }
+    let mut ids = load_saved_account_ids(store)?;
+    if !ids.iter().any(|existing| existing == &normalized) {
+        ids.push(normalized);
+        ids.sort();
+        save_saved_account_ids(store, &ids)?;
+    }
+    Ok(())
+}
+
+pub fn build_saved_account_info(
+    store: &dyn KeychainStore,
+    apple_id: &str,
+    active_id: Option<&str>,
+) -> Result<SavedAccountInfo> {
+    let normalized = normalize_apple_id(apple_id);
+    let state = load_or_create_user_state(store, &normalized)?;
+    let has_valid_session = state.adsid.is_some()
+        && state
+            .gs_tokens
+            .contains_key(crate::auth::grandslam::GS_APP_XCODE);
+    let has_saved_password = store
+        .get_bytes(saved_password_key(&normalized))?
+        .is_some_and(|b| !b.is_empty());
+    let has_cached_cert = state.cached_cert_pem.is_some() && state.cached_key_pem.is_some();
+    let is_active = active_id
+        .map(|a| normalize_apple_id(a) == normalized)
+        .unwrap_or(false);
+    Ok(SavedAccountInfo {
+        apple_id: normalized,
+        has_valid_session,
+        has_saved_password,
+        has_cached_cert,
+        selected_team_id: state.selected_team_id,
+        is_active,
+    })
+}
+
+pub fn list_saved_accounts(store: &dyn KeychainStore) -> Result<Vec<SavedAccountInfo>> {
+    let active_id = store
+        .get_bytes(ACTIVE_APPLE_ID_KEY.to_string())?
+        .and_then(|b| String::from_utf8(b).ok());
+    let mut ids = load_saved_account_ids(store)?;
+    if let Some(active) = &active_id {
+        let norm = normalize_apple_id(active);
+        if !norm.is_empty() && !ids.iter().any(|i| i == &norm) {
+            ids.push(norm);
+            ids.sort();
+            let _ = save_saved_account_ids(store, &ids);
+        }
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Ok(info) = build_saved_account_info(store, &id, active_id.as_deref()) {
+            out.push(info);
+        }
+    }
+    Ok(out)
+}
+
+pub fn set_active_account(store: &dyn KeychainStore, apple_id: &str) -> Result<SavedAccountInfo> {
+    let normalized = normalize_apple_id(apple_id);
+    if normalized.is_empty() {
+        return Err(ZeroStoreError::InvalidInput {
+            message: "Apple ID cannot be empty".to_string(),
+        });
+    }
+    let _ = load_or_create_user_state(store, &normalized)?;
+    register_saved_account(store, &normalized)?;
+    store.set_bytes(
+        ACTIVE_APPLE_ID_KEY.to_string(),
+        normalized.as_bytes().to_vec(),
+    )?;
+    build_saved_account_info(store, &normalized, Some(&normalized))
+}
+
+pub fn save_account_password(
+    store: &dyn KeychainStore,
+    apple_id: &str,
+    password: &str,
+) -> Result<()> {
+    let normalized = normalize_apple_id(apple_id);
+    if normalized.is_empty() || password.is_empty() {
+        return Ok(());
+    }
+    register_saved_account(store, &normalized)?;
+    store.set_bytes(
+        saved_password_key(&normalized),
+        password.as_bytes().to_vec(),
+    )
+}
+
+pub fn get_account_password(store: &dyn KeychainStore, apple_id: &str) -> Result<Option<String>> {
+    let raw = store.get_bytes(saved_password_key(apple_id))?;
+    Ok(raw
+        .and_then(|b| String::from_utf8(b).ok())
+        .filter(|s| !s.is_empty()))
+}
+
+pub fn clear_account_password(store: &dyn KeychainStore, apple_id: &str) -> Result<()> {
+    store.delete_key(saved_password_key(apple_id))
+}
+
+pub fn remove_saved_account(store: &dyn KeychainStore, apple_id: &str) -> Result<()> {
+    let normalized = normalize_apple_id(apple_id);
+    store.delete_key(account_state_key(&normalized))?;
+    store.delete_key(adi_pb_key(&normalized))?;
+    store.delete_key(saved_password_key(&normalized))?;
+
+    let mut ids = load_saved_account_ids(store)?;
+    ids.retain(|id| id != &normalized);
+    save_saved_account_ids(store, &ids)?;
+
+    let active_id = store
+        .get_bytes(ACTIVE_APPLE_ID_KEY.to_string())?
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| normalize_apple_id(&s));
+    if active_id.as_deref() == Some(normalized.as_str()) {
+        if let Some(next) = ids.first() {
+            store.set_bytes(ACTIVE_APPLE_ID_KEY.to_string(), next.as_bytes().to_vec())?;
+        } else {
+            store.delete_key(ACTIVE_APPLE_ID_KEY.to_string())?;
+        }
+    }
+    Ok(())
+}
 
 /// Portable, unified ZeroStore session payload bridging ZeroLoader desktop and ZeroStore iOS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,6 +424,7 @@ pub fn save_user_state(store: &dyn KeychainStore, state: &UserAccountState) -> R
     }
     let encoded = serde_json::to_vec(state)?;
     store.set_bytes(account_state_key(&state.apple_id), encoded)?;
+    register_saved_account(store, &state.apple_id)?;
     store.set_bytes(
         ACTIVE_APPLE_ID_KEY.to_string(),
         state.apple_id.as_bytes().to_vec(),
@@ -308,5 +468,41 @@ mod tests {
         assert_eq!(repaired.adi_pb, Some(vec![1, 2, 3, 4, 5]));
         assert_eq!(repaired.md_machine_id.as_deref(), Some("machine-id"));
         assert!(repaired.has_valid_cached_cert("TEAM123", 1_700_000_000));
+    }
+
+    #[test]
+    fn manages_multiple_saved_accounts_and_switches_cleanly() {
+        let store = MemoryKeychainStore::new();
+        let mut alice = load_or_create_user_state(&store, "alice@example.com").unwrap();
+        alice.adsid = Some("A1".into());
+        alice
+            .gs_tokens
+            .insert(crate::auth::grandslam::GS_APP_XCODE.into(), "tok-a".into());
+        save_user_state(&store, &alice).unwrap();
+        save_account_password(&store, "alice@example.com", "pw-alice").unwrap();
+
+        let mut bob = load_or_create_user_state(&store, "bob@example.com").unwrap();
+        bob.cached_cert_pem = Some("CERT-B".into());
+        bob.cached_key_pem = Some("KEY-B".into());
+        save_user_state(&store, &bob).unwrap();
+
+        let accounts = list_saved_accounts(&store).unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert!(accounts.iter().any(|a| a.apple_id == "alice@example.com" && a.has_valid_session && a.has_saved_password && !a.is_active));
+        assert!(accounts.iter().any(|a| a.apple_id == "bob@example.com" && a.has_cached_cert && a.is_active));
+
+        let switched = set_active_account(&store, "alice@example.com").unwrap();
+        assert!(switched.is_active);
+        assert_eq!(
+            get_account_password(&store, "alice@example.com").unwrap().as_deref(),
+            Some("pw-alice")
+        );
+
+        remove_saved_account(&store, "alice@example.com").unwrap();
+        let after = list_saved_accounts(&store).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].apple_id, "bob@example.com");
+        assert!(after[0].is_active);
+        assert!(get_account_password(&store, "alice@example.com").unwrap().is_none());
     }
 }

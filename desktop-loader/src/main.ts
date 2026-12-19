@@ -44,6 +44,15 @@ interface AuthResult {
   trusted_phone_numbers: TrustedPhoneNumber[];
 }
 
+interface SavedAccountInfo {
+  apple_id: string;
+  has_valid_session: boolean;
+  has_saved_password: boolean;
+  has_cached_cert: boolean;
+  selected_team_id: string | null;
+  is_active: boolean;
+}
+
 interface DeveloperTeam {
   team_id: string;
   name: string;
@@ -273,6 +282,84 @@ function syncAuthDisplay(email: string | null, signedIn: boolean) {
 }
 
 // Auth, Keychain Credentials & Teams
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+async function loadSavedAccounts() {
+  const listEl = document.getElementById("saved-accounts-list");
+  if (!listEl) return;
+  try {
+    const accounts = await invoke<SavedAccountInfo[]>("list_saved_accounts");
+    listEl.innerHTML = "";
+    if (!accounts.length) {
+      listEl.innerHTML = `<div class="muted" style="font-size:12px;">No saved accounts yet.</div>`;
+      return;
+    }
+    for (const acc of accounts) {
+      const row = document.createElement("div");
+      row.className = "list-row";
+      const badges = [
+        acc.is_active ? "Active" : "",
+        acc.has_valid_session ? "Session" : "Needs Sign-In",
+        acc.has_cached_cert ? "Cert" : "",
+        acc.has_saved_password ? "PW Saved" : "",
+      ]
+        .filter(Boolean)
+        .join(" • ");
+      row.innerHTML = `
+        <div style="min-width:0;flex:1;">
+          <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(acc.apple_id)}</strong>
+          <small class="muted">${escapeHtml(badges)}</small>
+        </div>
+        <div class="row-gap" style="flex-shrink:0;">
+          <button class="btn-glass-sm" data-switch="${escapeHtml(acc.apple_id)}">${acc.is_active ? "Use" : "Switch"}</button>
+          <button class="btn-ghost-sm" data-remove="${escapeHtml(acc.apple_id)}">Remove</button>
+        </div>
+      `;
+      row.querySelector("[data-switch]")?.addEventListener("click", async () => {
+        try {
+          const switched = await invoke<SavedAccountInfo>("switch_account", { appleId: acc.apple_id });
+          activeAppleId = switched.apple_id;
+          hasValidSession = switched.has_valid_session;
+          syncAuthDisplay(switched.apple_id, switched.has_valid_session);
+          el<HTMLInputElement>("auth-email").value = switched.apple_id;
+          const savedPw = await invoke<string | null>("get_saved_password", { appleId: acc.apple_id });
+          el<HTMLInputElement>("auth-password").value = savedPw ?? "";
+          if (switched.has_valid_session) {
+            await loadTeams();
+            await refreshPortalDrawer();
+            notify(`Switched to ${switched.apple_id}`);
+          } else {
+            openModal("modal-auth");
+            notify(savedPw ? `Loaded saved credentials for ${switched.apple_id}` : `Enter password for ${switched.apple_id}`);
+          }
+          await loadSavedAccounts();
+        } catch (err) {
+          notify(String(err), true);
+        }
+      });
+      row.querySelector("[data-remove]")?.addEventListener("click", async () => {
+        try {
+          await invoke("remove_saved_account", { appleId: acc.apple_id });
+          await refreshAuthAndCluster();
+          notify(`Removed ${acc.apple_id}`);
+        } catch (err) {
+          notify(String(err), true);
+        }
+      });
+      listEl.appendChild(row);
+    }
+  } catch (err) {
+    listEl.innerHTML = `<div class="muted" style="font-size:12px;">${escapeHtml(String(err))}</div>`;
+  }
+}
+
 async function refreshAuthAndCluster() {
   try {
     const auth = await invoke<{ active_apple_id: string | null; has_valid_session: boolean }>("get_auth_state");
@@ -282,6 +369,7 @@ async function refreshAuthAndCluster() {
     if (auth.active_apple_id && auth.has_valid_session) {
       await loadTeams();
     }
+    await loadSavedAccounts();
 
     const nodes = await invoke<AnisetteNodeStatus[]>("refresh_anisette_health");
     const healthyCount = nodes.filter((n) => n.healthy).length;
@@ -437,7 +525,8 @@ el("btn-auth-signin").addEventListener("click", async () => {
   setInlineAlert("auth-error", null);
   setFooter("Authenticating Apple ID...", 25);
   try {
-    const res = await invoke<AuthResult>("sign_in", { appleId, password });
+    const savePassword = el<HTMLInputElement>("toggle-save-creds").checked;
+    const res = await invoke<AuthResult>("sign_in", { appleId, password, savePassword });
     activeAppleId = res.apple_id;
     if (res.status === "TwoFactorRequired") {
       hasValidSession = false;
@@ -449,6 +538,7 @@ el("btn-auth-signin").addEventListener("click", async () => {
       syncAuthDisplay(res.apple_id, hasValidSession);
       closeModal("modal-auth");
       await loadTeams();
+      await loadSavedAccounts();
       notify(`Signed in via ${res.active_anisette_node} • 365-Day Cert Ready`);
       setFooter("Ready • Signed In & Guided Install Active", 100);
     }
@@ -501,6 +591,7 @@ el("btn-verify-2fa").addEventListener("click", async () => {
     closeModal("modal-2fa");
     syncAuthDisplay(res.apple_id, hasValidSession);
     await loadTeams();
+    await loadSavedAccounts();
     notify(`2FA Verified • Credentials & Cert saved in Keychain`);
     setFooter("Ready • Signed In & Guided Install Active", 100);
   } catch (err) {

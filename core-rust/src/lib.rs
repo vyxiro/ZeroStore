@@ -15,8 +15,16 @@ use chrono::Utc;
 use auth::anisette::{AnisetteClient, AnisetteNodeStatus, LocalAdiProvider};
 use auth::grandslam::{AuthResult, GrandSlamClient, PendingTwoFactorSession};
 use auth::keychain::{
-    load_or_create_user_state, save_user_state, ImportedP12Summary, ImportedSessionSummary,
-    KeychainStore, UserAccountState, ZeroStoreSessionBundle, ACTIVE_APPLE_ID_KEY,
+    clear_account_password as kc_clear_account_password,
+    get_account_password as kc_get_account_password,
+    list_saved_accounts as kc_list_saved_accounts,
+    load_or_create_user_state,
+    remove_saved_account as kc_remove_saved_account,
+    save_account_password as kc_save_account_password,
+    save_user_state,
+    set_active_account as kc_set_active_account,
+    ImportedP12Summary, ImportedSessionSummary, KeychainStore, SavedAccountInfo,
+    UserAccountState, ZeroStoreSessionBundle, ACTIVE_APPLE_ID_KEY,
 };
 use developer::portal::{
     der_to_pem, parse_x509_serial_and_expiry, AppIdRecord, DeveloperPortalClient, DeveloperTeam,
@@ -170,6 +178,30 @@ impl ZeroStoreEngine {
     pub fn get_active_apple_id(&self) -> Result<Option<String>> {
         let raw = self.keychain.get_bytes(ACTIVE_APPLE_ID_KEY.to_string())?;
         Ok(raw.and_then(|b| String::from_utf8(b).ok()))
+    }
+
+    pub fn list_saved_accounts(&self) -> Result<Vec<SavedAccountInfo>> {
+        kc_list_saved_accounts(self.keychain.as_ref())
+    }
+
+    pub fn switch_account(&self, apple_id: String) -> Result<SavedAccountInfo> {
+        kc_set_active_account(self.keychain.as_ref(), &apple_id)
+    }
+
+    pub fn remove_saved_account(&self, apple_id: String) -> Result<()> {
+        kc_remove_saved_account(self.keychain.as_ref(), &apple_id)
+    }
+
+    pub fn save_account_password(&self, apple_id: String, password: String) -> Result<()> {
+        kc_save_account_password(self.keychain.as_ref(), &apple_id, &password)
+    }
+
+    pub fn get_account_password(&self, apple_id: String) -> Result<Option<String>> {
+        kc_get_account_password(self.keychain.as_ref(), &apple_id)
+    }
+
+    pub fn clear_account_password(&self, apple_id: String) -> Result<()> {
+        kc_clear_account_password(self.keychain.as_ref(), &apple_id)
     }
 
     pub fn has_valid_cached_session(&self, apple_id: String) -> Result<bool> {

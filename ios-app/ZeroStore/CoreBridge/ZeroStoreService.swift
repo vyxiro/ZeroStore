@@ -34,6 +34,7 @@ final class ZeroStoreService: ObservableObject {
     @Published var signerErrorMessage: String?
 
     @Published var activeAppleID: String?
+    @Published var savedAccounts: [SavedAccountInfo] = []
     @Published var isAuthenticated = false
     @Published var requiresTwoFactor = false
     @Published var twoFactorMethod = "trustedDeviceSecondaryAuth"
@@ -129,6 +130,7 @@ final class ZeroStoreService: ObservableObject {
             )
             self.engine = eng
             self.anisetteNodes = eng.getAnisetteNodeStatuses()
+            self.savedAccounts = (try? eng.listSavedAccounts()) ?? []
             if let savedAppleID = try eng.getActiveAppleId() {
                 self.activeAppleID = savedAppleID
                 self.isAuthenticated = try eng.hasValidCachedSession(appleId: savedAppleID)
@@ -286,7 +288,7 @@ final class ZeroStoreService: ObservableObject {
         }
     }
 
-    func signIn(appleID: String, password: String) async {
+    func signIn(appleID: String, password: String, savePassword: Bool = true) async {
         guard let engine else {
             errorMessage = "ZeroStore engine failed to initialize. Reinstall the app."
             return
@@ -298,9 +300,15 @@ final class ZeroStoreService: ObservableObject {
 
         do {
             let result = try await engine.signIn(appleId: appleID, password: password)
+            if savePassword {
+                try? engine.saveAccountPassword(appleId: appleID, password: password)
+            } else {
+                try? engine.clearAccountPassword(appleId: appleID)
+            }
             activeAppleID = result.appleId
             activeAnisetteNode = result.activeAnisetteNode
             anisetteNodes = engine.getAnisetteNodeStatuses()
+            refreshSavedAccounts()
 
             switch result.status {
             case .authenticated:
@@ -319,6 +327,59 @@ final class ZeroStoreService: ObservableObject {
                 selectedPhoneID = result.trustedPhoneNumbers.first?.id
                 statusMessage = "Enter 6-digit Apple 2FA verification code"
             }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func refreshSavedAccounts() {
+        guard let engine else { return }
+        savedAccounts = (try? engine.listSavedAccounts()) ?? []
+    }
+
+    func savedPassword(for appleID: String) -> String? {
+        try? engine?.getAccountPassword(appleId: appleID)
+    }
+
+    func switchAccount(appleID: String) async {
+        guard let engine else { return }
+        do {
+            let info = try engine.switchAccount(appleId: appleID)
+            activeAppleID = info.appleId
+            isAuthenticated = info.hasValidSession
+            selectedTeamID = info.selectedTeamId
+            developerTeams = []
+            refreshCertSerial()
+            refreshSavedAccounts()
+            if info.hasValidSession {
+                statusMessage = "Switched to \(info.appleId)"
+                errorMessage = nil
+                await refreshDeveloperTeams()
+            } else {
+                statusMessage = "Switched to \(info.appleId) — sign in to refresh tokens"
+                errorMessage = nil
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func removeSavedAccount(appleID: String) {
+        guard let engine else { return }
+        do {
+            try engine.removeSavedAccount(appleId: appleID)
+            refreshSavedAccounts()
+            if let active = try? engine.getActiveAppleId() {
+                activeAppleID = active
+                isAuthenticated = (try? engine.hasValidCachedSession(appleId: active)) ?? false
+            } else {
+                activeAppleID = nil
+                isAuthenticated = false
+                developerTeams = []
+                selectedTeamID = nil
+            }
+            refreshCertSerial()
+            statusMessage = "Removed \(appleID)"
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -343,6 +404,7 @@ final class ZeroStoreService: ObservableObject {
             isAuthenticated = result.status == .authenticated
             requiresTwoFactor = false
             trustedPhoneNumbers = []
+            refreshSavedAccounts()
             statusMessage = "2FA verified via \(result.activeAnisetteNode)"
             errorMessage = nil
             refreshCertSerial()

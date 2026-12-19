@@ -29,6 +29,7 @@ struct AuthView: View {
     @EnvironmentObject private var service: ZeroStoreService
     @State private var appleID = ""
     @State private var password = ""
+    @State private var savePassword = true
     @State private var twoFactorCode = ""
     @State private var useSMS = false
     @State private var p12Password = ""
@@ -44,6 +45,46 @@ struct AuthView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if !service.savedAccounts.isEmpty {
+                    Section("Saved Accounts") {
+                        ForEach(service.savedAccounts, id: \.appleId) { account in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(account.hasValidSession ? Color.green : Color.orange)
+                                            .frame(width: 8, height: 8)
+                                        Text(account.appleId)
+                                            .font(.subheadline.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
+                                    Text(accountBadges(account))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button(account.isActive ? "Active" : "Switch") {
+                                    appleID = account.appleId
+                                    if let savedPw = service.savedPassword(for: account.appleId) {
+                                        password = savedPw
+                                    } else {
+                                        password = ""
+                                    }
+                                    Task { await service.switchAccount(appleID: account.appleId) }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .disabled(service.isBusy)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button("Remove", role: .destructive) {
+                                    service.removeSavedAccount(appleID: account.appleId)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Section("Apple Account") {
                     TextField("Apple ID Email", text: $appleID)
                         .textContentType(.username)
@@ -54,9 +95,18 @@ struct AuthView: View {
                     SecureField("Password", text: $password)
                         .textContentType(.password)
 
+                    Toggle("Save password in iOS Keychain", isOn: $savePassword)
+                        .font(.footnote)
+
                     HStack {
                         Button {
-                            Task { await service.signIn(appleID: appleID, password: password) }
+                            Task {
+                                await service.signIn(
+                                    appleID: appleID,
+                                    password: password,
+                                    savePassword: savePassword
+                                )
+                            }
                         } label: {
                             if service.isBusy {
                                 ProgressView()
@@ -192,8 +242,12 @@ struct AuthView: View {
             }
             .navigationTitle("Apple Account")
             .onAppear {
+                service.refreshSavedAccounts()
                 if appleID.isEmpty, let active = service.activeAppleID {
                     appleID = active
+                    if let savedPw = service.savedPassword(for: active) {
+                        password = savedPw
+                    }
                 }
                 service.refreshCertSerial()
             }
@@ -264,5 +318,13 @@ struct AuthView: View {
                 }
             }
         }
+    }
+
+    private func accountBadges(_ account: SavedAccountInfo) -> String {
+        var parts: [String] = []
+        parts.append(account.hasValidSession ? "Session Ready" : "Sign-In Needed")
+        if account.hasCachedCert { parts.append("Cert") }
+        if account.hasSavedPassword { parts.append("PW Saved") }
+        return parts.joined(separator: " • ")
     }
 }

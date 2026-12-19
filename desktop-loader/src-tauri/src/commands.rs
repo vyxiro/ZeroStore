@@ -10,7 +10,9 @@ use uuid::Uuid;
 
 use zerostore_core::auth::anisette::AnisetteNodeStatus;
 use zerostore_core::auth::grandslam::AuthResult;
-use zerostore_core::auth::keychain::{ImportedSessionSummary, ZeroStoreSessionBundle};
+use zerostore_core::auth::keychain::{
+    ImportedSessionSummary, SavedAccountInfo, ZeroStoreSessionBundle,
+};
 use zerostore_core::developer::portal::{
     AppIdRecord, DeveloperTeam, DevelopmentCertificateInfo, ExtensionTarget,
 };
@@ -122,11 +124,58 @@ pub async fn sign_in(
     state: State<'_, DesktopAppState>,
     apple_id: String,
     password: String,
+    save_password: Option<bool>,
 ) -> Result<AuthResult, String> {
+    let result = state
+        .engine
+        .sign_in(apple_id.clone(), password.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    if save_password.unwrap_or(false) {
+        let _ = state.engine.save_account_password(apple_id, password);
+    } else {
+        let _ = state.engine.clear_account_password(apple_id);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn list_saved_accounts(
+    state: State<'_, DesktopAppState>,
+) -> Result<Vec<SavedAccountInfo>, String> {
+    state.engine.list_saved_accounts().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn switch_account(
+    state: State<'_, DesktopAppState>,
+    apple_id: String,
+) -> Result<SavedAccountInfo, String> {
     state
         .engine
-        .sign_in(apple_id, password)
-        .await
+        .switch_account(apple_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn remove_saved_account(
+    state: State<'_, DesktopAppState>,
+    apple_id: String,
+) -> Result<(), String> {
+    state
+        .engine
+        .remove_saved_account(apple_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_saved_password(
+    state: State<'_, DesktopAppState>,
+    apple_id: String,
+) -> Result<Option<String>, String> {
+    state
+        .engine
+        .get_account_password(apple_id)
         .map_err(|e| e.to_string())
 }
 
