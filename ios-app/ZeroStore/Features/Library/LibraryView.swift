@@ -2,6 +2,15 @@ import SwiftUI
 
 struct LibraryView: View {
     @EnvironmentObject private var service: ZeroStoreService
+    @State private var showAllUserApps = false
+
+    private var sideloadedApps: [InstalledAppInfo] {
+        service.installedApps.filter { $0.profileUuid != nil || $0.daysRemaining != nil }
+    }
+
+    private var displayedApps: [InstalledAppInfo] {
+        showAllUserApps ? service.installedApps : sideloadedApps
+    }
 
     var body: some View {
         NavigationStack {
@@ -28,16 +37,18 @@ struct LibraryView: View {
                                 .font(.title3.weight(.bold))
                             Spacer()
                             if !service.installedApps.isEmpty {
-                                Text("\(service.installedApps.count) installed")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                Button(showAllUserApps ? "Sideloaded Only" : "Show All (\(service.installedApps.count))") {
+                                    showAllUserApps.toggle()
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ZeroTheme.accent)
                             }
                         }
 
-                        if service.installedApps.isEmpty {
+                        if displayedApps.isEmpty {
                             emptyAppsCard
                         } else {
-                            ForEach(service.installedApps, id: \.bundleId) { app in
+                            ForEach(displayedApps, id: \.bundleId) { app in
                                 appCard(app)
                             }
                         }
@@ -109,16 +120,10 @@ struct LibraryView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if service.lockdownPairingBytes == nil {
-                Text(
-                    service.pairingSummary?.format == .remotePairing
-                        ? "RemotePairing (.rppairing) imported. Also import the USB .mobiledevicepairing file in Setup to install/refresh."
-                        : "Import a pairing file in Setup before installing or refreshing."
-                )
-                .font(.caption)
-                .foregroundStyle(
-                    service.pairingSummary?.format == .remotePairing ? Color.orange : Color.secondary
-                )
+            if !service.hasAnyPairingRecord {
+                Text("Import a .mobiledevicepairing or .rppairing file in Setup before installing or refreshing.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             if let hint = service.loopbackHint {
