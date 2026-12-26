@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct OnboardingView: View {
     @EnvironmentObject private var service: ZeroStoreService
     @State private var showPairingImporter = false
+    @State private var wgShareItem: WGConfigShareItem?
     @State private var wirelessPin = ""
     @State private var wirelessHost = "127.0.0.1"
     @State private var wirelessPort = "49152"
@@ -67,7 +68,7 @@ struct OnboardingView: View {
 
                         Spacer()
 
-                        if service.loopbackMode == .external {
+                        if service.loopbackMode == .external || service.loopbackMode == .wireGuard {
                             Button("Check Connection") {
                                 Task { await service.refreshTunnelStatus(forceProbe: true) }
                             }
@@ -79,6 +80,49 @@ struct OnboardingView: View {
                             }
                             .buttonStyle(PrimaryMonoButtonStyle(compact: true))
                         }
+                    }
+
+                    if service.loopbackMode == .wireGuard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Label(
+                                    service.wireGuardProxyRunning
+                                        ? "Proxy Running (\(service.wireGuardProxyEndpoint))"
+                                        : "Proxy Stopped",
+                                    systemImage: service.wireGuardProxyRunning ? "bolt.shield.fill" : "bolt.slash"
+                                )
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(service.wireGuardProxyRunning ? Color.green : Color.orange)
+
+                                Spacer()
+
+                                Button(service.wireGuardProxyRunning ? "Restart" : "Start") {
+                                    Task {
+                                        if service.wireGuardProxyRunning {
+                                            service.stopWireGuardProxy()
+                                        }
+                                        await service.startWireGuardProxyIfNeeded()
+                                    }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                            }
+
+                            Button {
+                                if let url = service.exportWireGuardConfig() {
+                                    wgShareItem = WGConfigShareItem(url: url)
+                                }
+                            } label: {
+                                Label("Export ZeroStore.conf (WireGuard)", systemImage: "square.and.arrow.up")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(PrimaryMonoButtonStyle(compact: true))
+
+                            Text("1. Install **WireGuard** from the App Store (free worldwide).\n2. Tap **Export ZeroStore.conf** and import it into WireGuard.\n3. Turn the **ZeroStore** tunnel **ON** in WireGuard, then tap **Check Connection**.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
                     }
 
                     TextField("Loopback IP (10.7.0.1 / 127.0.0.1)", text: $service.loopbackIP)
@@ -212,7 +256,15 @@ struct OnboardingView: View {
             }
             .navigationTitle("Device Setup")
             .task {
+                if service.loopbackMode == .wireGuard {
+                    await service.startWireGuardProxyIfNeeded()
+                }
                 await service.probePairingIfUntested()
+            }
+            .sheet(item: $wgShareItem) { item in
+                WGShareSheet(items: [item.url]) {
+                    service.cleanupWireGuardConfig(item.url)
+                }
             }
             .fileImporter(
                 isPresented: $showPairingImporter,
@@ -229,4 +281,24 @@ struct OnboardingView: View {
             }
         }
     }
+}
+
+private struct WGConfigShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct WGShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    let onComplete: () -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            onComplete()
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

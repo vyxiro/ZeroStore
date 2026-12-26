@@ -45,6 +45,7 @@ use device::installer::{
     list_installed_apps_with_expiry, pair_wireless_with_pin, probe_pairing, query_device_details,
     DeviceDetails, InstallProgressCallback, InstalledAppInfo, PairingProbe, PairingSummary,
 };
+use device::wireguard::{load_or_create_wireguard_keypair, WireGuardLoopbackServer};
 use error::{Result, ZeroStoreError};
 
 #[derive(uniffi::Object)]
@@ -53,6 +54,7 @@ pub struct ZeroStoreEngine {
     anisette: Arc<AnisetteClient>,
     grandslam: Arc<GrandSlamClient>,
     portal: Arc<DeveloperPortalClient>,
+    wireguard: WireGuardLoopbackServer,
     pending_2fa: RwLock<Option<PendingTwoFactorSession>>,
 }
 
@@ -75,6 +77,7 @@ impl ZeroStoreEngine {
             anisette,
             grandslam,
             portal,
+            wireguard: WireGuardLoopbackServer::new(),
             pending_2fa: RwLock::new(None),
         }))
     }
@@ -586,6 +589,28 @@ impl ZeroStoreEngine {
 
     pub fn inspect_pairing_file(&self, pairing_bytes: Vec<u8>) -> Result<PairingSummary> {
         installer_inspect_pairing(&pairing_bytes)
+    }
+
+    /// Returns a persistent WireGuard `.conf` profile (`10.7.0.2/32` -> `10.7.0.1/32` via
+    /// `127.0.0.1:51820`) so any user worldwide can use the free **WireGuard** App Store app
+    /// as a LocalDevVPN replacement.
+    pub fn get_or_create_wireguard_config(&self) -> Result<String> {
+        let kp = load_or_create_wireguard_keypair(self.keychain.as_ref())?;
+        Ok(kp.to_client_config())
+    }
+
+    /// Starts the built-in pure-Rust WireGuard loopback reflector on `127.0.0.1:51820`.
+    pub async fn start_wireguard_proxy(&self) -> Result<String> {
+        let kp = load_or_create_wireguard_keypair(self.keychain.as_ref())?;
+        self.wireguard.start(kp).await
+    }
+
+    pub fn stop_wireguard_proxy(&self) {
+        self.wireguard.stop();
+    }
+
+    pub fn is_wireguard_proxy_running(&self) -> bool {
+        self.wireguard.is_running()
     }
 
     pub async fn query_device(

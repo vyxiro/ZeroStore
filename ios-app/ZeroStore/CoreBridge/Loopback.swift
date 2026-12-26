@@ -1,14 +1,17 @@
 import Darwin
 import Foundation
 
-/// How ZeroStore reaches lockdownd on `10.7.0.1`:
+/// How ZeroStore reaches lockdownd / RemotePairing on `10.7.0.1`:
 ///
-/// - `external` uses LocalDevVPN / StosVPN and never touches
-///   `NETunnelProviderManager`. This is the only path available to free Apple
-///   IDs, whose provisioning profiles strip the Network Extension entitlement.
+/// - `wireGuard` runs ZeroStore's built-in pure-Rust WireGuard loopback server
+///   on `127.0.0.1:51820` (`boringtun`). Works worldwide with the free official
+///   **WireGuard** App Store app — no LocalDevVPN or paid Apple ID required!
+/// - `external` uses LocalDevVPN / StosVPN (for users who already have it) and
+///   never touches `NETunnelProviderManager`.
 /// - `builtIn` uses the nested `TunnelExtension.appex` and requires a paid
-///   Apple ID (or another profile that grants the entitlement).
+///   Apple ID (or another profile that grants the Network Extension entitlement).
 enum LoopbackMode: String, CaseIterable, Identifiable, Sendable {
+    case wireGuard
     case external
     case builtIn
 
@@ -16,15 +19,18 @@ enum LoopbackMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .external: return "External VPN"
+        case .wireGuard: return "WireGuard"
+        case .external: return "LocalDevVPN"
         case .builtIn: return "Built-in"
         }
     }
 
     var detail: String {
         switch self {
+        case .wireGuard:
+            return "Recommended worldwide: install WireGuard from the App Store, export ZeroStore.conf below, and turn it ON. No LocalDevVPN or paid Apple ID needed."
         case .external:
-            return "Use LocalDevVPN or StosVPN to route \(LoopbackMode.defaultHost). No Network Extension entitlement required."
+            return "Use LocalDevVPN or StosVPN (if previously downloaded) to route \(LoopbackMode.defaultHost). No Network Extension entitlement required."
         case .builtIn:
             return "Runs TunnelExtension.appex. Requires a paid Apple ID with the Network Extension entitlement."
         }
@@ -32,6 +38,7 @@ enum LoopbackMode: String, CaseIterable, Identifiable, Sendable {
 
     var systemImage: String {
         switch self {
+        case .wireGuard: return "network.badge.shield.half.filled"
         case .external: return "antenna.radiowaves.left.and.right"
         case .builtIn: return "lock.shield.fill"
         }
@@ -40,13 +47,12 @@ enum LoopbackMode: String, CaseIterable, Identifiable, Sendable {
     static let defaultHost = "10.7.0.1"
 
     /// Free Personal Team profiles lose `com.apple.developer.networking.networkextension`,
-    /// so prefer the external VPN path unless the embedded profile allows the tunnel.
-    /// Builds produced with `ZEROSTORE_INCLUDE_TUNNEL=0` strip `TunnelExtension.appex`
-    /// entirely, so the built-in mode is not offered at all.
+    /// so default to built-in WireGuard loopback proxy (works worldwide with the free
+    /// official WireGuard App Store app) unless a paid profile allows TunnelExtension.
     static func defaultForCurrentBuild() -> LoopbackMode {
         (embeddedProfileAllowsNetworkExtension && isTunnelExtensionBundled)
             ? .builtIn
-            : .external
+            : .wireGuard
     }
 
     static let isTunnelExtensionBundled: Bool = {

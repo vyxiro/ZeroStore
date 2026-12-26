@@ -43,7 +43,8 @@ Built with a deterministic Rust core (`core-rust`), native SwiftUI (`ios-app`), 
   - Drag-and-drop direct `.ipa` signing with `.dylib`/`.deb` tweaks, custom Bundle ID/name, certificate & App ID manager, `.p12` + session export/import, and Home Wi-Fi refresh relay.
 - **Fast On-Device Signing, Extensions & 7-Day Auto-Refresh (`ios-app/`)**
   - **Real App Icons (Offline Cached):** Extracts and caches icons directly from `.ipa` archives and `Bundle.main`.
-  - **Sideloaded-Only `My Apps` + Offline Cache:** Keeps your sideloaded apps visible with a `Saved offline` badge even when **LocalDevVPN is off** — no App Store or system app clutter.
+  - **Built-in WireGuard Loopback Proxy (`boringtun`, MIT/BSD-3 compatible):** Because `LocalDevVPN` / `StosVPN` were removed from the App Store, `ZeroStore` includes a pure-Rust UDP loopback server on `127.0.0.1:51820` and a 1-tap **`Export ZeroStore.conf`** button — works worldwide with the free official **WireGuard** App Store app (no paid Apple ID required). Also supports existing `LocalDevVPN` / `StosVPN` installs and `TunnelExtension` (paid IDs).
+  - **Sideloaded-Only `My Apps` + Offline Cache:** Keeps your sideloaded apps visible with a `Saved offline` badge even when **WireGuard / LocalDevVPN is off** — no App Store or system app clutter.
   - **No Ghost Reinstalls:** Automatically detects apps you uninstalled from the Home Screen and prunes their cached `.ipa` before refreshing.
   - **Per-Extension Provisioning Profiles:** Signs nested `.appex`/Watch bundles (e.g. `LiveContainer`'s `LiveProcess.appex`, `ZeroStore`'s `TunnelExtension.appex`) cleanly — no `0xe8008015`.
   - **Fast Refresh & Smooth Animations:** Caches device/team lookups per batch, uses fast ZIP repacking (`Stored` for media, deflate level 1 otherwise), and displays orbital ring + 4-step pipeline animations with haptic completion.
@@ -68,7 +69,7 @@ Built with a deterministic Rust core (`core-rust`), native SwiftUI (`ios-app`), 
 6. On your iPhone:
    - Trust the developer profile in **Settings → General → VPN & Device Management**
    - Turn ON **Settings → Privacy & Security → Developer Mode** *(click **Reveal Dev Mode** in `ZeroLoader` if hidden)*
-   - Install **LocalDevVPN** (or **StosVPN**) and turn it **ON** whenever installing or refreshing apps on-device
+   - Install **WireGuard** from the App Store *(free worldwide)* → open **ZeroStore → Setup → WireGuard → Export ZeroStore.conf** → import into WireGuard → turn the **ZeroStore** tunnel **ON** whenever installing or refreshing apps on-device *(existing **LocalDevVPN** / **StosVPN** users can still pick the **LocalDevVPN** tab)*
 7. Open **ZeroStore** — you are **already signed in and paired**.
 
 > **Full walkthrough:** [docs/INSTALL.md](docs/INSTALL.md) (includes manual `.ipa` install, **LiveContainer JIT-less `.p12` export**, Shortcuts automation, and updating).
@@ -95,7 +96,7 @@ See the full reference in [**docs/TROUBLESHOOTING.md**](docs/TROUBLESHOOTING.md)
 | `-20970` / `-20209` | Verify primary email & status at [account.apple.com](https://account.apple.com) / [iforgot.apple.com](https://iforgot.apple.com) |
 | `Portal(1100)` expired session | Auto-renews via `apptokens`; otherwise re-run **ZeroLoader → One-Click Install** |
 | `0xe8008015` on `.appex` | Update to `v1.0.0`+ (per-extension provisioning profiles built in) |
-| `My Apps` says `Saved offline` | Turn **LocalDevVPN ON** before refreshing or installing |
+| `My Apps` says `Saved offline` | Turn **WireGuard (`ZeroStore`)** or **LocalDevVPN** ON before refreshing or installing |
 | Windows taskbar shows old icon | Restart Explorer after clearing `%LOCALAPPDATA%\Microsoft\Windows\Explorer\iconcache*.db` |
 
 ---

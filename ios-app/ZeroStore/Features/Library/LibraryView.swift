@@ -189,7 +189,7 @@ struct LibraryView: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                     Spacer(minLength: 0)
-                    if service.loopbackMode == .external {
+                    if service.loopbackMode == .external || service.loopbackMode == .wireGuard {
                         Button("Check") {
                             Task { await service.refreshTunnelStatus(forceProbe: true) }
                         }

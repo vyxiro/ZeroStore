@@ -110,6 +110,8 @@ final class ZeroStoreService: ObservableObject {
     @Published private(set) var p12ShareURL: URL?
 
     @Published var tunnelConnected = false
+    @Published var wireGuardProxyRunning = false
+    @Published var wireGuardProxyEndpoint = "127.0.0.1:51820"
     @Published var installedApps: [InstalledAppInfo] = []
     @Published var showingCachedApps = false
     @Published var appIcons: [String: UIImage] = [:]
@@ -193,7 +195,10 @@ final class ZeroStoreService: ObservableObject {
         refreshCachedArchiveList()
         loadCachedAppIcons()
         anisetteNodes = await engine.checkAnisetteNodesHealth()
-        if loopbackMode == .external && hasAnyPairingRecord {
+        if loopbackMode == .wireGuard {
+            await startWireGuardProxyIfNeeded()
+        }
+        if (loopbackMode == .external || loopbackMode == .wireGuard) && hasAnyPairingRecord {
             // Avoid a bare TCP connect+close right before probePairing;
             // loadLibraryIfNeeded will probe lockdownd/RemotePairing and sync loopbackStatus.
             await loadLibraryIfNeeded()
@@ -274,7 +279,10 @@ final class ZeroStoreService: ObservableObject {
         if !force, let last = lastLibraryLoad, Date().timeIntervalSince(last) < 30 {
             return
         }
-        if loopbackMode == .external {
+        if loopbackMode == .external || loopbackMode == .wireGuard {
+            if loopbackMode == .wireGuard {
+                await startWireGuardProxyIfNeeded()
+            }
             guard let probe = await runPairingProbe(showReceipt: false),
                   probe.transportOk,
                   probe.sessionOk,
@@ -889,16 +897,84 @@ final class ZeroStoreService: ObservableObject {
 
     func setLoopbackMode(_ mode: LoopbackMode) async {
         guard mode != loopbackMode else { return }
+        if loopbackMode == .wireGuard && mode != .wireGuard {
+            stopWireGuardProxy()
+        }
         loopbackMode = mode
         UserDefaults.standard.set(mode.rawValue, forKey: "zerostore.loopback_mode")
         loopbackHint = nil
+        if mode == .wireGuard {
+            await startWireGuardProxyIfNeeded()
+        }
         await refreshTunnelStatus(forceProbe: true)
     }
 
-    /// In external mode this probes the LocalDevVPN/StosVPN route without ever
-    /// touching `NETunnelProviderManager`, which free Apple IDs cannot use.
+    func startWireGuardProxyIfNeeded() async {
+        guard let engine else { return }
+        if engine.isWireguardProxyRunning() {
+            wireGuardProxyRunning = true
+            return
+        }
+        do {
+            let endpoint = try await engine.startWireguardProxy()
+            wireGuardProxyEndpoint = endpoint
+            wireGuardProxyRunning = true
+        } catch {
+            wireGuardProxyRunning = false
+            loopbackHint = "WireGuard loopback proxy failed to start: \(error.localizedDescription)"
+        }
+    }
+
+    func stopWireGuardProxy() {
+        engine?.stopWireguardProxy()
+        wireGuardProxyRunning = false
+    }
+
+    func exportWireGuardConfig() -> URL? {
+        guard let engine else {
+            errorMessage = "ZeroStore engine failed to initialize. Reinstall the app."
+            return nil
+        }
+        do {
+            let text = try engine.getOrCreateWireguardConfig()
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ZeroStore.conf")
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            statusMessage = "Exported ZeroStore.conf — import it into the WireGuard app and turn it ON."
+            return url
+        } catch {
+            errorMessage = "Could not export WireGuard config: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    func cleanupWireGuardConfig(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Probes the active loopback route (WireGuard EMProxy, LocalDevVPN/StosVPN, or built-in tunnel).
     func refreshTunnelStatus(forceProbe: Bool = false) async {
         switch loopbackMode {
+        case .wireGuard:
+            await startWireGuardProxyIfNeeded()
+            guard loopbackStatus != .checking else { return }
+            if engine != nil, hasAnyPairingRecord {
+                loopbackStatus = .checking
+                _ = await runPairingProbe(showReceipt: false)
+                return
+            }
+            loopbackStatus = .checking
+            let reachable = await Self.probeLoopback(host: loopbackIP)
+            tunnelConnected = reachable
+            if reachable {
+                loopbackStatus = .reachable
+                loopbackHint = nil
+            } else {
+                loopbackStatus = .unreachable(
+                    "No response from \(loopbackIP):\(LoopbackProbe.lockdowndPort)"
+                )
+                loopbackHint = "Export ZeroStore.conf below, import it into the free WireGuard app, turn the tunnel ON, then tap Check Connection."
+            }
         case .external:
             guard loopbackStatus != .checking else { return }
             if engine != nil, hasAnyPairingRecord {
@@ -1078,12 +1154,15 @@ final class ZeroStoreService: ObservableObject {
             signerErrorMessage = Self.lockdownPairingHint
             return
         }
+        if loopbackMode == .wireGuard {
+            await startWireGuardProxyIfNeeded()
+        }
         if loopbackMode == .builtIn {
             if !tunnelConnected {
                 await refreshTunnelStatus(forceProbe: true)
             }
             guard tunnelConnected else {
-                signerErrorMessage = loopbackHint ?? "Loopback is offline. Turn on LocalDevVPN and retry."
+                signerErrorMessage = loopbackHint ?? "Loopback is offline. Turn on WireGuard / LocalDevVPN and retry."
                 return
             }
         }
@@ -1226,6 +1305,9 @@ final class ZeroStoreService: ObservableObject {
             errorMessage = Self.lockdownPairingHint
             return 0
         }
+        if loopbackMode == .wireGuard {
+            await startWireGuardProxyIfNeeded()
+        }
         if loopbackMode == .builtIn {
             if !tunnelConnected {
                 await refreshTunnelStatus(forceProbe: true)
@@ -1234,7 +1316,7 @@ final class ZeroStoreService: ObservableObject {
                 statusMessage = nil
                 errorMessage = nil
                 if loopbackHint == nil {
-                    loopbackHint = "Loopback is offline. Turn on LocalDevVPN (External VPN mode) and retry."
+                    loopbackHint = "Loopback is offline. Turn on WireGuard (with ZeroStore.conf) or LocalDevVPN and retry."
                 }
                 return 0
             }

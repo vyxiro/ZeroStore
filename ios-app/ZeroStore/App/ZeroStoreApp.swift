@@ -70,6 +70,7 @@ private extension UIApplication {
 @main
 struct ZeroStoreApp: App {
     @UIApplicationDelegateAdaptor(ZeroStoreAppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var service = ZeroStoreService.shared
     @State private var selectedTab: ZeroStoreTab = .library
     @State private var pendingExternalIPA: URL?
@@ -138,6 +139,13 @@ struct ZeroStoreApp: App {
             }
             .onOpenURL { url in
                 handleIncomingFileURL(url)
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active && service.loopbackMode == .wireGuard {
+                    Task {
+                        await service.startWireGuardProxyIfNeeded()
+                    }
+                }
             }
         }
     }

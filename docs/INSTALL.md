@@ -57,16 +57,22 @@ Download the installer for your OS from the [**Latest GitHub Release**](https://
 
 ---
 
-## 4. Enable `LocalDevVPN` (for On-Device Installs & 7-Day Refreshes)
+## 4. Enable Loopback VPN: **WireGuard** (Recommended Worldwide)
 
-Free Apple IDs cannot use the built-in `NEPacketTunnelProvider` extension, so ZeroStore defaults to **External VPN mode**:
+Because **LocalDevVPN** and **StosVPN** were removed from the App Store, **ZeroStore `v1.1.0`+** ships with a **built-in pure-Rust WireGuard loopback proxy** (`127.0.0.1:51820`, powered by Cloudflare's `boringtun`):
 
-1. Install **LocalDevVPN** (or **StosVPN**) from the App Store / repo.
-2. Turn **LocalDevVPN ON** when installing or refreshing apps on-device.
-3. Open **ZeroStore → Setup** and verify:
+1. Install the free official [**WireGuard** app](https://apps.apple.com/app/wireguard/id1441195209) from the App Store.
+2. Open **ZeroStore → Setup** and select **WireGuard** (default for free Apple IDs).
+3. Tap **Export ZeroStore.conf (WireGuard)** and import/share it into the **WireGuard** app.
+   - *(Note: `ZeroStore.conf` only routes `10.7.0.1/32` — your normal Wi-Fi / cellular internet is untouched.)*
+4. Turn the **ZeroStore** tunnel **ON** in the WireGuard app.
+5. Return to **ZeroStore → Setup** and tap **Check Connection**:
    - Loopback status shows **Loopback Active** (green)
    - Pairing shows **Yes**
-4. Once you turn LocalDevVPN **OFF**, your sideloaded apps **stay visible** in **My Apps** with a subtle **`Saved offline`** badge!
+6. Once you turn WireGuard **OFF**, your sideloaded apps **stay visible** in **My Apps** with a subtle **`Saved offline`** badge!
+
+> **Already have LocalDevVPN / StosVPN?** Switch the segmented picker in **Setup** to **LocalDevVPN** — it continues working normally.  
+> **Paid Apple Developer account?** Switch to **Built-in** to use `TunnelExtension.appex` with no separate VPN app at all.
 
 ---
 

@@ -52,7 +52,9 @@ Common Apple GrandSlam, Developer Portal, Anisette, and iOS install errors and h
 - **Fix:** Run **`ZeroLoader → One-Click Install`** over USB to generate and inject both `.mobiledevicepairing` and `.rppairing` (RemotePairing + CDTunnel + RSD). Ensure **LocalDevVPN** is enabled when refreshing on-device.
 
 ### `My Apps` says `Saved offline` / `Loopback unreachable`
-- **Meaning:** `LocalDevVPN` (or `StosVPN`) is turned off. Your sideloaded apps remain visible from ZeroStore's local cache; simply turn **LocalDevVPN ON** before tapping **Refresh All 7-Day Apps** or installing a new `.ipa`.
+- **Meaning:** Your loopback VPN (**WireGuard** with `ZeroStore.conf` or **LocalDevVPN**) is turned off. Your sideloaded apps remain visible from ZeroStore's local cache.
+- **Fix (WireGuard — works worldwide):** Open **Setup → WireGuard**, confirm **Proxy Running (`127.0.0.1:51820`)** (tap **Restart** if iOS suspended it), make sure **ZeroStore** tunnel is **ON** in the official **WireGuard** app, and tap **Check Connection**.
+- **Fix (LocalDevVPN):** If you previously downloaded LocalDevVPN, switch to **LocalDevVPN** mode and turn it ON.
 
 ### Keyboard won't close inside ZeroStore
 - **Fix:** Update to **ZeroStore `v1.0.0`+** (`e3c6eca` or newer), which adds a global **`Done`** button above the keyboard, **scroll-to-dismiss**, and **tap-outside-to-dismiss** on every tab.
