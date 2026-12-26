@@ -968,9 +968,11 @@ final class ZeroStoreService: ObservableObject {
 
     // MARK: - Library, Signing & 7-Day Refresh
 
-    /// Signs the IPA. `signIpa` handles nested bundles internally when the
-    /// Rust engine supports them; there is no separate per-extension profile
-    /// API in the current bindings, so we delegate straight to `signIpa`.
+    /// Signs with per-extension provisioning profiles when the IPA contains
+    /// nested `.appex`/Watch bundles (e.g. `LiveContainer`'s `LiveProcess.appex`
+    /// or ZeroStore's own `TunnelExtension.appex`), so each nested bundle gets
+    /// its own `embedded.mobileprovision` and entitlement scope. Falls back to
+    /// plain `signIpa` when there are none.
     private func signWithExtensionProfiles(
         config: SignConfig,
         appleID: String,
@@ -982,7 +984,24 @@ final class ZeroStoreService: ObservableObject {
         guard let engine else {
             throw ZeroStoreError.Keychain(message: "ZeroStoreEngine unavailable")
         }
-        return try engine.signIpa(config: config)
+        let extensions = (try? engine.inspectIpaExtensions(
+            ipaPath: config.inputIpaPath,
+            targetRootBundleId: targetBundleID
+        )) ?? []
+        guard !extensions.isEmpty else {
+            return try engine.signIpa(config: config)
+        }
+        let targets = extensions.map {
+            ExtensionTarget(bundleId: $0.bundleId, appName: $0.displayName)
+        }
+        let profiles = try await engine.prepareExtensionProfiles(
+            appleId: appleID,
+            teamId: teamID,
+            udid: udid,
+            deviceName: deviceName,
+            extensions: targets
+        )
+        return try engine.signIpaWithExtensions(config: config, extensionProfiles: profiles)
     }
 
     func refreshInstalledAppsList() async {
