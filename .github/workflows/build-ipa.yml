@@ -44,23 +44,18 @@ jobs:
         working-directory: core-rust
         run: cargo check --bin zerostore-cli
 
-  repo-core-tests:
-    name: RepoCore Swift Tests
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Run swift test
-        run: swift test --package-path ios-app/RepoCore
-
   build-ios-ipa:
     name: Build XCFramework & Unsigned IPA
     runs-on: macos-latest
-    needs: [rust-tests, repo-core-tests]
+    needs: [rust-tests]
     outputs:
       version: ${{ steps.meta.outputs.version }}
       sha256: ${{ steps.meta.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Run RepoCore Swift Tests
+        run: swift test --package-path ios-app/RepoCore
 
       - name: Install Rust toolchain & iOS target
         uses: dtolnay/rust-toolchain@stable
