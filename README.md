@@ -1,41 +1,136 @@
-# ZeroStore
+<div align="center">
 
-**ZeroStore** is a 100% free, open-source iOS on-device sideloader built with a deterministic Rust core (`core-rust`) and a native Swift 6 / SwiftUI app (`ios-app`), engineered to permanently eliminate the Apple GrandSlam login lottery (`-80045`, `502`, `503` errors).
+![ZeroStore Banner](docs/banner.png)
 
-## Key Features
+<p>
+  <a href="https://github.com/vyxiro/ZeroStore/releases/latest"><img src="https://img.shields.io/github/v/release/vyxiro/ZeroStore?style=flat-square&color=0A84FF&label=Release" alt="Latest Release" /></a>
+  <a href="https://github.com/vyxiro/ZeroStore/actions/workflows/build-ipa.yml"><img src="https://img.shields.io/github/actions/workflow/status/vyxiro/ZeroStore/build-ipa.yml?branch=main&style=flat-square&label=iOS%20IPA" alt="iOS Build Status" /></a>
+  <a href="https://github.com/vyxiro/ZeroStore/actions/workflows/build-desktop.yml"><img src="https://img.shields.io/github/actions/workflow/status/vyxiro/ZeroStore/build-desktop.yml?branch=main&style=flat-square&label=ZeroLoader" alt="ZeroLoader Build Status" /></a>
+  <img src="https://img.shields.io/badge/Platform-iOS%2016%2B%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-18181B?style=flat-square" alt="Platforms" />
+</p>
 
-- **Zero-Lottery Deterministic Auth (`core-rust/src/auth/`)**
-  - **Dynamic Remote Client Config**: Fetches [config/client-config.json](config/client-config.json) on launch with `ETag` caching + offline fallback. Remote and user-supplied headers are **never overwritten** by hardcoded defaults during `fetch_client_info()` or login retries, with per-endpoint mappings (`GsService2` vs `loginDelegates` vs `developerPortal`).
-  - **Windows-First ADI Provisioning & Smart Failover**: Defaults to `<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.akd/1.0)>` and automatically fails over across prioritized Anisette V3 nodes (with exponential backoff + jitter) upon `502`, `503`, `504`, or `-80045`.
-  - **Per-User Keychain Isolation**: Isolates `adi.pb`, `device_id`, `X-Apple-I-MD-M`, and 365-day development certificate + private key per Apple ID inside the iOS Keychain (`kSecAttrAccessibleAfterFirstUnlock`). Routine 7-day refreshes renew only `.mobileprovision` profiles.
-  - **One-Tap `repair_session()`**: Purges stale GS tokens while preserving `adi.pb` and cached 365-day certificates.
-- **PC & Non-PC Universal Compatibility**
-  - **PC Loaders**: Compatible with **iLoader**, **Impactor (PlumeImpactor)**, and **Sideloadly**, with `UIFileSharingEnabled` auto-scanning `Documents/` for `.mobiledevicepairing` / `.rppairing` files plus Files / Share Sheet import.
-  - **Non-PC On-Device Loopback & iOS 27+ Pairing**: Defaults to **External VPN** (LocalDevVPN / StosVPN on `10.7.0.1`, no Network Extension entitlement needed) with the bundled `TunnelExtension` (`NEPacketTunnelProvider`) as an opt-in for paid Apple IDs, plus an iOS 27+ 6-digit wireless debugging pairing wizard (`RemotePairingClient`). `ZEROSTORE_INCLUDE_TUNNEL=0 bash ios-app/generate-project.sh` strips the extension so free-ID builds ship with one App ID.
-- **On-Device IPA Signing, Tweak Injection & Auto-Refresh**
-  - Bundle ID & display name customization, `.dylib` and `.deb` (`ar` + `data.tar.gz`/`xz`) extraction, Mach-O `LC_LOAD_DYLIB` patching, and `apple-codesign` bundle signing.
-  - `BGAppRefreshTask` + Apple Shortcuts `RefreshAllAppsIntent` for silent daily charger-connected refreshes.
+**Open-source on-device iOS sideloader (`ZeroStore`) + cross-platform desktop companion (`ZeroLoader`).**  
+Built with a deterministic Rust core (`core-rust`), native SwiftUI (`ios-app`), and Tauri v2 (`desktop-loader`).
+
+[Download Latest Release](https://github.com/vyxiro/ZeroStore/releases/latest) · [Install Guide](docs/INSTALL.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Security & Privacy](docs/SECURITY.md)
+
+</div>
+
+---
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/my-apps.jpg" width="270" alt="ZeroStore My Apps & 7-Day Refresh" />
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/screenshots/store.jpg" width="270" alt="ZeroStore App Store Repos" />
+</p>
+
+> *Tip: Update screenshots anytime — never include Apple ID emails, Team IDs, or certificate serials.*
+
+---
+
+## Highlights
+
+- **Deterministic Apple Auth (`core-rust/src/auth/`)**
+  - **Dynamic Remote Client Config (`schemaVersion: 8`):** Fetches [config/client-config.json](config/client-config.json) with ETag caching and downgrade protection.
+  - **Automatic `-29004` Identity Rotation:** Automatically rotates `adi.pb` + `Device ID` across up to **4 fresh identities** and healthy Anisette V3 nodes (`ani.iloader.app`, `ani3.stikstore.app`, `ani.stikstore.app`, `ani.jkcoxson.com`, `mac-ani.jkcoxson.com`, etc.) with **no lockout cooldown** on `-29004`.
+  - **Explicit `Reset Anisette` & `Show/Hide Password`:** One-click fresh Device ID without losing your cached 365-day certificate.
+  - **Silent `Portal(1100)` Renewal:** Attempts passwordless `o="apptokens"` renewal automatically before asking to re-login.
+  - **Session Lock & Per-User Keychain Isolation:** Keeps working sessions protected from accidental re-logins; isolates `adi.pb`, tokens, and 365-day certs per Apple ID.
+- **`ZeroLoader` Desktop Companion (`desktop-loader/`)**
+  - One-click USB bootstrap that installs `ZeroStore`, generates/injects pairing records (`.mobiledevicepairing` + `.rppairing` for iOS 17.4–26+), and syncs your live login (`zerostore-session.zsbundle`) — **zero phone login needed**.
+  - Drag-and-drop direct `.ipa` signing with `.dylib`/`.deb` tweaks, custom Bundle ID/name, certificate & App ID manager, `.p12` + session export/import, and Home Wi-Fi refresh relay.
+- **Fast On-Device Signing, Extensions & 7-Day Auto-Refresh (`ios-app/`)**
+  - **Real App Icons (Offline Cached):** Extracts and caches icons directly from `.ipa` archives and `Bundle.main`.
+  - **Sideloaded-Only `My Apps` + Offline Cache:** Keeps your sideloaded apps visible with a `Saved offline` badge even when **LocalDevVPN is off** — no App Store or system app clutter.
+  - **No Ghost Reinstalls:** Automatically detects apps you uninstalled from the Home Screen and prunes their cached `.ipa` before refreshing.
+  - **Per-Extension Provisioning Profiles:** Signs nested `.appex`/Watch bundles (e.g. `LiveContainer`'s `LiveProcess.appex`, `ZeroStore`'s `TunnelExtension.appex`) cleanly — no `0xe8008015`.
+  - **Fast Refresh & Smooth Animations:** Caches device/team lookups per batch, uses fast ZIP repacking (`Stored` for media, deflate level 1 otherwise), and displays orbital ring + 4-step pipeline animations with haptic completion.
+  - **LiveContainer JIT-less Compatible:** Export your shared 365-day `.p12` directly from **Account → Export .p12** without revoking or rotating anything.
+  - **Tweak Injection & Automation:** `.dylib`/`.deb` injection via `LC_LOAD_DYLIB`, `BGAppRefreshTask`, and Apple Shortcuts **Refresh All Sideloaded Apps**.
+
+---
+
+## Quick Start (Recommended: `ZeroLoader` One-Click Install)
+
+1. **Install USB prerequisites**
+   - **Windows 10/11:** Install [iTunes from Apple](https://www.apple.com/itunes/download/win64) *(avoid the Microsoft Store version)* or Apple Devices so `Apple Mobile Device Service` is running.
+   - **macOS:** Built-in `usbmuxd` (nothing extra needed).
+   - **Linux:** Install `usbmuxd` and `libimobiledevice`.
+2. **Download `ZeroLoader`** from [**Releases → Latest**](https://github.com/vyxiro/ZeroStore/releases/latest):
+   - Windows: `ZeroLoader_0.1.0_x64-setup.exe` or `.msi`
+   - macOS (Apple Silicon): `ZeroLoader_0.1.0_aarch64.dmg`
+   - Linux: `ZeroLoader_0.1.0_amd64.AppImage` or `.deb`
+3. **Connect your iPhone via USB** and tap **Trust** (enter your passcode).
+4. **Sign In** inside `ZeroLoader` (consider using a **dedicated secondary Apple ID** for sideloading).
+5. Click **`One-Click Install`** — `ZeroLoader` downloads the latest `ZeroStore.ipa`, signs it with your 365-day cert, installs it, and pushes your live session + pairing files.
+6. On your iPhone:
+   - Trust the developer profile in **Settings → General → VPN & Device Management**
+   - Turn ON **Settings → Privacy & Security → Developer Mode** *(click **Reveal Dev Mode** in `ZeroLoader` if hidden)*
+   - Install **LocalDevVPN** (or **StosVPN**) and turn it **ON** whenever installing or refreshing apps on-device
+7. Open **ZeroStore** — you are **already signed in and paired**.
+
+> **Full walkthrough:** [docs/INSTALL.md](docs/INSTALL.md) (includes manual `.ipa` install, **LiveContainer JIT-less `.p12` export**, Shortcuts automation, and updating).
+
+---
+
+## Using `LiveContainer` (JIT-less Mode)
+
+1. Open **ZeroStore → Account → Signing Certificate (.p12)**.
+2. Enter a password and tap **Export .p12** → save to **Files → On My iPhone**.
+3. Open **LiveContainer → Settings → JIT-less → Import Certificate** and pick that `.p12`.
+
+ZeroStore and LiveContainer will share the **same 365-day certificate** with no revoking or conflicts.
+
+---
+
+## Troubleshooting
+
+See the full reference in [**docs/TROUBLESHOOTING.md**](docs/TROUBLESHOOTING.md):
+
+| Issue | Quick Fix |
+|---|---|
+| `-29004` environment mismatch | Auto-rotates up to 4 identities with no cooldown; or click **Reset Anisette** |
+| `-20970` / `-20209` | Verify primary email & status at [account.apple.com](https://account.apple.com) / [iforgot.apple.com](https://iforgot.apple.com) |
+| `Portal(1100)` expired session | Auto-renews via `apptokens`; otherwise re-run **ZeroLoader → One-Click Install** |
+| `0xe8008015` on `.appex` | Update to `v1.0.0`+ (per-extension provisioning profiles built in) |
+| `My Apps` says `Saved offline` | Turn **LocalDevVPN ON** before refreshing or installing |
+| Windows taskbar shows old icon | Restart Explorer after clearing `%LOCALAPPDATA%\Microsoft\Windows\Explorer\iconcache*.db` |
+
+---
+
+## Security & Privacy
+
+- **100% local credential storage** (iOS Keychain / OS app data directory).
+- **Zero telemetry or third-party credential uploads.** Passwords go directly to Apple over TLS pinned with Apple Root CAs (`Root`, `G2`, `G3`).
+- Official release binaries are built inside clean ephemeral GitHub Actions runners.
+- Full policy: [docs/SECURITY.md](docs/SECURITY.md).
+
+---
 
 ## Repository Layout
 
 ```text
 ZeroStore/
-├── core-rust/                  # Rust core compiled to ZeroStoreCore.xcframework
-├── ios-app/                    # Swift 6 / SwiftUI app + TunnelExtension
+├── branding/                   # Official unified SVG emblem (ZeroStore & ZeroLoader)
+├── core-rust/                  # Shared Rust core (auth, portal, signer, device installer)
+├── desktop-loader/             # Tauri v2 companion app (Windows / macOS / Linux)
+├── ios-app/                    # Native SwiftUI app + optional TunnelExtension
 ├── config/
-│   ├── client-config.json      # Dynamic remote Apple client-info & failover config
+│   ├── client-config.json      # Dynamic remote Apple client-info & Anisette V3 failover
+│   ├── default-repos.json      # Pre-configured app source repositories
 │   └── source.json             # AltStore / iLoader compatible repo manifest
-├── scripts/
-│   └── generate_source.py      # Generates/updates source.json from a built .ipa
-└── .github/workflows/
-    └── build-ipa.yml           # Free GitHub Actions CI -> unsigned ZeroStore.ipa
+├── docs/                       # Install, troubleshooting, security guides & screenshots
+├── scripts/                    # IPA build & source.json generation scripts
+└── .github/workflows/          # CI/CD: unsigned ZeroStore.ipa, Pages & desktop releases
 ```
 
+---
 
-## Windows Smoke-Test CLI (`zerostore-cli`)
+## Building from Source & CLI
 
-Test live Anisette Windows-ADI failover, remote config fetching, and Apple GrandSlam login directly from Windows PowerShell:
-
+### Smoke-Test CLI (`zerostore-cli`)
 ```powershell
 cd core-rust
 cargo run --bin zerostore-cli -- config
@@ -44,8 +139,29 @@ cargo run --bin zerostore-cli -- login --apple-id you@example.com
 cargo run --bin zerostore-cli -- repair --apple-id you@example.com
 ```
 
-## Cloud macOS Build & GitHub Pages Hosting
+### Run Unit Tests
+```powershell
+cargo test --manifest-path core-rust/Cargo.toml --lib
+```
 
-Push to `main` (or tag `v1.0.0`) to trigger [.github/workflows/build-ipa.yml](.github/workflows/build-ipa.yml):
-- Builds `libzerostore_core.a` (`aarch64-apple-ios`), generates Swift UniFFI bindings, packages `ZeroStoreCore.xcframework`, builds the unsigned `ZeroStore.ipa`, and uploads it as an artifact (plus attaches it to a GitHub Release on `v*` tags).
-- Deploys `client-config.json`, `source.json`, and `ZeroStore.ipa` to **GitHub Pages** (`Settings -> Pages -> Source: GitHub Actions`).
+### Build `ZeroLoader` Desktop App
+```powershell
+cd desktop-loader
+npm ci
+npm run tauri build
+```
+
+### Build Unsigned `ZeroStore.ipa` (macOS)
+```bash
+chmod +x scripts/build-ios-ipa.sh
+./scripts/build-ios-ipa.sh
+```
+*(Set `ZEROSTORE_INCLUDE_TUNNEL=0` for a single-App-ID free-account build without `TunnelExtension.appex`.)*
+
+---
+
+## Links
+
+- **GitHub Pages (Live Feed & Config):** [https://vyxiro.github.io/ZeroStore/](https://vyxiro.github.io/ZeroStore/)
+- **AltStore / SideStore / iLoader Repo URL:** `https://vyxiro.github.io/ZeroStore/source.json`
+- **Remote Config JSON:** `https://vyxiro.github.io/ZeroStore/client-config.json`
