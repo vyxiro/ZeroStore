@@ -193,6 +193,7 @@ final class ZeroStoreService: ObservableObject {
         }
         _ = try? await engine.refreshRemoteConfig()
         refreshCachedArchiveList()
+        await ensureSelfArchiveUpToDate(in: refreshCacheDirectory())
         loadCachedAppIcons()
         anisetteNodes = await engine.checkAnisetteNodesHealth()
         if loopbackMode == .wireGuard {
@@ -1333,7 +1334,7 @@ final class ZeroStoreService: ObservableObject {
         }
 
         let signedDir = refreshCacheDirectory()
-        ensureSelfArchiveIfPossible(in: signedDir)
+        await ensureSelfArchiveUpToDate(in: signedDir)
 
         // Query live installed apps ONCE before refreshing so any app the user uninstalled
         // from the Home Screen is skipped and its cached `.ipa` pruned instead of reinstalled!
@@ -1352,7 +1353,9 @@ final class ZeroStoreService: ObservableObject {
         let archives = ((try? FileManager.default.contentsOfDirectory(
             at: signedDir,
             includingPropertiesForKeys: nil
-        )) ?? []).filter { $0.pathExtension.lowercased() == "ipa" }
+        )) ?? []).filter {
+            $0.pathExtension.lowercased() == "ipa" && !$0.lastPathComponent.hasPrefix("tmp-")
+        }
         refreshCachedArchiveList()
 
         guard !archives.isEmpty else {
@@ -1436,8 +1439,9 @@ final class ZeroStoreService: ObservableObject {
                 )
                 progressPercent = baseProgress + sliceWidth * 0.42
                 progressStage = "Signing \(meta.appName)…"
-                let outURL = ipa.deletingLastPathComponent()
-                    .appendingPathComponent("tmp-\(ipa.lastPathComponent)")
+                let outURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("zerostore-refresh-\(UUID().uuidString)-\(ipa.lastPathComponent)")
+                defer { try? FileManager.default.removeItem(at: outURL) }
                 let cfg = SignConfig(
                     inputIpaPath: ipa.path,
                     outputIpaPath: outURL.path,
@@ -1474,8 +1478,12 @@ final class ZeroStoreService: ObservableObject {
                     ipaPath: outURL.path,
                     callback: installCB
                 )
-                try? FileManager.default.removeItem(at: ipa)
-                try? FileManager.default.moveItem(at: outURL, to: ipa)
+                if FileManager.default.fileExists(atPath: outURL.path) {
+                    try? FileManager.default.removeItem(at: ipa)
+                    if (try? FileManager.default.moveItem(at: outURL, to: ipa)) == nil {
+                        try? FileManager.default.copyItem(at: outURL, to: ipa)
+                    }
+                }
                 extractAndCacheIcon(fromIPA: ipa, bundleID: meta.bundleId)
                 initialItems[index].state = .done
                 refreshItems = initialItems
@@ -1598,27 +1606,101 @@ final class ZeroStoreService: ObservableObject {
 
     func refreshCachedArchiveList() {
         let dir = refreshCacheDirectory()
-        let files = (try? FileManager.default.contentsOfDirectory(
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(
             at: dir,
             includingPropertiesForKeys: nil
         )) ?? []
-        cachedRefreshBundleIDs = Set(
-            files
-                .filter { $0.pathExtension.lowercased() == "ipa" }
-                .map { $0.deletingPathExtension().lastPathComponent }
-        )
+        var validIDs: Set<String> = []
+        for url in files where url.pathExtension.lowercased() == "ipa" {
+            if url.lastPathComponent.hasPrefix("tmp-") {
+                try? fm.removeItem(at: url)
+                continue
+            }
+            validIDs.insert(url.deletingPathExtension().lastPathComponent)
+        }
+        cachedRefreshBundleIDs = validIDs
     }
 
-    /// Packs the running `ZeroStore.app` bundle into `Documents/SignedApps/<selfBundleID>.ipa`
-    /// when missing, so USB-bootstrapped installs can refresh ZeroStore in-place without
-    /// requiring a separate copy in `SignedApps/`.
-    private func ensureSelfArchiveIfPossible(in dir: URL) {
-        let selfArchive = dir.appendingPathComponent("\(selfBundleID).ipa")
-        guard !FileManager.default.fileExists(atPath: selfArchive.path) else { return }
-        do {
-            try IPAStaging.packInstalledAppBundle(appURL: Bundle.main.bundleURL, to: selfArchive)
-        } catch {
-            // Non-fatal; other cached apps can still refresh.
+    private static let selfArchiveMarkerKey = "zerostore.self_archive_marker"
+    private var selfArchiveTask: Task<Void, Never>?
+
+    /// Fingerprint of the currently running `ZeroStore.app` bundle. Any upgrade
+    /// (even with the same marketing version string) changes executable size/mtime
+    /// or `Info.plist` mtime, invalidating the cached self-refresh archive so
+    /// refreshing never downgrades ZeroStore back to an older build.
+    private func currentAppBundleMarker() -> String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let shortVersion = (info["CFBundleShortVersionString"] as? String) ?? "unknown"
+        let buildVersion = (info["CFBundleVersion"] as? String) ?? "unknown"
+        let fm = FileManager.default
+        var execSize: Int64 = 0
+        var execMtime: Int64 = 0
+        if let execURL = Bundle.main.executableURL,
+           let attrs = try? fm.attributesOfItem(atPath: execURL.path)
+        {
+            execSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            if let date = attrs[.modificationDate] as? Date {
+                execMtime = Int64(date.timeIntervalSince1970)
+            }
+        }
+        var plistMtime: Int64 = 0
+        if let plistURL = Bundle.main.url(forResource: "Info", withExtension: "plist"),
+           let attrs = try? fm.attributesOfItem(atPath: plistURL.path),
+           let date = attrs[.modificationDate] as? Date
+        {
+            plistMtime = Int64(date.timeIntervalSince1970)
+        }
+        return "\(selfBundleID)|\(shortVersion)|\(buildVersion)|\(execSize)|\(execMtime)|\(plistMtime)"
+    }
+
+    /// Ensures `Documents/SignedApps/<selfBundleID>.ipa` matches the currently
+    /// running `ZeroStore.app` bundle. Re-packs whenever missing or stale (e.g.
+    /// after upgrading ZeroStore via ZeroLoader or another installer).
+    private func ensureSelfArchiveUpToDate(in dir: URL) async {
+        if let existing = selfArchiveTask {
+            await existing.value
+            return
+        }
+        let selfID = selfBundleID
+        let selfArchive = dir.appendingPathComponent("\(selfID).ipa")
+        let marker = currentAppBundleMarker()
+        let savedMarker = UserDefaults.standard.string(forKey: Self.selfArchiveMarkerKey)
+        if FileManager.default.fileExists(atPath: selfArchive.path), savedMarker == marker {
+            return
+        }
+
+        let appURL = Bundle.main.bundleURL
+        let task = Task<Void, Never> { [weak self] in
+            let packed = await Task.detached(priority: .utility) { () -> Bool in
+                // Remove stale archive first so a failed pack can never downgrade ZeroStore on refresh.
+                try? FileManager.default.removeItem(at: selfArchive)
+                do {
+                    try IPAStaging.packInstalledAppBundle(appURL: appURL, to: selfArchive)
+                    return true
+                } catch {
+                    return false
+                }
+            }.value
+            guard let self else { return }
+            if packed {
+                UserDefaults.standard.set(marker, forKey: Self.selfArchiveMarkerKey)
+                self.refreshSelfAppIcon()
+            }
+            self.refreshCachedArchiveList()
+            self.selfArchiveTask = nil
+        }
+        selfArchiveTask = task
+        await task.value
+    }
+
+    private func refreshSelfAppIcon() {
+        let dir = appIconsCacheDirectory()
+        if let selfData = IPAStaging.extractBundleIcon(fromAppBundle: Bundle.main.bundleURL),
+           let img = UIImage(data: selfData)
+        {
+            appIcons[selfBundleID] = img
+            try? selfData.write(to: dir.appendingPathComponent("\(selfBundleID).png"))
         }
     }
 
