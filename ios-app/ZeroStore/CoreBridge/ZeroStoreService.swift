@@ -292,6 +292,7 @@ final class ZeroStoreService: ObservableObject {
                 installedApps = list
                 showingCachedApps = false
                 mergeSelfEntryIfNeeded()
+                pruneOrphanedRefreshArchives(installedBundleIDs: Set(list.map(\.bundleId)))
                 persistInstalledAppsCache()
                 refreshCachedAppIconsFromArchives()
             }
@@ -315,6 +316,7 @@ final class ZeroStoreService: ObservableObject {
             installedApps = list
             showingCachedApps = false
             mergeSelfEntryIfNeeded()
+            pruneOrphanedRefreshArchives(installedBundleIDs: Set(list.map(\.bundleId)))
             persistInstalledAppsCache()
             refreshCachedAppIconsFromArchives()
         }
@@ -1005,7 +1007,9 @@ final class ZeroStoreService: ObservableObject {
             targetRootBundleId: targetBundleID
         )) ?? []
         guard !extensions.isEmpty else {
-            return try engine.signIpa(config: config)
+            return try await Task.detached(priority: .userInitiated) {
+                try engine.signIpa(config: config)
+            }.value
         }
         let targets = extensions.map {
             ExtensionTarget(bundleId: $0.bundleId, appName: $0.displayName)
@@ -1017,7 +1021,9 @@ final class ZeroStoreService: ObservableObject {
             deviceName: deviceName,
             extensions: targets
         )
-        return try engine.signIpaWithExtensions(config: config, extensionProfiles: profiles)
+        return try await Task.detached(priority: .userInitiated) {
+            try engine.signIpaWithExtensions(config: config, extensionProfiles: profiles)
+        }.value
     }
 
     func refreshInstalledAppsList() async {
@@ -1040,12 +1046,14 @@ final class ZeroStoreService: ObservableObject {
         defer { isBusy = false }
 
         do {
-            installedApps = try await engine.listInstalledApps(
+            let liveList = try await engine.listInstalledApps(
                 pairingBytes: conn.bytes,
                 loopbackIp: conn.endpoint
             )
+            installedApps = liveList
             showingCachedApps = false
             mergeSelfEntryIfNeeded()
+            pruneOrphanedRefreshArchives(installedBundleIDs: Set(liveList.map(\.bundleId)))
             persistInstalledAppsCache()
             refreshCachedAppIconsFromArchives()
             lastLibraryLoad = Date()
@@ -1244,6 +1252,21 @@ final class ZeroStoreService: ObservableObject {
 
         let signedDir = refreshCacheDirectory()
         ensureSelfArchiveIfPossible(in: signedDir)
+
+        // Query live installed apps ONCE before refreshing so any app the user uninstalled
+        // from the Home Screen is skipped and its cached `.ipa` pruned instead of reinstalled!
+        let liveInstalledList = try? await engine.listInstalledApps(
+            pairingBytes: conn.bytes,
+            loopbackIp: conn.endpoint
+        )
+        if let liveInstalledList, !liveInstalledList.isEmpty {
+            installedApps = liveInstalledList
+            showingCachedApps = false
+            mergeSelfEntryIfNeeded()
+            pruneOrphanedRefreshArchives(installedBundleIDs: Set(liveInstalledList.map(\.bundleId)))
+            persistInstalledAppsCache()
+        }
+
         let archives = ((try? FileManager.default.contentsOfDirectory(
             at: signedDir,
             includingPropertiesForKeys: nil
@@ -1400,7 +1423,18 @@ final class ZeroStoreService: ObservableObject {
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         }
         refreshCachedArchiveList()
-        await refreshInstalledAppsList()
+        if let updatedList = try? await engine.listInstalledApps(
+            pairingBytes: conn.bytes,
+            loopbackIp: conn.endpoint
+        ) {
+            installedApps = updatedList
+            showingCachedApps = false
+            mergeSelfEntryIfNeeded()
+            pruneOrphanedRefreshArchives(installedBundleIDs: Set(updatedList.map(\.bundleId)))
+            persistInstalledAppsCache()
+            refreshCachedAppIconsFromArchives()
+            lastLibraryLoad = Date()
+        }
         if let lastFailure { errorMessage = lastFailure }
         return refreshedCount
     }
@@ -1532,6 +1566,34 @@ final class ZeroStoreService: ObservableObject {
         try? FileManager.default.copyItem(at: signedIPA, to: dest)
         extractAndCacheIcon(fromIPA: dest, bundleID: bundleID)
         refreshCachedArchiveList()
+    }
+
+    /// Removes cached `.ipa` archives (and their cached icon PNGs) for apps that the user has
+    /// uninstalled from the iPhone, so `Refresh All 7-Day Apps` never silently reinstalls them.
+    private func pruneOrphanedRefreshArchives(installedBundleIDs: Set<String>) {
+        guard !installedBundleIDs.isEmpty else { return }
+        let signedDir = refreshCacheDirectory()
+        let iconDir = appIconsCacheDirectory()
+        let fm = FileManager.default
+        let archives = ((try? fm.contentsOfDirectory(
+            at: signedDir,
+            includingPropertiesForKeys: nil
+        )) ?? []).filter { $0.pathExtension.lowercased() == "ipa" }
+
+        var removedAny = false
+        for ipa in archives {
+            let bundleID = ipa.deletingPathExtension().lastPathComponent
+            if bundleID == selfBundleID { continue }
+            if !installedBundleIDs.contains(bundleID) {
+                try? fm.removeItem(at: ipa)
+                try? fm.removeItem(at: iconDir.appendingPathComponent("\(bundleID).png"))
+                appIcons.removeValue(forKey: bundleID)
+                removedAny = true
+            }
+        }
+        if removedAny {
+            refreshCachedArchiveList()
+        }
     }
 
     // MARK: - Offline Installed Apps Cache & Real App Icons

@@ -8,13 +8,62 @@ import UIKit
 /// returns; registering from a SwiftUI `.task` (which runs after launch) throws
 /// `NSInternalInconsistencyException` ("All launch handlers must be registered before
 /// application finishes launching") and aborts the app on first appearance.
-final class ZeroStoreAppDelegate: NSObject, UIApplicationDelegate {
+final class ZeroStoreAppDelegate: NSObject, UIApplicationDelegate, UIGestureRecognizerDelegate {
+    private var installedWindows = NSHashTable<UIWindow>.weakObjects()
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         ZeroStoreApp.registerBackgroundRefresh()
         return true
+    }
+
+    func installKeyboardDismissTapIfNeeded() {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows where !installedWindows.contains(window) {
+                let tap = UITapGestureRecognizer(target: self, action: #selector(handleBackgroundTap(_:)))
+                tap.cancelsTouchesInView = false
+                tap.requiresExclusiveTouchType = false
+                tap.delegate = self
+                window.addGestureRecognizer(tap)
+                installedWindows.add(window)
+            }
+        }
+    }
+
+    @objc private func handleBackgroundTap(_ gesture: UITapGestureRecognizer) {
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        var view = touch.view
+        while let current = view {
+            if current is UITextField || current is UITextView {
+                return false
+            }
+            view = current.superview
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+}
+
+private extension UIApplication {
+    func dismissKeyboard() {
+        sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 }
 
@@ -69,8 +118,19 @@ struct ZeroStoreApp: App {
             }
             .tint(ZeroTheme.accent)
             .preferredColorScheme(.dark)
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        UIApplication.shared.dismissKeyboard()
+                    }
+                    .font(.body.weight(.semibold))
+                }
+            }
             .environmentObject(service)
             .task {
+                appDelegate.installKeyboardDismissTapIfNeeded()
                 // Registration already happened in `didFinishLaunchingWithOptions`;
                 // submitting a request post-launch is allowed.
                 Self.scheduleBackgroundRefresh()

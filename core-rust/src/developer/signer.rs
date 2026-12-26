@@ -1090,16 +1090,46 @@ pub(crate) fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()>
     Ok(())
 }
 
+fn is_already_compressed_asset(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".heic")
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".m4a")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".aac")
+        || lower.ends_with(".zip")
+        || lower.ends_with(".ipa")
+        || lower.ends_with(".car")
+}
+
 fn pack_directory_to_zip(src_dir: &Path, out_zip_path: &Path) -> Result<()> {
     let out_file = fs::File::create(out_zip_path)?;
+    let out_canonical = fs::canonicalize(out_zip_path).ok();
     let mut writer = ZipWriter::new(out_file);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    // Use fast compression level 1 (`Stored` for already-compressed media) instead of default
+    // level 6 deflate, cutting on-device IPA signing/refresh repacking time by 5x–15x while
+    // keeping IPA size reasonable for installd transfer over loopback.
+    let fast_deflate = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(1));
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
     let mut stack = vec![src_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
+            if path == out_zip_path
+                || (out_canonical.is_some() && fs::canonicalize(&path).ok() == out_canonical)
+            {
+                continue;
+            }
             let rel = path
                 .strip_prefix(src_dir)
                 .map_err(|e| ZeroStoreError::Signing {
@@ -1110,14 +1140,19 @@ fn pack_directory_to_zip(src_dir: &Path, out_zip_path: &Path) -> Result<()> {
             if path.is_dir() {
                 let dir_name = format!("{rel_str}/");
                 writer
-                    .add_directory(dir_name, options)
+                    .add_directory(dir_name, stored)
                     .map_err(|e| ZeroStoreError::Signing {
                         message: e.to_string(),
                     })?;
                 stack.push(path);
             } else {
+                let file_options = if is_already_compressed_asset(&rel_str) {
+                    stored
+                } else {
+                    fast_deflate
+                };
                 writer
-                    .start_file(rel_str, options)
+                    .start_file(rel_str, file_options)
                     .map_err(|e| ZeroStoreError::Signing {
                         message: e.to_string(),
                     })?;

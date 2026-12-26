@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rand::rngs::OsRng;
@@ -84,6 +85,12 @@ pub struct DeveloperPortalClient {
     anisette: Arc<AnisetteClient>,
     keychain: Arc<dyn KeychainStore>,
     grandslam: Option<Arc<GrandSlamClient>>,
+    /// In-memory cache of confirmed registered devices (`apple_id|team_id|udid`) so batch
+    /// refreshes don't repeat `listDevices.action` + Anisette for every app and extension.
+    verified_devices: RwLock<BTreeSet<String>>,
+    /// Short-lived (60s) in-memory cache of `listAppIds.action` per `apple_id|team_id` so
+    /// batch refreshes reuse one portal lookup across all apps and nested extensions.
+    cached_app_ids: RwLock<BTreeMap<String, (Instant, Vec<AppIdRecord>)>>,
 }
 
 impl DeveloperPortalClient {
@@ -94,6 +101,8 @@ impl DeveloperPortalClient {
             anisette,
             keychain,
             grandslam: None,
+            verified_devices: RwLock::new(BTreeSet::new()),
+            cached_app_ids: RwLock::new(BTreeMap::new()),
         })
     }
 
@@ -345,6 +354,10 @@ impl DeveloperPortalClient {
         let _ = self
             .post_portal(apple_id, "ios/deleteAppId.action", params)
             .await?;
+        let cache_key = format!("{}|{}", apple_id.to_ascii_lowercase(), team_id);
+        if let Ok(mut guard) = self.cached_app_ids.write() {
+            guard.remove(&cache_key);
+        }
         Ok(())
     }
 
@@ -355,6 +368,17 @@ impl DeveloperPortalClient {
         udid: &str,
         device_name: &str,
     ) -> Result<()> {
+        let cache_key = format!("{}|{}|{}", apple_id.to_ascii_lowercase(), team_id, udid);
+        if self
+            .verified_devices
+            .read()
+            .ok()
+            .map(|g| g.contains(&cache_key))
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+
         let mut params = plist::Dictionary::new();
         params.insert("teamId".into(), plist::Value::String(team_id.to_string()));
         let list_resp = self
@@ -376,6 +400,9 @@ impl DeveloperPortalClient {
             .unwrap_or(false);
 
         if already_registered {
+            if let Ok(mut guard) = self.verified_devices.write() {
+                guard.insert(cache_key);
+            }
             return Ok(());
         }
 
@@ -388,6 +415,9 @@ impl DeveloperPortalClient {
         );
         self.post_portal(apple_id, "ios/addDevice.action", add_params)
             .await?;
+        if let Ok(mut guard) = self.verified_devices.write() {
+            guard.insert(cache_key);
+        }
         Ok(())
     }
 
@@ -398,38 +428,65 @@ impl DeveloperPortalClient {
         bundle_id: &str,
         app_name: &str,
     ) -> Result<AppIdRecord> {
+        let cache_key = format!("{}|{}", apple_id.to_ascii_lowercase(), team_id);
+        let ttl = Duration::from_secs(60);
+        if let Some(hit) = self.cached_app_ids.read().ok().and_then(|g| {
+            let (ts, list) = g.get(&cache_key)?;
+            if ts.elapsed() < ttl {
+                list.iter().find(|rec| rec.identifier == bundle_id).cloned()
+            } else {
+                None
+            }
+        }) {
+            return Ok(hit);
+        }
+
         let mut list_params = plist::Dictionary::new();
         list_params.insert("teamId".into(), plist::Value::String(team_id.to_string()));
         let list_resp = self
             .post_portal(apple_id, "ios/listAppIds.action", list_params)
             .await?;
 
+        let mut fetched_records = Vec::new();
+        let mut matched: Option<AppIdRecord> = None;
         if let Some(arr) = list_resp.get("appIds").and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(d) = item.as_dictionary() {
                     let ident = d
                         .get("identifier")
                         .and_then(|v| v.as_string())
-                        .unwrap_or_default();
-                    if ident == bundle_id {
-                        let app_id_id = d
-                            .get("appIdId")
-                            .and_then(|v| v.as_string())
-                            .unwrap_or_default()
-                            .to_string();
-                        let name = d
-                            .get("name")
-                            .and_then(|v| v.as_string())
-                            .unwrap_or(app_name)
-                            .to_string();
-                        return Ok(AppIdRecord {
-                            app_id_id,
-                            identifier: ident.to_string(),
-                            name,
-                        });
+                        .unwrap_or_default()
+                        .to_string();
+                    if ident.is_empty() {
+                        continue;
                     }
+                    let app_id_id = d
+                        .get("appIdId")
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default()
+                        .to_string();
+                    let name = d
+                        .get("name")
+                        .and_then(|v| v.as_string())
+                        .unwrap_or(app_name)
+                        .to_string();
+                    let rec = AppIdRecord {
+                        app_id_id,
+                        identifier: ident,
+                        name,
+                    };
+                    if rec.identifier == bundle_id {
+                        matched = Some(rec.clone());
+                    }
+                    fetched_records.push(rec);
                 }
             }
+        }
+        if let Ok(mut guard) = self.cached_app_ids.write() {
+            guard.insert(cache_key.clone(), (Instant::now(), fetched_records));
+        }
+        if let Some(found) = matched {
+            return Ok(found);
         }
 
         let mut add_params = plist::Dictionary::new();
@@ -454,7 +511,7 @@ impl DeveloperPortalClient {
                 message: "Missing 'appId' in addAppId response".to_string(),
             })?;
 
-        Ok(AppIdRecord {
+        let created = AppIdRecord {
             app_id_id: app_id_dict
                 .get("appIdId")
                 .and_then(|v| v.as_string())
@@ -462,7 +519,14 @@ impl DeveloperPortalClient {
                 .to_string(),
             identifier: bundle_id.to_string(),
             name: app_name.to_string(),
-        })
+        };
+        if let Ok(mut guard) = self.cached_app_ids.write() {
+            if let Some((ts, list)) = guard.get_mut(&cache_key) {
+                *ts = Instant::now();
+                list.push(created.clone());
+            }
+        }
+        Ok(created)
     }
 
     /// Returns a valid cached 365-day certificate after reconciling its serial against Apple's live
