@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 
 /// Materializes picked/downloaded IPAs and rejects placeholders or non-ZIP
@@ -252,6 +253,198 @@ enum IPAStaging {
             try? fm.removeItem(at: tmpURL)
             throw error
         }
+    }
+
+    /// Extracts the largest primary app icon PNG (`AppIcon*.png` / `Icon*.png`) from an `.app`
+    /// bundle on disk (e.g. `Bundle.main.bundleURL`). Returns raw PNG bytes ready for `UIImage`.
+    static func extractBundleIcon(fromAppBundle appURL: URL) -> Data? {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: appURL,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+
+        let ranked = entries
+            .filter { url in
+                let name = url.lastPathComponent.lowercased()
+                return name.hasSuffix(".png") && (name.contains("appicon") || name.hasPrefix("icon"))
+            }
+            .sorted { lhs, rhs in
+                let lScore = iconNameScore(lhs.lastPathComponent)
+                let rScore = iconNameScore(rhs.lastPathComponent)
+                if lScore != rScore { return lScore > rScore }
+                let lSize = (try? lhs.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                let rSize = (try? rhs.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                return lSize > rSize
+            }
+
+        for url in ranked {
+            if let data = try? Data(contentsOf: url), !data.isEmpty {
+                return data
+            }
+        }
+        return nil
+    }
+
+    /// Extracts the largest primary app icon PNG directly from an `.ipa` ZIP archive
+    /// (supports both STORE and DEFLATE entries via Apple's `Compression` framework).
+    static func extractAppIcon(fromIPA ipaURL: URL) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: ipaURL) else { return nil }
+        defer { try? handle.close() }
+
+        guard let fileSize = try? handle.seekToEnd(), fileSize >= 22 else { return nil }
+        let searchLen = UInt64(min(fileSize, 65_557))
+        let searchStart = fileSize - searchLen
+        guard (try? handle.seek(toOffset: searchStart)) != nil,
+              let tail = try? handle.read(upToCount: Int(searchLen)),
+              tail.count >= 22 else { return nil }
+
+        // Locate End of Central Directory (EOCD) signature 0x06054B50 from the back.
+        var eocdPos: Int?
+        var idx = tail.count - 22
+        while idx >= 0 {
+            if tail[idx] == 0x50 && tail[idx + 1] == 0x4B
+                && tail[idx + 2] == 0x05 && tail[idx + 3] == 0x06
+            {
+                eocdPos = idx
+                break
+            }
+            idx -= 1
+        }
+        guard let eocd = eocdPos else { return nil }
+
+        func readLE16(_ data: Data, _ offset: Int) -> UInt16 {
+            UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        }
+        func readLE32(_ data: Data, _ offset: Int) -> UInt32 {
+            UInt32(data[offset])
+                | (UInt32(data[offset + 1]) << 8)
+                | (UInt32(data[offset + 2]) << 16)
+                | (UInt32(data[offset + 3]) << 24)
+        }
+
+        let cdCount = Int(readLE16(tail, eocd + 10))
+        let cdSize = Int(readLE32(tail, eocd + 12))
+        let cdOffset = UInt64(readLE32(tail, eocd + 16))
+        guard cdOffset + UInt64(cdSize) <= fileSize, cdSize > 0, cdCount > 0 else { return nil }
+
+        guard (try? handle.seek(toOffset: cdOffset)) != nil,
+              let cdData = try? handle.read(upToCount: cdSize),
+              cdData.count == cdSize else { return nil }
+
+        struct IconCandidate {
+            let name: String
+            let method: UInt16
+            let compressedSize: Int
+            let uncompressedSize: Int
+            let localHeaderOffset: UInt64
+            let score: Int
+        }
+
+        var candidates: [IconCandidate] = []
+        var cursor = 0
+        for _ in 0..<cdCount {
+            guard cursor + 46 <= cdData.count,
+                  readLE32(cdData, cursor) == 0x0201_4B50 else { break }
+
+            let method = readLE16(cdData, cursor + 10)
+            let compSize = Int(readLE32(cdData, cursor + 20))
+            let uncompSize = Int(readLE32(cdData, cursor + 24))
+            let nameLen = Int(readLE16(cdData, cursor + 28))
+            let extraLen = Int(readLE16(cdData, cursor + 30))
+            let commentLen = Int(readLE16(cdData, cursor + 32))
+            let lfhOffset = UInt64(readLE32(cdData, cursor + 42))
+
+            let nameStart = cursor + 46
+            let nameEnd = nameStart + nameLen
+            guard nameEnd <= cdData.count else { break }
+            let entryName = String(data: cdData[nameStart..<nameEnd], encoding: .utf8) ?? ""
+            cursor = nameEnd + extraLen + commentLen
+
+            // Only inspect top-level PNGs directly inside Payload/<App>.app/.
+            let parts = entryName.split(separator: "/")
+            guard parts.count == 3,
+                  parts[0] == "Payload",
+                  parts[1].hasSuffix(".app") else { continue }
+            let fileName = String(parts[2])
+            let lower = fileName.lowercased()
+            guard lower.hasSuffix(".png"),
+                  lower.contains("appicon") || lower.hasPrefix("icon"),
+                  (method == 0 || method == 8),
+                  compSize > 0, compSize < 12 * 1024 * 1024,
+                  uncompSize > 0, uncompSize < 16 * 1024 * 1024 else { continue }
+
+            candidates.append(IconCandidate(
+                name: fileName,
+                method: method,
+                compressedSize: compSize,
+                uncompressedSize: uncompSize,
+                localHeaderOffset: lfhOffset,
+                score: iconNameScore(fileName)
+            ))
+        }
+
+        candidates.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.uncompressedSize > $1.uncompressedSize
+        }
+
+        for cand in candidates {
+            guard cand.localHeaderOffset + 30 <= fileSize,
+                  (try? handle.seek(toOffset: cand.localHeaderOffset)) != nil,
+                  let lfh = try? handle.read(upToCount: 30),
+                  lfh.count == 30,
+                  readLE32(lfh, 0) == 0x0403_4B50 else { continue }
+
+            let nameLen = Int(readLE16(lfh, 26))
+            let extraLen = Int(readLE16(lfh, 28))
+            let dataStart = cand.localHeaderOffset + UInt64(30 + nameLen + extraLen)
+            guard dataStart + UInt64(cand.compressedSize) <= fileSize,
+                  (try? handle.seek(toOffset: dataStart)) != nil,
+                  let compData = try? handle.read(upToCount: cand.compressedSize),
+                  compData.count == cand.compressedSize else { continue }
+
+            if cand.method == 0 {
+                return compData
+            }
+            if cand.method == 8, let inflated = inflateRawDeflate(compData, expectedSize: cand.uncompressedSize) {
+                return inflated
+            }
+        }
+        return nil
+    }
+
+    private static func iconNameScore(_ name: String) -> Int {
+        let lower = name.lowercased()
+        var score = 0
+        if lower.contains("appicon") { score += 100 }
+        if lower.contains("60x60") { score += 50 }
+        if lower.contains("76x76") { score += 40 }
+        if lower.contains("@3x") { score += 30 }
+        if lower.contains("@2x") { score += 20 }
+        if lower.contains("1024") || lower.contains("marketing") { score += 10 }
+        return score
+    }
+
+    private static func inflateRawDeflate(_ data: Data, expectedSize: Int) -> Data? {
+        let outCap = max(expectedSize, 1024)
+        var output = Data(count: outCap)
+        let decodedCount = output.withUnsafeMutableBytes { dstBuf in
+            data.withUnsafeBytes { srcBuf -> Int in
+                guard let dst = dstBuf.bindMemory(to: UInt8.self).baseAddress,
+                      let src = srcBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_decode_buffer(
+                    dst, outCap,
+                    src, data.count,
+                    nil,
+                    COMPRESSION_ZLIB
+                )
+            }
+        }
+        guard decodedCount > 0 else { return nil }
+        output.count = decodedCount
+        return output
     }
 
     private static let crc32Table: [UInt32] = (0..<256).map { i in

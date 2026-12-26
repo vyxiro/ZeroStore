@@ -107,10 +107,10 @@ struct SignerView: View {
                             )
                         }
                     } label: {
-                        if service.isBusy {
+                        if service.isInstallingIPA {
                             HStack(spacing: 8) {
                                 ProgressView()
-                                Text(service.progressStage)
+                                Text("Signing & Installing…")
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
@@ -122,8 +122,21 @@ struct SignerView: View {
                         }
                     }
                     .buttonStyle(PrimaryMonoButtonStyle())
-                    
                     .disabled(selectedIPA == nil || service.isBusy || !service.isAuthenticated)
+
+                    if service.isInstallingIPA {
+                        InstallProgressCard(
+                            progress: service.progressPercent,
+                            stage: service.progressStage
+                        )
+                        .transition(.asymmetric(
+                            insertion: .scale(scale: 0.94).combined(with: .opacity),
+                            removal: .opacity
+                        ))
+                    } else if let installedName = service.signerCompletedAppName {
+                        InstallSuccessCard(appName: installedName)
+                            .transition(.scale(scale: 0.92).combined(with: .opacity))
+                    }
 
                     if !service.isAuthenticated {
                         Text("Sign in with your Apple ID in Account before signing apps.")
@@ -137,15 +150,7 @@ struct SignerView: View {
                             .foregroundStyle(.orange)
                     }
 
-                    if service.isBusy && service.progressPercent > 0 {
-                        ProgressView(value: service.progressPercent) {
-                            Text("\(Int(service.progressPercent * 100))% — \(service.progressStage)")
-                                .font(.caption)
-                        }
-                        .tint(ZeroTheme.accent)
-                    }
-
-                    if let msg = service.signerStatusMessage {
+                    if let msg = service.signerStatusMessage, service.signerCompletedAppName == nil {
                         Text(msg).font(.footnote).foregroundStyle(.green)
                     }
                     if let err = service.signerErrorMessage {
@@ -153,6 +158,8 @@ struct SignerView: View {
                     }
                 }
                 .padding()
+                .animation(.spring(response: 0.4, dampingFraction: 0.8), value: service.isInstallingIPA)
+                .animation(.spring(response: 0.4, dampingFraction: 0.78), value: service.signerCompletedAppName)
             }
             .background(ZeroTheme.background)
             .navigationTitle("Quick Sign")
@@ -175,6 +182,7 @@ struct SignerView: View {
                         tweakURLs.append(contentsOf: urls.compactMap { stageImmediately($0, isIPA: false) })
                     case .ipa:
                         if let first = urls.first {
+                            service.signerCompletedAppName = nil
                             selectedIPA = stageImmediately(first, isIPA: true)
                         }
                     }
@@ -189,6 +197,7 @@ struct SignerView: View {
     /// created tab would miss a plain `onChange`, so consume it on appear too.
     private func consumePreselectedIPA() {
         guard let url = preselectedIPA else { return }
+        service.signerCompletedAppName = nil
         selectedIPA = stageImmediately(url, isIPA: true)
         customBundleID = ""
         customDisplayName = ""
@@ -238,6 +247,7 @@ struct SignerView: View {
                     .font(.headline)
                     .lineLimit(1)
                 Button("Choose Different .ipa") {
+                    service.signerCompletedAppName = nil
                     lastPickerMode = .ipa
                     showFileImporter = true
                 }
@@ -254,7 +264,6 @@ struct SignerView: View {
                     showFileImporter = true
                 }
                 .buttonStyle(PrimaryMonoButtonStyle())
-                
             }
         }
         .frame(maxWidth: .infinity)
@@ -267,5 +276,188 @@ struct SignerView: View {
                 .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [6]))
                 .foregroundStyle(ZeroTheme.stroke)
         )
+    }
+}
+
+/// Glowing circular progress gauge + animated 4-step pipeline tracker for IPA installation.
+private struct InstallProgressCard: View {
+    let progress: Double
+    let stage: String
+
+    @State private var orbitAngle: Double = 0
+    @State private var pulse = false
+
+    private let steps: [(label: String, icon: String, threshold: Double)] = [
+        ("Inspect", "doc.zipper", 0.0),
+        ("Provision", "key.fill", 0.25),
+        ("Sign", "checkmark.seal.fill", 0.44),
+        ("Install", "iphone.and.arrow.forward", 0.59)
+    ]
+
+    private var activeIndex: Int {
+        var idx = 0
+        for (i, step) in steps.enumerated() where progress >= step.threshold {
+            idx = i
+        }
+        return idx
+    }
+
+    var body: some View {
+        VStack(spacing: 18) {
+            ZStack {
+                Circle()
+                    .stroke(Color.white.opacity(pulse ? 0.16 : 0.05), lineWidth: 12)
+                    .frame(width: 96, height: 96)
+                    .scaleEffect(pulse ? 1.08 : 0.96)
+
+                Circle()
+                    .stroke(Color.white.opacity(0.10), lineWidth: 7)
+                    .frame(width: 86, height: 86)
+
+                Circle()
+                    .trim(from: 0, to: max(0.04, min(1.0, progress)))
+                    .stroke(
+                        AngularGradient(
+                            colors: [.cyan, .mint, .green, .white, .cyan],
+                            center: .center
+                        ),
+                        style: StrokeStyle(lineWidth: 7, lineCap: .round)
+                    )
+                    .frame(width: 86, height: 86)
+                    .rotationEffect(.degrees(-90))
+                    .animation(.easeOut(duration: 0.3), value: progress)
+
+                Circle()
+                    .trim(from: 0, to: 0.14)
+                    .stroke(Color.white.opacity(0.8), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                    .frame(width: 98, height: 98)
+                    .rotationEffect(.degrees(orbitAngle))
+
+                VStack(spacing: 2) {
+                    Text("\(Int(progress * 100))%")
+                        .font(.system(size: 20, weight: .bold, design: .rounded))
+                    Text(steps[activeIndex].label)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Text(stage.isEmpty ? "Preparing installation…" : stage)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+
+            // 4-step pipeline tracker
+            HStack(spacing: 0) {
+                ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
+                    VStack(spacing: 6) {
+                        ZStack {
+                            Circle()
+                                .fill(stepBackground(idx))
+                                .frame(width: 30, height: 30)
+                            if idx < activeIndex {
+                                Image(systemName: "checkmark")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.black)
+                            } else {
+                                Image(systemName: step.icon)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(idx == activeIndex ? .white : .secondary)
+                            }
+                        }
+                        .scaleEffect(idx == activeIndex && pulse ? 1.12 : 1.0)
+                        Text(step.label)
+                            .font(.caption2.weight(idx <= activeIndex ? .semibold : .regular))
+                            .foregroundStyle(idx <= activeIndex ? .primary : .secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+
+                    if idx < steps.count - 1 {
+                        Rectangle()
+                            .fill(idx < activeIndex ? Color.green : Color.white.opacity(0.14))
+                            .frame(height: 2)
+                            .offset(y: -9)
+                            .frame(maxWidth: 24)
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity)
+        .background(
+            LinearGradient(
+                colors: [Color.white.opacity(0.08), Color.white.opacity(0.03)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(
+                    LinearGradient(
+                        colors: [Color.cyan.opacity(0.4), Color.green.opacity(0.3), Color.white.opacity(0.08)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
+        )
+        .onAppear {
+            withAnimation(.linear(duration: 1.5).repeatForever(autoreverses: false)) {
+                orbitAngle = 360
+            }
+            withAnimation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+    }
+
+    private func stepBackground(_ idx: Int) -> Color {
+        if idx < activeIndex { return .green }
+        if idx == activeIndex { return Color.cyan.opacity(0.35) }
+        return Color.white.opacity(0.08)
+    }
+}
+
+private struct InstallSuccessCard: View {
+    let appName: String
+    @State private var popped = false
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(Color.green.opacity(0.22))
+                    .frame(width: 46, height: 46)
+                    .scaleEffect(popped ? 1.0 : 0.4)
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.title2)
+                    .foregroundStyle(.green)
+                    .scaleEffect(popped ? 1.0 : 0.2)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Installed \(appName)")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Text("Ready on your Home Screen • Auto-refresh cached")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(16)
+        .background(Color.green.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color.green.opacity(0.35), lineWidth: 1)
+        )
+        .onAppear {
+            withAnimation(.spring(response: 0.45, dampingFraction: 0.58)) {
+                popped = true
+            }
+        }
     }
 }

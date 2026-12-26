@@ -111,6 +111,13 @@ final class ZeroStoreService: ObservableObject {
 
     @Published var tunnelConnected = false
     @Published var installedApps: [InstalledAppInfo] = []
+    @Published var showingCachedApps = false
+    @Published var appIcons: [String: UIImage] = [:]
+    @Published var refreshItems: [AppRefreshItem] = []
+    @Published var isRefreshingApps = false
+    @Published var refreshCompletedSummary: String?
+    @Published var isInstallingIPA = false
+    @Published var signerCompletedAppName: String?
 
     @Published var isBusy = false
     @Published var progressPercent: Double = 0
@@ -157,6 +164,8 @@ final class ZeroStoreService: ObservableObject {
         } catch {
             self.errorMessage = error.localizedDescription
         }
+        loadCachedInstalledApps()
+        loadCachedAppIcons()
     }
 
     private var didLoadPairingState = false
@@ -182,6 +191,7 @@ final class ZeroStoreService: ObservableObject {
         }
         _ = try? await engine.refreshRemoteConfig()
         refreshCachedArchiveList()
+        loadCachedAppIcons()
         anisetteNodes = await engine.checkAnisetteNodesHealth()
         if loopbackMode == .external && hasAnyPairingRecord {
             // Avoid a bare TCP connect+close right before probePairing;
@@ -280,7 +290,10 @@ final class ZeroStoreService: ObservableObject {
                 loopbackIp: conn.endpoint
             ) {
                 installedApps = list
+                showingCachedApps = false
                 mergeSelfEntryIfNeeded()
+                persistInstalledAppsCache()
+                refreshCachedAppIconsFromArchives()
             }
             return
         }
@@ -300,7 +313,10 @@ final class ZeroStoreService: ObservableObject {
             loopbackIp: conn.endpoint
         ) {
             installedApps = list
+            showingCachedApps = false
             mergeSelfEntryIfNeeded()
+            persistInstalledAppsCache()
+            refreshCachedAppIconsFromArchives()
         }
     }
 
@@ -1028,7 +1044,10 @@ final class ZeroStoreService: ObservableObject {
                 pairingBytes: conn.bytes,
                 loopbackIp: conn.endpoint
             )
+            showingCachedApps = false
             mergeSelfEntryIfNeeded()
+            persistInstalledAppsCache()
+            refreshCachedAppIconsFromArchives()
             lastLibraryLoad = Date()
         } catch {
             errorMessage = error.localizedDescription
@@ -1073,10 +1092,15 @@ final class ZeroStoreService: ObservableObject {
         }
 
         isBusy = true
+        isInstallingIPA = true
+        signerCompletedAppName = nil
         errorMessage = nil
-        progressPercent = 0.05
+        progressPercent = 0.06
         progressStage = "Inspecting IPA..."
-        defer { isBusy = false }
+        defer {
+            isBusy = false
+            isInstallingIPA = false
+        }
 
         do {
             let localIPA = try stageFileInSandbox(ipaURL)
@@ -1153,10 +1177,13 @@ final class ZeroStoreService: ObservableObject {
 
             let cb = ProgressForwarder { [weak self] pct, stage in
                 Task { @MainActor [weak self] in
-                    self?.progressPercent = min(1.0, max(0.0, Double(pct) / 100.0))
+                    let mapped = 0.60 + (min(1.0, max(0.0, Double(pct) / 100.0)) * 0.39)
+                    self?.progressPercent = mapped
                     self?.progressStage = stage
                 }
             }
+            progressPercent = 0.60
+            progressStage = "Installing \(signedMeta.appName)..."
             try await engine.installIpa(
                 pairingBytes: conn.bytes,
                 loopbackIp: conn.endpoint,
@@ -1166,8 +1193,10 @@ final class ZeroStoreService: ObservableObject {
 
             progressPercent = 1.0
             progressStage = "Installed \(signedMeta.appName)"
+            signerCompletedAppName = signedMeta.appName
             statusMessage = "Successfully installed \(signedMeta.appName) (\(signedMeta.bundleId))"
             signerStatusMessage = statusMessage
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
             await refreshInstalledAppsList()
         } catch {
             handlePortalAuthErrorIfNeeded(error)
@@ -1238,29 +1267,60 @@ final class ZeroStoreService: ObservableObject {
 
         let alreadyBusy = isBusy
         isBusy = true
-        progressPercent = 0
+        isRefreshingApps = true
+        refreshCompletedSummary = nil
+        progressPercent = 0.04
+        progressStage = "Connecting to device & Apple team…"
         errorMessage = nil
         statusMessage = nil
+
+        // Pre-populate per-app checklist so the UI renders live statuses immediately.
+        var initialItems: [AppRefreshItem] = orderedArchives.map { url in
+            let bundleID = url.deletingPathExtension().lastPathComponent
+            let displayName = installedApps.first(where: { $0.bundleId == bundleID })?.name
+                ?? (bundleID == selfBundleID ? "ZeroStore" : bundleID.split(separator: ".").last.map(String.init) ?? bundleID)
+            return AppRefreshItem(id: bundleID, name: displayName, state: .pending)
+        }
+        refreshItems = initialItems
+
         defer {
             isBusy = alreadyBusy
+            isRefreshingApps = false
             progressPercent = 1
+        }
+
+        // Resolve device info and developer team ONCE for the entire batch (much faster!).
+        let device: DeviceDetails
+        let team: DeveloperTeam
+        do {
+            device = try await engine.queryDevice(pairingBytes: conn.bytes, loopbackIp: conn.endpoint)
+            let teams = try await engine.listTeams(appleId: appleID)
+            guard let resolved = resolveTeam(from: teams) else {
+                throw ZeroStoreError.Portal(code: -1, message: "No Apple Developer team found for account")
+            }
+            team = resolved
+        } catch {
+            handlePortalAuthErrorIfNeeded(error)
+            errorMessage = error.localizedDescription
+            return 0
         }
 
         var refreshedCount = 0
         var lastFailure: String?
-        let totalCount = orderedArchives.count
+        let totalCount = Double(orderedArchives.count)
         for (index, ipa) in orderedArchives.enumerated() {
+            let itemName = initialItems[index].name
+            initialItems[index].state = .working
+            refreshItems = initialItems
+
+            let baseProgress = Double(index) / totalCount
+            let sliceWidth = 1.0 / totalCount
             progressStage = ipa.lastPathComponent == selfArchiveName
                 ? "Refreshing ZeroStore (last)…"
-                : "Refreshing \(index + 1)/\(totalCount)…"
-            progressPercent = Double(index) / Double(totalCount)
+                : "Refreshing \(itemName) (\(index + 1)/\(orderedArchives.count))…"
+            progressPercent = max(0.06, baseProgress + sliceWidth * 0.12)
             do {
                 let meta = try engine.inspectIpa(ipaPath: ipa.path)
-                let device = try await engine.queryDevice(pairingBytes: conn.bytes, loopbackIp: conn.endpoint)
-                let teams = try await engine.listTeams(appleId: appleID)
-                guard let team = resolveTeam(from: teams) else {
-                    throw ZeroStoreError.Portal(code: -1, message: "No Apple Developer team found for account")
-                }
                 let bundle = try await engine.prepareSigningBundle(
                     appleId: appleID,
                     teamId: team.teamId,
@@ -1269,6 +1329,8 @@ final class ZeroStoreService: ObservableObject {
                     bundleId: meta.bundleId,
                     appName: meta.appName
                 )
+                progressPercent = baseProgress + sliceWidth * 0.42
+                progressStage = "Signing \(meta.appName)…"
                 let outURL = ipa.deletingLastPathComponent()
                     .appendingPathComponent("tmp-\(ipa.lastPathComponent)")
                 let cfg = SignConfig(
@@ -1290,16 +1352,32 @@ final class ZeroStoreService: ObservableObject {
                     deviceName: device.deviceName,
                     targetBundleID: meta.bundleId
                 )
+                progressPercent = baseProgress + sliceWidth * 0.65
+                progressStage = "Installing \(meta.appName)…"
+                let installCB = ProgressForwarder { [weak self] pct, stage in
+                    Task { @MainActor [weak self] in
+                        let frac = min(1.0, max(0.0, Double(pct) / 100.0))
+                        self?.progressPercent = baseProgress + sliceWidth * (0.65 + frac * 0.34)
+                        if !stage.isEmpty {
+                            self?.progressStage = "\(meta.appName): \(stage)"
+                        }
+                    }
+                }
                 try await engine.installIpa(
                     pairingBytes: conn.bytes,
                     loopbackIp: conn.endpoint,
                     ipaPath: outURL.path,
-                    callback: nil
+                    callback: installCB
                 )
                 try? FileManager.default.removeItem(at: ipa)
                 try? FileManager.default.moveItem(at: outURL, to: ipa)
+                extractAndCacheIcon(fromIPA: ipa, bundleID: meta.bundleId)
+                initialItems[index].state = .done
+                refreshItems = initialItems
                 refreshedCount += 1
             } catch {
+                initialItems[index].state = .failed
+                refreshItems = initialItems
                 handlePortalAuthErrorIfNeeded(error)
                 if case let ZeroStoreError.Portal(code, _) = error,
                    code == 1100 || code == -1100 || code == -401
@@ -1308,7 +1386,7 @@ final class ZeroStoreService: ObservableObject {
                     errorMessage = lastFailure
                     break
                 }
-                lastFailure = "Refresh failed for \(ipa.deletingPathExtension().lastPathComponent): \(error.localizedDescription)"
+                lastFailure = "Refresh failed for \(itemName): \(error.localizedDescription)"
                 errorMessage = lastFailure
             }
         }
@@ -1316,17 +1394,10 @@ final class ZeroStoreService: ObservableObject {
             ? "Refreshed \(refreshedCount) app\(refreshedCount == 1 ? "" : "s")"
             : ""
         if refreshedCount > 0 {
-            let uncachedExternal = installedApps.filter { app in
-                (app.profileUuid != nil || app.daysRemaining != nil)
-                    && app.bundleId != selfBundleID
-                    && !cachedRefreshBundleIDs.contains(app.bundleId)
-            }
-            if uncachedExternal.isEmpty {
-                statusMessage = "Refreshed \(refreshedCount) app\(refreshedCount == 1 ? "" : "s")"
-            } else {
-                let names = uncachedExternal.map(\.name).joined(separator: ", ")
-                statusMessage = "Refreshed \(refreshedCount) app\(refreshedCount == 1 ? "" : "s"). Not cached here: \(names) — import its .ipa in Signer once to auto-refresh."
-            }
+            let summary = "Refreshed \(refreshedCount) app\(refreshedCount == 1 ? "" : "s")!"
+            refreshCompletedSummary = summary
+            statusMessage = summary
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
         }
         refreshCachedArchiveList()
         await refreshInstalledAppsList()
@@ -1459,8 +1530,156 @@ final class ZeroStoreService: ObservableObject {
         let dest = refreshCacheDirectory().appendingPathComponent("\(bundleID).ipa")
         try? FileManager.default.removeItem(at: dest)
         try? FileManager.default.copyItem(at: signedIPA, to: dest)
+        extractAndCacheIcon(fromIPA: dest, bundleID: bundleID)
         refreshCachedArchiveList()
     }
+
+    // MARK: - Offline Installed Apps Cache & Real App Icons
+
+    private struct CachedInstalledAppRecord: Codable {
+        let bundleId: String
+        let name: String
+        let version: String
+        let profileUuid: String?
+        let expiresAtEpoch: Int64?
+        let daysRemaining: Int64?
+    }
+
+    private static let cachedAppsKey = "zerostore.cached_installed_apps"
+
+    private func persistInstalledAppsCache() {
+        let sideloadedOnly = installedApps.filter {
+            $0.profileUuid != nil || $0.daysRemaining != nil || $0.bundleId == selfBundleID || cachedRefreshBundleIDs.contains($0.bundleId)
+        }
+        let records = sideloadedOnly.map {
+            CachedInstalledAppRecord(
+                bundleId: $0.bundleId,
+                name: $0.name,
+                version: $0.version,
+                profileUuid: $0.profileUuid,
+                expiresAtEpoch: $0.expiresAtEpoch,
+                daysRemaining: $0.daysRemaining
+            )
+        }
+        if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(data, forKey: Self.cachedAppsKey)
+        }
+    }
+
+    private func loadCachedInstalledApps() {
+        let nowEpoch = Int64(Date().timeIntervalSince1970)
+        var restored: [InstalledAppInfo] = []
+        if let data = UserDefaults.standard.data(forKey: Self.cachedAppsKey),
+           let records = try? JSONDecoder().decode([CachedInstalledAppRecord].self, from: data)
+        {
+            restored = records.map { rec in
+                let computedDays: Int64?
+                if let exp = rec.expiresAtEpoch {
+                    computedDays = max(0, (exp - nowEpoch) / 86_400)
+                } else {
+                    computedDays = rec.daysRemaining
+                }
+                return InstalledAppInfo(
+                    bundleId: rec.bundleId,
+                    name: rec.name,
+                    version: rec.version,
+                    profileUuid: rec.profileUuid,
+                    expiresAtEpoch: rec.expiresAtEpoch,
+                    daysRemaining: computedDays
+                )
+            }
+        }
+        if !restored.isEmpty {
+            installedApps = restored
+            showingCachedApps = true
+        }
+        mergeSelfEntryIfNeeded()
+    }
+
+    private func appIconsCacheDirectory() -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let dir = caches.appendingPathComponent("AppIcons", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func loadCachedAppIcons() {
+        let dir = appIconsCacheDirectory()
+        var loaded: [String: UIImage] = appIcons
+        if loaded[selfBundleID] == nil,
+           let selfData = IPAStaging.extractBundleIcon(fromAppBundle: Bundle.main.bundleURL),
+           let img = UIImage(data: selfData)
+        {
+            loaded[selfBundleID] = img
+            try? selfData.write(to: dir.appendingPathComponent("\(selfBundleID).png"))
+        }
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil
+        )) ?? []
+        for url in files where url.pathExtension.lowercased() == "png" {
+            let id = url.deletingPathExtension().lastPathComponent
+            if loaded[id] == nil, let img = UIImage(contentsOfFile: url.path) {
+                loaded[id] = img
+            }
+        }
+        appIcons = loaded
+        refreshCachedAppIconsFromArchives()
+    }
+
+    private func refreshCachedAppIconsFromArchives() {
+        let signedDir = refreshCacheDirectory()
+        let iconDir = appIconsCacheDirectory()
+        let archives = ((try? FileManager.default.contentsOfDirectory(
+            at: signedDir,
+            includingPropertiesForKeys: nil
+        )) ?? []).filter { $0.pathExtension.lowercased() == "ipa" }
+
+        for ipa in archives {
+            let bundleID = ipa.deletingPathExtension().lastPathComponent
+            if appIcons[bundleID] != nil { continue }
+            let cachedPNG = iconDir.appendingPathComponent("\(bundleID).png")
+            if let img = UIImage(contentsOfFile: cachedPNG.path) {
+                appIcons[bundleID] = img
+                continue
+            }
+            Task.detached(priority: .utility) { [weak self] in
+                guard let png = IPAStaging.extractAppIcon(fromIPA: ipa) else { return }
+                try? png.write(to: cachedPNG)
+                await MainActor.run {
+                    if let img = UIImage(data: png) {
+                        self?.appIcons[bundleID] = img
+                    }
+                }
+            }
+        }
+    }
+
+    private func extractAndCacheIcon(fromIPA ipaURL: URL, bundleID: String) {
+        let cachedPNG = appIconsCacheDirectory().appendingPathComponent("\(bundleID).png")
+        Task.detached(priority: .utility) { [weak self] in
+            guard let png = IPAStaging.extractAppIcon(fromIPA: ipaURL) else { return }
+            try? png.write(to: cachedPNG)
+            await MainActor.run {
+                if let img = UIImage(data: png) {
+                    self?.appIcons[bundleID] = img
+                }
+            }
+        }
+    }
+}
+
+enum AppRefreshState: Equatable {
+    case pending
+    case working
+    case done
+    case failed
+}
+
+struct AppRefreshItem: Identifiable, Equatable {
+    let id: String
+    let name: String
+    var state: AppRefreshState
 }
 
 private final class ProgressForwarder: InstallProgressCallback, @unchecked Sendable {
