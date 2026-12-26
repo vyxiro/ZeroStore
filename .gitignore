@@ -19,5 +19,17 @@ pages/
 __pycache__/
 *.pyc
 
+# Credentials, signing identities & pairing files (never commit)
+*.zsbundle
+*.p12
+*.pfx
+*.mobileprovision
+*.mobiledevicepairing
+*.rppairing
+*.pem
+*.key
+.env
+.env.*
+
 # macOS
 .DS_Store

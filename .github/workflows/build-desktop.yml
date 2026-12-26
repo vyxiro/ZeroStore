@@ -99,8 +99,8 @@ jobs:
           includeDebug: false
           args: --target ${{ matrix.target }} ${{ matrix.bundle_args }}
           tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-          releaseName: "ZeroLoader ${{ github.ref_name }}"
-          releaseBody: "Automated ZeroLoader desktop builds (.msi/.exe, .dmg, .AppImage)."
+          releaseName: "ZeroStore & ZeroLoader ${{ github.ref_name }}"
+          releaseBody: "Official ZeroStore (unsigned iOS .ipa + source.json) and ZeroLoader desktop companion installers (.msi/.exe, .dmg, .AppImage/.deb)."
           releaseDraft: false
           prerelease: false
 
