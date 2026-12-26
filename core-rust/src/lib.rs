@@ -66,7 +66,10 @@ impl ZeroStoreEngine {
         let kc: Arc<dyn KeychainStore> = Arc::from(keychain);
         let anisette = Arc::new(AnisetteClient::new(kc.clone(), config_url)?);
         let grandslam = Arc::new(GrandSlamClient::new(anisette.clone(), kc.clone())?);
-        let portal = Arc::new(DeveloperPortalClient::new(anisette.clone(), kc.clone())?);
+        let portal = Arc::new(
+            DeveloperPortalClient::new(anisette.clone(), kc.clone())?
+                .with_grandslam(grandslam.clone()),
+        );
         Ok(Arc::new(Self {
             keychain: kc,
             anisette,

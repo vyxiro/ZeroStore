@@ -110,6 +110,18 @@ pub struct UserAccountState {
     /// tool's certificate is active. Silent rotation must be explicitly unlocked.
     #[serde(default)]
     pub allow_cert_rotation: bool,
+    /// Persistent Anti-Lock Shield: consecutive non-retryable Apple login failures.
+    #[serde(default)]
+    pub consecutive_auth_failures: u32,
+    /// Unix timestamp (seconds) of the last failed Apple login attempt.
+    #[serde(default)]
+    pub last_failed_auth_epoch: Option<i64>,
+    /// Unix timestamp (seconds) until which new login attempts are blocked locally.
+    #[serde(default)]
+    pub lockout_until_epoch: Option<i64>,
+    /// Last Apple GrandSlam error code recorded by the Anti-Lock Shield.
+    #[serde(default)]
+    pub last_auth_error_code: Option<i64>,
 }
 
 impl UserAccountState {
@@ -147,7 +159,66 @@ impl UserAccountState {
             session_key: None,
             gs_cookie: None,
             allow_cert_rotation: false,
+            consecutive_auth_failures: 0,
+            last_failed_auth_epoch: None,
+            lockout_until_epoch: None,
+            last_auth_error_code: None,
         }
+    }
+
+    /// Seconds remaining on the persistent Anti-Lock cooldown (0 if sign-in is allowed).
+    pub fn anti_lock_remaining_secs(&self, now_epoch: i64) -> i64 {
+        self.lockout_until_epoch
+            .map(|until| (until - now_epoch).max(0))
+            .unwrap_or(0)
+    }
+
+    /// Records a non-retryable Apple login failure and enforces exponential local cooldown:
+    /// 60s -> 5m -> 15m (or 30m immediately if Apple already reported account locked).
+    ///
+    /// Note: `-29004` (rejected Anisette/environment identity checked before the password)
+    /// does NOT impose a cooldown lockout, matching `nab138/iloader` and SideStore PR #1842.
+    pub fn record_auth_failure(&mut self, error_code: i64, now_epoch: i64) -> i64 {
+        if error_code == -29004 {
+            return 0;
+        }
+        self.consecutive_auth_failures = self.consecutive_auth_failures.saturating_add(1);
+        self.last_failed_auth_epoch = Some(now_epoch);
+        self.last_auth_error_code = Some(error_code);
+
+        let is_account_locked = matches!(error_code, -20209 | -20283 | -20751 | -20757 | -20758);
+        let cooldown_secs: i64 = if is_account_locked {
+            1800
+        } else {
+            match self.consecutive_auth_failures {
+                1 => 60,
+                2 => 300,
+                _ => 900,
+            }
+        };
+        self.lockout_until_epoch = Some(now_epoch + cooldown_secs);
+        cooldown_secs
+    }
+
+    /// Rotates the virtual Anisette device identity (`adi.pb` + `device_id` + `local_user_id`)
+    /// while preserving the cached 365-day development certificate + private key.
+    pub fn rotate_anisette_identity(&mut self) {
+        self.adi_pb = None;
+        self.adi_pb_node_id = None;
+        self.md_machine_id = None;
+        self.md_otp = None;
+        self.md_routing_info = None;
+        let new_uuid = Uuid::new_v4();
+        self.device_id = new_uuid.to_string().to_uppercase();
+        self.local_user_id = hex::encode(Sha256::digest(self.device_id.as_bytes())).to_uppercase();
+    }
+
+    /// Clears the Anti-Lock cooldown after a successful Apple GrandSlam authentication.
+    pub fn clear_auth_failures(&mut self) {
+        self.consecutive_auth_failures = 0;
+        self.last_failed_auth_epoch = None;
+        self.lockout_until_epoch = None;
+        self.last_auth_error_code = None;
     }
 
     /// Clears stale authentication tokens while preserving `adi.pb`, virtual device fingerprint,

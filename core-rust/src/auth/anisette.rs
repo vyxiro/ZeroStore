@@ -17,8 +17,9 @@ use crate::auth::keychain::{
 use crate::error::{Result, ZeroStoreError};
 
 pub const DEFAULT_WINDOWS_CLIENT_INFO: &str =
-    "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
-pub const DEFAULT_AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0";
+    "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+pub const DEFAULT_AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0";
+pub const DEFAULT_XCODE_VERSION: &str = "27.0 (27A5218g)";
 
 pub const EMBEDDED_CLIENT_CONFIG_JSON: &str = include_str!("../../../config/client-config.json");
 
@@ -31,7 +32,6 @@ const APPLE_ROOT_CA_G3_DER: &[u8] = include_bytes!("AppleRootCA-G3.cer");
 /// deterministically on every platform (Windows, Linux, and iOS).
 pub fn build_apple_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
-        .http1_only()
         .http1_title_case_headers()
         .cookie_store(true)
         .timeout(Duration::from_secs(timeout_secs));
@@ -109,6 +109,10 @@ pub struct AnisetteData {
     pub device_id: String,
     pub serial_no: String,
     pub client_time: String,
+    #[serde(default)]
+    pub time_zone: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
     pub client_info: Option<String>,
     pub user_agent: Option<String>,
     pub adi_pb: Option<Vec<u8>>,
@@ -236,13 +240,24 @@ impl AnisetteClient {
             })
     }
 
+    fn is_config_newer_or_equal(candidate: &ClientConfig, baseline: &ClientConfig) -> bool {
+        if candidate.schema_version != baseline.schema_version {
+            return candidate.schema_version > baseline.schema_version;
+        }
+        candidate.updated_at >= baseline.updated_at
+    }
+
     fn load_cached_or_embedded_config(keychain: &dyn KeychainStore) -> Result<ClientConfig> {
+        let embedded: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON)?;
         if let Ok(Some(bytes)) = keychain.get_bytes(CLIENT_CONFIG_CACHE_KEY.to_string()) {
             if let Ok(cfg) = serde_json::from_slice::<ClientConfig>(&bytes) {
-                return Ok(cfg);
+                // Never let a stale cached config (e.g. old schemaVersion/updatedAt with unsafe
+                // retry codes) downgrade the newer embedded config compiled into the app.
+                if Self::is_config_newer_or_equal(&cfg, &embedded) {
+                    return Ok(cfg);
+                }
             }
         }
-        let embedded: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON)?;
         Ok(embedded)
     }
 
@@ -278,6 +293,17 @@ impl AnisetteClient {
                     .map(|s| s.to_string());
                 let body = resp.bytes().await?;
                 let parsed: ClientConfig = serde_json::from_slice(&body)?;
+                let embedded: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON)?;
+                if !Self::is_config_newer_or_equal(&parsed, &embedded) {
+                    tracing::warn!(
+                        "Remote client-config (schema {} @ {}) is older than embedded config (schema {} @ {}); keeping embedded config",
+                        parsed.schema_version,
+                        parsed.updated_at,
+                        embedded.schema_version,
+                        embedded.updated_at
+                    );
+                    return Ok(self.current_config());
+                }
                 let _ = self
                     .keychain
                     .set_bytes(CLIENT_CONFIG_CACHE_KEY.to_string(), body.to_vec());
@@ -307,10 +333,12 @@ impl AnisetteClient {
         }
     }
 
-    /// Queries an Anisette node's `/v3/client_info` endpoint and stores any remotely returned
-    /// client headers WITHOUT ever overwriting `user_headers` or replacing remote headers with
-    /// hardcoded defaults.
-    pub async fn fetch_client_info(&self, node: &AnisetteNodeConfig) -> Result<BTreeMap<String, String>> {
+    /// Queries an Anisette node's `/v3/client_info` endpoint WITHOUT mutating shared state,
+    /// so a failing node can never pollute another node's `X-Mme-Client-Info` / `User-Agent`.
+    async fn fetch_client_info_isolated(
+        &self,
+        node: &AnisetteNodeConfig,
+    ) -> Result<BTreeMap<String, String>> {
         let base = node.url.trim_end_matches('/');
         let url = format!("{base}/v3/client_info");
         let resp = self
@@ -346,15 +374,25 @@ impl AnisetteClient {
                 }
             }
         }
+        Ok(normalized)
+    }
 
-        // Store remote headers cleanly; never merge hardcoded defaults into this map and never
-        // touch `self.user_headers`.
+    fn commit_remote_client_info(&self, normalized: &BTreeMap<String, String>) {
         if let Ok(mut guard) = self.remote_anisette_client_info.write() {
-            for (k, v) in &normalized {
+            for (k, v) in normalized {
                 guard.insert(k.clone(), v.clone());
             }
         }
+    }
 
+    /// Queries an Anisette node's `/v3/client_info` endpoint and stores any remotely returned
+    /// client headers WITHOUT ever overwriting `user_headers` or replacing remote headers with
+    /// hardcoded defaults.
+    pub async fn fetch_client_info(&self, node: &AnisetteNodeConfig) -> Result<BTreeMap<String, String>> {
+        let normalized = self.fetch_client_info_isolated(node).await?;
+        // Store remote headers cleanly; never merge hardcoded defaults into this map and never
+        // touch `self.user_headers`.
+        self.commit_remote_client_info(&normalized);
         Ok(normalized)
     }
 
@@ -396,6 +434,24 @@ impl AnisetteClient {
             if let Some(node_ci) = &anisette.client_info {
                 if !node_ci.trim().is_empty() {
                     merged.insert("X-Mme-Client-Info".to_string(), node_ci.clone());
+                    // When GET / omits User-Agent, derive a matching akd User-Agent so OS/CFNetwork
+                    // match X-Mme-Client-Info (e.g. Mac OS X 10.12.6 -> CFNetwork/811.5.4).
+                    if anisette
+                        .user_agent
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        let matched_ua = if node_ci.contains("10.12") || node_ci.contains("Mac OS X;") {
+                            "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
+                        } else if node_ci.contains("macOS;13") || node_ci.contains("macOS;27") {
+                            "akd/1.0 CFNetwork/808.1.4"
+                        } else {
+                            DEFAULT_AKD_USER_AGENT
+                        };
+                        merged.insert("User-Agent".to_string(), matched_ua.to_string());
+                    }
                 }
             }
             if let Some(node_ua) = &anisette.user_agent {
@@ -430,6 +486,12 @@ impl AnisetteClient {
             "X-Apple-I-Client-Time".to_string(),
             anisette.client_time.clone(),
         );
+        if let Some(tz) = anisette.time_zone.as_deref().filter(|s| !s.trim().is_empty()) {
+            merged.insert("X-Apple-I-TimeZone".to_string(), tz.to_string());
+        }
+        if let Some(loc) = anisette.locale.as_deref().filter(|s| !s.trim().is_empty()) {
+            merged.insert("X-Apple-Locale".to_string(), loc.to_string());
+        }
 
         // Layer 5: Explicit user overrides ALWAYS win and are never clobbered.
         if let Ok(user_hdrs) = self.user_headers.read() {
@@ -460,6 +522,16 @@ impl AnisetteClient {
     /// Returns nodes sorted with Windows ADI nodes prioritized first, then healthy nodes, then
     /// lower priority number and lowest measured latency.
     pub fn prioritized_nodes(&self) -> Vec<AnisetteNodeConfig> {
+        self.prioritized_nodes_for_state(None)
+    }
+
+    /// Like `prioritized_nodes()`, but keeps the account's previously provisioned
+    /// `adi_pb_node_id` sticky at the front when it is healthy and not in cooldown so
+    /// login, 2FA, and developer portal requests stay bound to the same virtual machine.
+    pub fn prioritized_nodes_for_state(
+        &self,
+        preferred_node_id: Option<&str>,
+    ) -> Vec<AnisetteNodeConfig> {
         let cfg = self.current_config();
         let now = Instant::now();
         let health_map = self.node_health.read().ok();
@@ -476,10 +548,20 @@ impl AnisetteClient {
                 .and_then(|r| r.unhealthy_until)
                 .map(|until| until > now)
                 .unwrap_or(false);
-            let is_non_windows = !node.platform.eq_ignore_ascii_case("windows");
             let failures = h.map(|r| r.consecutive_failures).unwrap_or(0);
+            let is_not_sticky = preferred_node_id
+                .map(|id| node.id != id)
+                .unwrap_or(false);
+            let is_non_windows = !node.platform.eq_ignore_ascii_case("windows");
             let latency = h.and_then(|r| r.last_latency_ms).unwrap_or(1_000);
-            (is_cooldown, failures, is_non_windows, node.priority, latency)
+            (
+                is_cooldown,
+                failures,
+                is_not_sticky,
+                is_non_windows,
+                node.priority,
+                latency,
+            )
         });
         nodes
     }
@@ -616,6 +698,8 @@ impl AnisetteClient {
                 .clone()
                 .unwrap_or_else(|| "C02ZER0ST0RE".to_string()),
             client_time,
+            time_zone: None,
+            locale: None,
             client_info: client_info_hdr,
             user_agent: user_agent_hdr,
             adi_pb: Some(out.adi_pb),
@@ -625,8 +709,8 @@ impl AnisetteClient {
             }
         }
 
-        // 2. Remote Anisette V3 cluster with Windows-first ordering + smart failover.
-        let nodes = self.prioritized_nodes();
+        // 2. Remote Anisette V3 cluster with sticky ADI node + smart failover.
+        let nodes = self.prioritized_nodes_for_state(state.adi_pb_node_id.as_deref());
         if nodes.is_empty() {
             return Err(ZeroStoreError::AnisetteUnavailable {
                 message: "No enabled Anisette nodes in client-config.json".to_string(),
@@ -686,13 +770,33 @@ impl AnisetteClient {
         } else {
             None
         };
+        let mut node_client_info_map = BTreeMap::new();
+        let mut node_ci: Option<String> = None;
+        let mut node_ua: Option<String> = None;
+        let mut v3_provision_err: Option<String> = None;
+
+        let mut v3_saw_unsupported = false;
+
+        // Match `nab138/isideload`: use the modern hardcoded client_info override by default
+        // because public V3 servers' `/v3/client_info` strings are often outdated.
         if node.protocol.eq_ignore_ascii_case("v3") {
-            let _ = self.fetch_client_info(node).await;
+            node_ci = Some(DEFAULT_WINDOWS_CLIENT_INFO.to_string());
+            node_ua = Some(DEFAULT_AKD_USER_AGENT.to_string());
+            node_client_info_map.insert(
+                "X-Mme-Client-Info".to_string(),
+                DEFAULT_WINDOWS_CLIENT_INFO.to_string(),
+            );
+            node_client_info_map.insert("User-Agent".to_string(), DEFAULT_AKD_USER_AGENT.to_string());
+            let _ = self.fetch_client_info_isolated(node).await;
 
             if provisioned_adi_pb.is_none() {
-                match self.provision_v3_session(node, state).await {
+                match self
+                    .provision_v3_session(node, state, node_ci.as_deref(), node_ua.as_deref())
+                    .await
+                {
                     Ok(new_pb) => provisioned_adi_pb = Some(new_pb),
                     Err(err) => {
+                        v3_provision_err = Some(err.to_string());
                         if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
                             eprintln!("[anisette {}] V3 provisioning failed: {err}", node.id);
                         }
@@ -700,14 +804,20 @@ impl AnisetteClient {
                 }
             }
 
-            if let Some(adi_pb) = &provisioned_adi_pb {
+            // Try POST /v3/get_headers up to twice so a stale `adi.pb` (`GetHeadersError` /
+            // `-45061` "reprovision required") cleanly reprovisions instead of silently falling
+            // through to a shared `GET /` server identity that triggers Apple `-29004`.
+            for v3_try in 0..2 {
+                let Some(adi_pb) = provisioned_adi_pb.clone() else {
+                    break;
+                };
                 let ident_bytes = identifier_16_bytes(&state.device_id);
                 let v3_url = format!("{base}/v3/get_headers");
                 let payload = serde_json::json!({
                     "identifier": B64.encode(ident_bytes),
-                    "adi_pb": B64.encode(adi_pb),
+                    "adi_pb": B64.encode(&adi_pb),
                 });
-                if let Ok(resp) = self
+                match self
                     .http
                     .post(&v3_url)
                     .timeout(Duration::from_millis(node.timeout_ms))
@@ -715,37 +825,108 @@ impl AnisetteClient {
                     .send()
                     .await
                 {
-                    if resp.status().is_success() {
-                        if let Ok(json) = resp.json::<BTreeMap<String, serde_json::Value>>().await {
-                            let (remote_ci, remote_ua) = self
-                                .remote_anisette_client_info
-                                .read()
-                                .ok()
-                                .map(|m| {
-                                    (
-                                        m.get("X-Mme-Client-Info").cloned(),
-                                        m.get("User-Agent").cloned(),
-                                    )
-                                })
-                                .unwrap_or((None, None));
-                            if let Some(parsed) = parse_anisette_json_map(
-                                &json,
-                                state,
-                                client_time,
-                                Some(adi_pb.clone()),
-                                remote_ci,
-                                remote_ua,
-                                &node.id,
-                            ) {
-                                return Ok(parsed);
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.is_success() {
+                            if let Ok(json) = resp.json::<BTreeMap<String, serde_json::Value>>().await {
+                                if let Some(parsed) = parse_anisette_json_map(
+                                    &json,
+                                    state,
+                                    client_time,
+                                    Some(adi_pb),
+                                    node_ci.clone(),
+                                    node_ua.clone(),
+                                    &node.id,
+                                ) {
+                                    self.commit_remote_client_info(&node_client_info_map);
+                                    return Ok(parsed);
+                                }
+                                let result_tag = json
+                                    .get("result")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                let msg_text = json
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("missing X-Apple-I-MD headers");
+                                let needs_reprovision = result_tag.eq_ignore_ascii_case("GetHeadersError")
+                                    || msg_text.contains("-45061")
+                                    || msg_text.to_ascii_lowercase().contains("reprovision");
+                                if needs_reprovision && v3_try == 0 {
+                                    if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
+                                        eprintln!(
+                                            "[anisette {}] stale adi_pb ({msg_text}); reprovisioning...",
+                                            node.id
+                                        );
+                                    }
+                                    match self
+                                        .provision_v3_session(
+                                            node,
+                                            state,
+                                            node_ci.as_deref(),
+                                            node_ua.as_deref(),
+                                        )
+                                        .await
+                                    {
+                                        Ok(new_pb) => {
+                                            provisioned_adi_pb = Some(new_pb);
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            return Err(ZeroStoreError::AnisetteUnavailable {
+                                                message: format!(
+                                                    "Node {} required adi_pb reprovisioning ({msg_text}) but provisioning failed: {err}",
+                                                    node.id
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                                return Err(ZeroStoreError::AnisetteUnavailable {
+                                    message: format!(
+                                        "Anisette V3 node {} rejected get_headers: {msg_text}",
+                                        node.id
+                                    ),
+                                });
                             }
+                            break;
+                        } else if status.as_u16() == 404 || status.as_u16() == 405 {
+                            v3_saw_unsupported = true;
+                            break;
+                        } else if matches!(status.as_u16(), 502 | 503 | 504) {
+                            return Err(ZeroStoreError::HttpStatus {
+                                status: status.as_u16(),
+                                message: format!("Anisette V3 gateway error on {}", node.id),
+                            });
+                        } else {
+                            return Err(ZeroStoreError::HttpStatus {
+                                status: status.as_u16(),
+                                message: format!(
+                                    "Anisette V3 get_headers HTTP {} on {}",
+                                    status.as_u16(),
+                                    node.id
+                                ),
+                            });
                         }
-                    } else if matches!(resp.status().as_u16(), 502 | 503 | 504) {
-                        return Err(ZeroStoreError::HttpStatus {
-                            status: resp.status().as_u16(),
-                            message: format!("Anisette V3 gateway error on {}", node.id),
+                    }
+                    Err(err) => {
+                        return Err(ZeroStoreError::Network {
+                            message: format!("Anisette V3 get_headers error on {}: {err}", node.id),
                         });
                     }
+                }
+            }
+
+            // If this is a real V3 node (did NOT return 404/405 for /v3/get_headers) and V3
+            // provisioning failed, do NOT silently fall through to a shared `GET /` identity.
+            if !v3_saw_unsupported && provisioned_adi_pb.is_none() {
+                if let Some(reason) = v3_provision_err {
+                    return Err(ZeroStoreError::AnisetteUnavailable {
+                        message: format!(
+                            "Anisette V3 provisioning failed on {}: {reason}",
+                            node.id
+                        ),
+                    });
                 }
             }
         }
@@ -762,9 +943,17 @@ impl AnisetteClient {
 
         let status = resp.status();
         if !status.is_success() {
+            let detail = match v3_provision_err {
+                Some(reason) => format!(
+                    "Anisette node {} returned HTTP {} (V3 provisioning also failed: {reason})",
+                    node.id,
+                    status.as_u16()
+                ),
+                None => format!("Anisette node {} returned HTTP {}", node.id, status.as_u16()),
+            };
             return Err(ZeroStoreError::HttpStatus {
                 status: status.as_u16(),
-                message: format!("Anisette node {} returned HTTP {}", node.id, status.as_u16()),
+                message: detail,
             });
         }
 
@@ -775,30 +964,21 @@ impl AnisetteClient {
                 message: format!("Invalid JSON from Anisette node {}: {e}", node.id),
             })?;
 
-        let (remote_ci, remote_ua) = self
-            .remote_anisette_client_info
-            .read()
-            .ok()
-            .map(|m| {
-                (
-                    m.get("X-Mme-Client-Info").cloned(),
-                    m.get("User-Agent").cloned(),
-                )
-            })
-            .unwrap_or((None, None));
         let parsed = parse_anisette_json_map(
             &json,
             state,
             client_time,
             provisioned_adi_pb,
-            remote_ci,
-            remote_ua,
+            node_ci,
+            node_ua,
             &node.id,
         )
-            .ok_or_else(|| ZeroStoreError::AnisetteUnavailable {
-                message: format!("Anisette node {} missing X-Apple-I-MD headers", node.id),
-            })?;
+        .ok_or_else(|| ZeroStoreError::AnisetteUnavailable {
+            message: format!("Anisette node {} missing X-Apple-I-MD headers", node.id),
+        })?;
 
+        // Commit node headers only after this node actually succeeds.
+        self.commit_remote_client_info(&node_client_info_map);
         Ok(parsed)
     }
 
@@ -809,6 +989,8 @@ impl AnisetteClient {
         &self,
         node: &AnisetteNodeConfig,
         state: &UserAccountState,
+        node_client_info: Option<&str>,
+        node_user_agent: Option<&str>,
     ) -> Result<Vec<u8>> {
         let base = node.url.trim_end_matches('/');
         let ws_base = if let Some(rest) = base.strip_prefix("https://") {
@@ -833,20 +1015,27 @@ impl AnisetteClient {
             message: format!("WebSocket connect failed on {ws_url}: {e}"),
         })?;
 
-        let (client_info, user_agent) = {
-            let guard = self.remote_anisette_client_info.read().ok();
-            let ci = guard
-                .as_ref()
-                .and_then(|m| m.get("X-Mme-Client-Info").cloned())
-                .unwrap_or_else(|| DEFAULT_WINDOWS_CLIENT_INFO.to_string());
-            let ua = guard
-                .as_ref()
-                .and_then(|m| m.get("User-Agent").cloned())
-                .unwrap_or_else(|| DEFAULT_AKD_USER_AGENT.to_string());
-            (ci, ua)
-        };
+        // Use the exact isideload-compatible `X-Mme-Client-Info` / `User-Agent` override.
+        let client_info = node_client_info
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_WINDOWS_CLIENT_INFO)
+            .to_string();
+        let user_agent = node_user_agent
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_AKD_USER_AGENT)
+            .to_string();
 
-        let ident_b64 = B64.encode(identifier_16_bytes(&state.device_id));
+        let ident_bytes = identifier_16_bytes(&state.device_id);
+        let ident_b64 = B64.encode(ident_bytes);
+        let md_lu_hex = isideload_md_lu_hex(&state.device_id);
+        let dev_id_lower = isideload_device_id(&state.device_id);
+        let url_bag = self.fetch_mid_provisioning_urls(&client_info, &user_agent).await;
+        let start_url = url_bag
+            .0
+            .unwrap_or_else(|| "https://gsa.apple.com/grandslam/MidService/startMachineProvisioning".to_string());
+        let finish_url = url_bag
+            .1
+            .unwrap_or_else(|| "https://gsa.apple.com/grandslam/MidService/finishMachineProvisioning".to_string());
 
         while let Some(msg_res) = ws.next().await {
             let msg = msg_res.map_err(|e| ZeroStoreError::AnisetteUnavailable {
@@ -867,7 +1056,7 @@ impl AnisetteClient {
                 }
                 "GiveStartProvisioningData" => {
                     let spim = self
-                        .apple_start_provisioning(&client_info, &user_agent, state)
+                        .apple_start_provisioning(&start_url, &client_info, &user_agent, &dev_id_lower, &md_lu_hex)
                         .await?;
                     let reply = serde_json::json!({ "spim": spim });
                     ws.send(Message::Text(reply.to_string().into()))
@@ -883,13 +1072,12 @@ impl AnisetteClient {
                         .ok_or_else(|| ZeroStoreError::AnisetteUnavailable {
                             message: "Missing cpim in GiveEndProvisioningData".to_string(),
                         })?;
-                    let (ptm, tk, rinfo) = self
-                        .apple_finish_provisioning(&client_info, &user_agent, state, cpim)
+                    let (ptm, tk) = self
+                        .apple_finish_provisioning(&finish_url, &client_info, &user_agent, &dev_id_lower, &md_lu_hex, cpim)
                         .await?;
                     let reply = serde_json::json!({
                         "ptm": ptm,
                         "tk": tk,
-                        "rinfo": rinfo.unwrap_or_else(|| "17106176".to_string()),
                     });
                     ws.send(Message::Text(reply.to_string().into()))
                         .await
@@ -925,16 +1113,115 @@ impl AnisetteClient {
         })
     }
 
-    async fn apple_start_provisioning(
+    /// Calls `POST /v3/get_headers` with `sim` / `device_id` / `md_lu` when Apple responds
+    /// with `Status.hsc == 434` (`X-Apple-I-MD-DATA`) demanding an Anisette resync.
+    pub async fn resync_v3_with_sim(
+        &self,
+        state: &mut UserAccountState,
+        node_id: &str,
+        sim: &str,
+    ) -> Result<AnisetteData> {
+        let cfg = self.current_config();
+        let node = cfg
+            .anisette_nodes
+            .into_iter()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| ZeroStoreError::AnisetteUnavailable {
+                message: format!("Cannot resync: Anisette node '{node_id}' not found"),
+            })?;
+        let adi_pb = state.adi_pb.clone().ok_or_else(|| ZeroStoreError::AnisetteUnavailable {
+            message: "Cannot resync: adi.pb missing".to_string(),
+        })?;
+        let ident_b64 = B64.encode(identifier_16_bytes(&state.device_id));
+        let dev_id = isideload_device_id(&state.device_id);
+        let md_lu = isideload_md_lu_hex(&state.device_id);
+        let base = node.url.trim_end_matches('/');
+        let payload = serde_json::json!({
+            "identifier": ident_b64,
+            "adi_pb": B64.encode(&adi_pb),
+            "sim": sim,
+            "device_id": dev_id,
+            "md_lu": md_lu,
+        });
+        let resp = self
+            .http
+            .post(format!("{base}/v3/get_headers"))
+            .timeout(Duration::from_millis(node.timeout_ms))
+            .json(&payload)
+            .send()
+            .await?;
+        let json = resp
+            .json::<BTreeMap<String, serde_json::Value>>()
+            .await
+            .map_err(|e| ZeroStoreError::InvalidConfig {
+                message: format!("Invalid resync JSON from {node_id}: {e}"),
+            })?;
+        let client_time = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let parsed = parse_anisette_json_map(
+            &json,
+            state,
+            &client_time,
+            Some(adi_pb),
+            Some(DEFAULT_WINDOWS_CLIENT_INFO.to_string()),
+            Some(DEFAULT_AKD_USER_AGENT.to_string()),
+            &node.id,
+        )
+        .ok_or_else(|| ZeroStoreError::AnisetteUnavailable {
+            message: format!("Resync on '{node_id}' missing X-Apple-I-MD headers"),
+        })?;
+        state.md_machine_id = Some(parsed.machine_id.clone());
+        state.md_otp = Some(parsed.one_time_password.clone());
+        state.md_routing_info = Some(parsed.routing_info.clone());
+        Ok(parsed)
+    }
+
+    async fn fetch_mid_provisioning_urls(
         &self,
         client_info: &str,
         user_agent: &str,
-        state: &UserAccountState,
+    ) -> (Option<String>, Option<String>) {
+        let Ok(resp) = self
+            .http
+            .get("https://gsa.apple.com/grandslam/GsService2/lookup")
+            .header("User-Agent", user_agent)
+            .header("X-Mme-Client-Info", client_info)
+            .header("X-Xcode-Version", DEFAULT_XCODE_VERSION)
+            .header("X-Apple-App-Info", "com.apple.gs.xcode.auth")
+            .header("Accept", "text/x-xml-plist")
+            .header("Content-Type", "text/x-xml-plist")
+            .header("Connection", "close")
+            .send()
+            .await
+        else {
+            return (None, None);
+        };
+        let Ok(bytes) = resp.bytes().await else {
+            return (None, None);
+        };
+        let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_reader(Cursor::new(&bytes)) else {
+            return (None, None);
+        };
+        let urls = dict.get("urls").and_then(|v| v.as_dictionary());
+        (
+            urls.and_then(|u| u.get("midStartProvisioning"))
+                .and_then(|v| v.as_string())
+                .map(str::to_string),
+            urls.and_then(|u| u.get("midFinishProvisioning"))
+                .and_then(|v| v.as_string())
+                .map(str::to_string),
+        )
+    }
+
+    async fn apple_start_provisioning(
+        &self,
+        url: &str,
+        client_info: &str,
+        user_agent: &str,
+        device_id: &str,
+        md_lu_hex: &str,
     ) -> Result<String> {
-        let mut header = plist::Dictionary::new();
-        header.insert("Version".into(), plist::Value::String("1.0.1".into()));
         let mut root = plist::Dictionary::new();
-        root.insert("Header".into(), plist::Value::Dictionary(header));
+        root.insert("Header".into(), plist::Value::Dictionary(plist::Dictionary::new()));
         root.insert("Request".into(), plist::Value::Dictionary(plist::Dictionary::new()));
 
         let mut xml = Vec::new();
@@ -942,13 +1229,16 @@ impl AnisetteClient {
 
         let resp = self
             .http
-            .post("https://gsa.apple.com/grandslam/MidService/startMachineProvisioning")
+            .post(url)
             .header("User-Agent", user_agent)
-            .header("X-MMe-Client-Info", client_info)
-            .header("X-Mme-Device-Id", &state.device_id)
-            .header("X-Apple-I-MD-LU", &state.local_user_id)
+            .header("X-Mme-Client-Info", client_info)
+            .header("X-Xcode-Version", DEFAULT_XCODE_VERSION)
+            .header("X-Apple-App-Info", "com.apple.gs.xcode.auth")
+            .header("X-Mme-Device-Id", device_id)
+            .header("X-Apple-I-MD-LU", md_lu_hex)
             .header("Content-Type", "text/x-xml-plist")
-            .header("Accept", "*/*")
+            .header("Accept", "text/x-xml-plist")
+            .header("Connection", "close")
             .body(xml)
             .send()
             .await?;
@@ -986,17 +1276,17 @@ impl AnisetteClient {
 
     async fn apple_finish_provisioning(
         &self,
+        url: &str,
         client_info: &str,
         user_agent: &str,
-        state: &UserAccountState,
+        device_id: &str,
+        md_lu_hex: &str,
         cpim: &str,
-    ) -> Result<(String, String, Option<String>)> {
-        let mut header = plist::Dictionary::new();
-        header.insert("Version".into(), plist::Value::String("1.0.1".into()));
+    ) -> Result<(String, String)> {
         let mut req = plist::Dictionary::new();
         req.insert("cpim".into(), plist::Value::String(cpim.to_string()));
         let mut root = plist::Dictionary::new();
-        root.insert("Header".into(), plist::Value::Dictionary(header));
+        root.insert("Header".into(), plist::Value::Dictionary(plist::Dictionary::new()));
         root.insert("Request".into(), plist::Value::Dictionary(req));
 
         let mut xml = Vec::new();
@@ -1004,13 +1294,16 @@ impl AnisetteClient {
 
         let resp = self
             .http
-            .post("https://gsa.apple.com/grandslam/MidService/finishMachineProvisioning")
+            .post(url)
             .header("User-Agent", user_agent)
-            .header("X-MMe-Client-Info", client_info)
-            .header("X-Mme-Device-Id", &state.device_id)
-            .header("X-Apple-I-MD-LU", &state.local_user_id)
+            .header("X-Mme-Client-Info", client_info)
+            .header("X-Xcode-Version", DEFAULT_XCODE_VERSION)
+            .header("X-Apple-App-Info", "com.apple.gs.xcode.auth")
+            .header("X-Mme-Device-Id", device_id)
+            .header("X-Apple-I-MD-LU", md_lu_hex)
             .header("Content-Type", "text/x-xml-plist")
-            .header("Accept", "*/*")
+            .header("Accept", "text/x-xml-plist")
+            .header("Connection", "close")
             .body(xml)
             .send()
             .await?;
@@ -1052,11 +1345,7 @@ impl AnisetteClient {
                 code: -1,
                 message: "Missing tk from Apple finishMachineProvisioning".to_string(),
             })?;
-        let rinfo = resp_dict
-            .get("X-Apple-I-MD-RINFO")
-            .and_then(|v| v.as_string())
-            .map(|s| s.to_string());
-        Ok((ptm, tk, rinfo))
+        Ok((ptm, tk))
     }
 
     pub fn should_failover_status(&self, status: u16) -> bool {
@@ -1074,6 +1363,17 @@ fn identifier_16_bytes(device_id: &str) -> [u8; 16] {
     Uuid::parse_str(device_id)
         .unwrap_or_else(|_| Uuid::new_v5(&Uuid::NAMESPACE_DNS, device_id.as_bytes()))
         .into_bytes()
+}
+
+/// Matches `nab138/isideload`: SHA-256 of the raw 16-byte keychain identifier, lowercase hex.
+pub(crate) fn isideload_md_lu_hex(device_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(identifier_16_bytes(device_id)))
+}
+
+/// Matches `nab138/isideload`: lowercase hyphenated UUID string from the 16-byte identifier.
+pub(crate) fn isideload_device_id(device_id: &str) -> String {
+    Uuid::from_bytes(identifier_16_bytes(device_id)).to_string()
 }
 
 fn parse_anisette_json_map(
@@ -1094,8 +1394,23 @@ fn parse_anisette_json_map(
     let otp = get_ci("X-Apple-I-MD")?;
     let machine_id = get_ci("X-Apple-I-MD-M")?;
     let routing_info = get_ci("X-Apple-I-MD-RINFO")
-        .or_else(|| state.md_routing_info.clone())
-        .unwrap_or_else(|| "17106176".to_string());
+        .or_else(|| {
+            if state.adi_pb_node_id.as_deref() == Some(node_id) {
+                state.md_routing_info.clone()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            if remote_client_info
+                .as_deref()
+                .is_some_and(|ci| ci.contains("Mac OS X;") || ci.contains("10.12"))
+            {
+                "50660608".to_string()
+            } else {
+                "17106176".to_string()
+            }
+        });
 
     let adi_pb = get_ci("adi_pb")
         .and_then(|b| B64.decode(b).ok())
@@ -1111,6 +1426,8 @@ fn parse_anisette_json_map(
             .or_else(|| state.serial_no.clone())
             .unwrap_or_else(|| "C02ZER0ST0RE".to_string()),
         client_time: get_ci("X-Apple-I-Client-Time").unwrap_or_else(|| client_time.to_string()),
+        time_zone: get_ci("X-Apple-I-TimeZone"),
+        locale: get_ci("X-Apple-Locale"),
         client_info: get_ci("X-Mme-Client-Info").or(remote_client_info),
         user_agent: get_ci("User-Agent").or(remote_user_agent),
         adi_pb,
@@ -1145,6 +1462,8 @@ mod tests {
             device_id: "DEV".to_string(),
             serial_no: "SRL".to_string(),
             client_time: "2026-12-09T00:00:00Z".to_string(),
+            time_zone: Some("GMT".to_string()),
+            locale: Some("en_US".to_string()),
             client_info: Some("<MacBookPro> <macOS;14.0> <bad>".to_string()),
             user_agent: None,
             adi_pb: None,
@@ -1228,7 +1547,7 @@ mod tests {
         );
         assert_eq!(
             gs_headers.get("User-Agent").map(String::as_str),
-            Some("akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0")
+            Some(DEFAULT_AKD_USER_AGENT)
         );
 
         // 3. Explicit user header overrides survive fetch_client_info() and config refreshes!
@@ -1308,5 +1627,117 @@ mod tests {
 
         // Ensure ETag header usage doesn't break subsequent config calls
         let _ = Mock::given(method("GET")).and(header("If-None-Match", "\"v2\""));
+    }
+
+    #[tokio::test]
+    async fn failing_v3_node_does_not_pollute_headers_and_sticky_node_wins() {
+        let bad_v3 = MockServer::start().await;
+        let good_node = MockServer::start().await;
+
+        // bad_v3 answers /v3/client_info with stale headers, then fails GET / with 500
+        // (matching ani.idevicehacked.com / anisette.wedotstud.io behavior).
+        Mock::given(method("GET"))
+            .and(path("/v3/client_info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "client_info": "<BAD_NODE> <macOS;13.1;22C65> <akd/1.0>",
+                "user_agent": "akd/bad"
+            })))
+            .mount(&bad_v3)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&bad_v3)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v3/client_info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "client_info": "<GOOD_NODE> <macOS;27.0;26A5378j> <akd/1.0>",
+                "user_agent": "akd/good"
+            })))
+            .mount(&good_node)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "X-Apple-I-MD": "OTP_GOOD",
+                "X-Apple-I-MD-M": "M_GOOD",
+                "X-Apple-I-MD-RINFO": "33883392",
+                "X-Apple-I-TimeZone": "GMT",
+                "X-Apple-Locale": "en_US"
+            })))
+            .mount(&good_node)
+            .await;
+
+        let mut cfg: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON).unwrap();
+        cfg.retry_policy.initial_backoff_ms = 5;
+        cfg.retry_policy.max_backoff_ms = 10;
+        cfg.anisette_nodes = vec![
+            AnisetteNodeConfig {
+                id: "bad-v3".into(),
+                name: "Bad V3".into(),
+                url: bad_v3.uri(),
+                platform: "macos".into(),
+                protocol: "v3".into(),
+                priority: 1,
+                health_path: "/v3/client_info".into(),
+                timeout_ms: 1500,
+                enabled: true,
+            },
+            AnisetteNodeConfig {
+                id: "good-node".into(),
+                name: "Good Node".into(),
+                url: good_node.uri(),
+                platform: "macos".into(),
+                protocol: "v1".into(),
+                priority: 2,
+                health_path: "/v3/client_info".into(),
+                timeout_ms: 1500,
+                enabled: true,
+            },
+        ];
+
+        let keychain = Arc::new(MemoryKeychainStore::new());
+        keychain
+            .set_bytes(
+                CLIENT_CONFIG_CACHE_KEY.to_string(),
+                serde_json::to_vec(&cfg).unwrap(),
+            )
+            .unwrap();
+        let client = AnisetteClient::new(keychain, None).unwrap();
+        let mut state = UserAccountState::new_isolated("sticky@example.com");
+
+        let data = client.fetch_anisette_data(&mut state).await.unwrap();
+        assert_eq!(data.source_node_id, "good-node");
+        assert_eq!(data.time_zone.as_deref(), Some("GMT"));
+
+        // Verify sticky node ordering prefers the account's adi_pb_node_id even if lower priority
+        client.reset_node_health();
+        let ordered = client.prioritized_nodes_for_state(Some("good-node"));
+        assert_eq!(ordered[0].id, "good-node");
+
+        // Verify older cached config (schemaVersion 2) never downgrades newer embedded config
+        let old_cfg = serde_json::json!({
+            "schemaVersion": 2,
+            "updatedAt": "2026-12-01T00:00:00Z",
+            "ttlSeconds": 3600,
+            "defaultPlatform": "windows",
+            "failoverStatusCodes": [502, 503, 504],
+            "failoverAppleErrorCodes": [-80045, -29004],
+            "retryPolicy": { "maxAttempts": 5, "initialBackoffMs": 350, "maxBackoffMs": 4000, "jitterRatio": 0.2 },
+            "endpoints": {},
+            "anisetteNodes": []
+        });
+        let kc2 = Arc::new(MemoryKeychainStore::new());
+        kc2.set_bytes(
+            CLIENT_CONFIG_CACHE_KEY.to_string(),
+            serde_json::to_vec(&old_cfg).unwrap(),
+        )
+        .unwrap();
+        let client2 = AnisetteClient::new(kc2, None).unwrap();
+        assert_eq!(client2.current_config().schema_version, 8);
+        assert_eq!(client2.current_config().retry_policy.max_attempts, 3);
+        assert!(!client2.should_failover_apple_code(-29004));
     }
 }

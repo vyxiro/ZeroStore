@@ -11,7 +11,8 @@ use uuid::Uuid;
 use zerostore_core::auth::anisette::AnisetteNodeStatus;
 use zerostore_core::auth::grandslam::AuthResult;
 use zerostore_core::auth::keychain::{
-    ImportedSessionSummary, SavedAccountInfo, ZeroStoreSessionBundle,
+    adi_pb_key, load_or_create_user_state, save_user_state, ImportedSessionSummary, KeychainStore,
+    SavedAccountInfo, ZeroStoreSessionBundle,
 };
 use zerostore_core::developer::portal::{
     AppIdRecord, DeveloperTeam, DevelopmentCertificateInfo, ExtensionTarget,
@@ -220,6 +221,31 @@ pub fn repair_session(state: State<'_, DesktopAppState>, apple_id: String) -> Re
         .engine
         .repair_session(apple_id)
         .map_err(|e| e.to_string())
+}
+
+/// Matches `nab138/iloader`'s `reset_anisette_state`: wipes `adi.pb`, rotates virtual
+/// `device_id` + `local_user_id`, clears stale `-29004` / auth cooldowns, and resets
+/// Anisette node health — while preserving the cached 365-day development certificate.
+#[tauri::command]
+pub fn reset_anisette_state(
+    state: State<'_, DesktopAppState>,
+    apple_id: Option<String>,
+) -> Result<String, String> {
+    let target_id = match apple_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(id) => Some(id),
+        None => state.engine.get_active_apple_id().map_err(|e| e.to_string())?,
+    };
+    state.anisette.reset_node_health();
+    if let Some(id) = target_id {
+        let mut user = load_or_create_user_state(state.keychain.as_ref(), &id)
+            .map_err(|e| e.to_string())?;
+        user.rotate_anisette_identity();
+        user.clear_auth_failures();
+        let _ = state.keychain.delete_key(adi_pb_key(&user.apple_id));
+        save_user_state(state.keychain.as_ref(), &user).map_err(|e| e.to_string())?;
+        return Ok(user.device_id);
+    }
+    Ok(String::new())
 }
 
 #[tauri::command]

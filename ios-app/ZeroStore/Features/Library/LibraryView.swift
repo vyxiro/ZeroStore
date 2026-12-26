@@ -222,6 +222,13 @@ struct LibraryView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if app.profileUuid != nil || app.daysRemaining != nil {
+                    Text(service.canAutoRefresh(bundleID: app.bundleId)
+                        ? (app.bundleId == service.selfBundleID ? "Self-refresh ready" : "Auto-refresh cached")
+                        : "Import .ipa in Signer to auto-refresh")
+                        .font(.caption2)
+                        .foregroundStyle(service.canAutoRefresh(bundleID: app.bundleId) ? Color.green : Color.orange)
+                }
             }
             Spacer()
             if let days = app.daysRemaining {

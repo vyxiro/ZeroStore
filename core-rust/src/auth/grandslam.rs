@@ -91,73 +91,194 @@ impl GrandSlamClient {
         apple_id: &str,
         password: &str,
     ) -> Result<(AuthResult, Option<PendingTwoFactorSession>)> {
+        let mut user_state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
+        let now_epoch = Utc::now().timestamp();
+
+        // Automatically clear legacy `-29004` cooldowns written by older builds so users are
+        // never locked out for 5m/15m by an Anisette identity rejection.
+        if user_state.last_auth_error_code == Some(-29004)
+            && user_state.lockout_until_epoch.is_some()
+        {
+            user_state.clear_auth_failures();
+            let _ = save_user_state(self.keychain.as_ref(), &user_state);
+        }
+
+        // Persistent Anti-Lock Shield: refuse to contact Apple while a real credential/lockout
+        // cooldown is active.
+        let remaining = user_state.anti_lock_remaining_secs(now_epoch);
+        if remaining > 0 {
+            let mins = remaining / 60;
+            let secs = remaining % 60;
+            return Err(ZeroStoreError::AppleError {
+                code: -42900,
+                message: format!(
+                    "Anti-Lock Shield active: wait {mins}m {secs:02}s ({remaining}s) before retrying Apple ID sign-in to prevent Apple from locking your account."
+                ),
+            });
+        }
+
         // Always refresh remote client config (ETag cached) before any Apple login.
         let cfg = self.anisette.refresh_remote_config().await?;
-        let max_attempts = cfg.retry_policy.max_attempts.max(1);
+        // Allow up to 3 node failovers for gateway/edge errors (502/503/504/network).
+        // For `-29004` (Apple rejected Anisette identity before checking password), match
+        // SideStore PR #1842: auto-rotate to up to 3 fresh identities across healthy V3 nodes
+        // (max 4 total attempts) without imposing a cooldown lockout.
+        const MAX_ANISETTE_IDENTITY_RESETS: u32 = 3;
+        let max_attempts = cfg.retry_policy.max_attempts.clamp(1, 3);
+        let mut gateway_failovers: u32 = 0;
+        let mut identity_resets: u32 = 0;
 
-        let mut user_state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
         let gs_url = cfg
             .endpoints
             .get("GsService2")
             .map(|e| e.url.clone())
             .unwrap_or_else(|| "https://gsa.apple.com/grandslam/GsService2".to_string());
 
-        let mut last_error: Option<ZeroStoreError> = None;
+        loop {
+            let attempt = gateway_failovers.max(identity_resets);
+            let mut attempt_state = user_state.clone();
+            let anisette_data = self.anisette.fetch_anisette_data(&mut attempt_state).await?;
 
-        for attempt in 0..max_attempts {
-            let anisette_data = self.anisette.fetch_anisette_data(&mut user_state).await?;
-            save_user_state(self.keychain.as_ref(), &user_state)?;
+            // Pre-flight validation stops malformed/clock-skewed requests locally (0 Apple hits).
+            validate_anisette_preflight(&anisette_data, Utc::now().timestamp())?;
 
             match self
-                .perform_srp_handshake(&gs_url, &mut user_state, password, &anisette_data)
+                .perform_srp_handshake(&gs_url, &mut attempt_state, password, &anisette_data)
                 .await
             {
                 Ok(outcome) => {
-                    save_user_state(self.keychain.as_ref(), &user_state)?;
+                    attempt_state.clear_auth_failures();
+                    save_user_state(self.keychain.as_ref(), &attempt_state)?;
                     return Ok(outcome);
                 }
                 Err(err) => {
+                    // Dedicated `-29004` handling (matching SideStore PR #1842 & nab138/iloader):
+                    // Apple decides `-29004` based on the Anisette identity before checking the
+                    // password, so rotate to a fresh identity + next V3 node up to 3 times.
+                    if matches!(&err, ZeroStoreError::AppleError { code: -29004, .. }) {
+                        user_state.rotate_anisette_identity();
+                        let _ = self.keychain.delete_key(
+                            crate::auth::keychain::adi_pb_key(&user_state.apple_id),
+                        );
+                        let _ = save_user_state(self.keychain.as_ref(), &user_state);
+                        self.anisette.mark_node_failure(
+                            &anisette_data.source_node_id,
+                            "Apple rejected Anisette identity (-29004)",
+                        );
+
+                        if identity_resets < MAX_ANISETTE_IDENTITY_RESETS {
+                            identity_resets += 1;
+                            if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
+                                eprintln!(
+                                    "[gs-29004] node '{}' identity refused; rotating to fresh identity ({identity_resets}/{MAX_ANISETTE_IDENTITY_RESETS})...",
+                                    anisette_data.source_node_id
+                                );
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                            continue;
+                        }
+
+                        let total_tried = identity_resets + 1;
+                        return Err(ZeroStoreError::AppleError {
+                            code: -29004,
+                            message: format!(
+                                "[init] Apple rejected {total_tried} fresh Anisette identities with -29004 (environment mismatch) before checking your password. No cooldown lockout was applied — click 'Reset Anisette' to generate a fresh Device ID and try again, or try another time / dedicated Apple ID."
+                            ),
+                        });
+                    }
+
                     let should_failover = match &err {
                         ZeroStoreError::HttpStatus { status, .. } => {
                             self.anisette.should_failover_status(*status)
                         }
                         ZeroStoreError::AppleError { code, .. } => {
-                            self.anisette.should_failover_apple_code(*code)
+                            // Never retry more than once on AppleError (-80045 only).
+                            gateway_failovers == 0
+                                && !is_non_retryable_apple_error(*code)
+                                && self.anisette.should_failover_apple_code(*code)
                         }
                         ZeroStoreError::Network { .. } => true,
                         _ => false,
                     };
 
-                    if should_failover && attempt + 1 < max_attempts {
+                    if should_failover && gateway_failovers + 1 < max_attempts {
                         if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
                             eprintln!(
-                                "[attempt {}] node '{}' failed ({err}); failing over...",
+                                "[attempt {}] node '{}' failed ({err}); failing over once...",
                                 attempt + 1,
                                 anisette_data.source_node_id
                             );
                         }
+                        // Only drop adi_pb in memory for the single failover attempt; do not
+                        // overwrite a previously working persisted adi_pb if failover also fails.
                         user_state.adi_pb = None;
                         user_state.adi_pb_node_id = None;
                         self.anisette
                             .mark_node_failure(&anisette_data.source_node_id, err.to_string());
                         let backoff = compute_backoff(
-                            attempt,
-                            cfg.retry_policy.initial_backoff_ms,
-                            cfg.retry_policy.max_backoff_ms,
+                            gateway_failovers,
+                            cfg.retry_policy.initial_backoff_ms.max(2000),
+                            cfg.retry_policy.max_backoff_ms.max(2500),
                             cfg.retry_policy.jitter_ratio,
                         );
+                        gateway_failovers += 1;
                         tokio::time::sleep(backoff).await;
-                        last_error = Some(err);
                         continue;
                     }
-                    return Err(err);
+
+                    // Persist Anti-Lock cooldown ONLY on real credential/account-lock Apple errors
+                    // so typos or locked accounts cannot be hammered repeatedly.
+                    let mut final_err = err;
+                    if let ZeroStoreError::AppleError { code, message } = &final_err {
+                        if is_non_retryable_apple_error(*code) {
+                            let cooldown_secs =
+                                attempt_state.record_auth_failure(*code, Utc::now().timestamp());
+                            let _ = save_user_state(self.keychain.as_ref(), &attempt_state);
+                            if cooldown_secs > 0 {
+                                let mins = cooldown_secs / 60;
+                                let secs = cooldown_secs % 60;
+                                final_err = ZeroStoreError::AppleError {
+                                    code: *code,
+                                    message: format!(
+                                        "{message} [Anti-Lock Shield: cooling down {mins}m {secs:02}s ({cooldown_secs}s)]"
+                                    ),
+                                };
+                            }
+                            return Err(final_err);
+                        }
+                    }
+
+                    // Keep a newly fetched adi_pb sticky once Apple didn't reject it as a node
+                    // error (e.g. `init` succeeded), while never wiping a working persisted adi_pb
+                    // during a failed failover retry.
+                    if !should_failover && attempt_state.adi_pb.is_some() {
+                        let _ = save_user_state(self.keychain.as_ref(), &attempt_state);
+                    }
+                    return Err(final_err);
                 }
             }
         }
+    }
 
-        Err(last_error.unwrap_or_else(|| ZeroStoreError::AnisetteUnavailable {
-            message: "GrandSlam authentication exhausted failover attempts".to_string(),
-        }))
+    /// Performs a single GrandSlam SRP login attempt without looping/retrying across nodes.
+    async fn authenticate_single_attempt(
+        &self,
+        apple_id: &str,
+        password: &str,
+    ) -> Result<(AuthResult, Option<PendingTwoFactorSession>)> {
+        let cfg = self.anisette.current_config();
+        let mut user_state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
+        let gs_url = cfg
+            .endpoints
+            .get("GsService2")
+            .map(|e| e.url.clone())
+            .unwrap_or_else(|| "https://gsa.apple.com/grandslam/GsService2".to_string());
+        let anisette_data = self.anisette.fetch_anisette_data(&mut user_state).await?;
+        let outcome = self
+            .perform_srp_handshake(&gs_url, &mut user_state, password, &anisette_data)
+            .await?;
+        save_user_state(self.keychain.as_ref(), &user_state)?;
+        Ok(outcome)
     }
 
     async fn perform_srp_handshake(
@@ -167,6 +288,10 @@ impl GrandSlamClient {
         password: &str,
         anisette: &AnisetteData,
     ) -> Result<(AuthResult, Option<PendingTwoFactorSession>)> {
+        // Use a dedicated HTTP client per handshake so cookies from a prior account or failed
+        // attempt never leak into a new GrandSlam `init` request.
+        let handshake_http = build_apple_http_client(20).unwrap_or_else(|_| self.http.clone());
+
         let mut a_secret = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut a_secret);
         let a_pub = G_2048
@@ -174,21 +299,81 @@ impl GrandSlamClient {
             .modpow(&BigUint::from_bytes_be(&a_secret), &G_2048.n)
             .to_bytes_be();
 
-        let mut headers = self
+        // Match `nab138/isideload`'s exact minimal GrandSlam headers (Anisette values live in `cpd`).
+        let endpoint_hdrs = self
             .anisette
             .build_headers_for_endpoint("GsService2", anisette);
-        headers
-            .entry("X-Apple-App-Info".to_string())
-            .or_insert_with(|| GS_APP_XCODE.to_string());
-        headers
-            .entry("X-Xcode-Version".to_string())
-            .or_insert_with(|| "27.0 (27A5218g)".to_string());
+        let mut headers = BTreeMap::new();
+        headers.insert("Content-Type".to_string(), "text/x-xml-plist".to_string());
+        headers.insert("Accept".to_string(), "text/x-xml-plist".to_string());
+        headers.insert("Connection".to_string(), "close".to_string());
+        headers.insert(
+            "X-Mme-Client-Info".to_string(),
+            endpoint_hdrs
+                .get("X-Mme-Client-Info")
+                .cloned()
+                .unwrap_or_else(|| crate::auth::anisette::DEFAULT_WINDOWS_CLIENT_INFO.to_string()),
+        );
+        headers.insert(
+            "User-Agent".to_string(),
+            endpoint_hdrs
+                .get("User-Agent")
+                .cloned()
+                .unwrap_or_else(|| crate::auth::anisette::DEFAULT_AKD_USER_AGENT.to_string()),
+        );
+        headers.insert(
+            "X-Apple-App-Info".to_string(),
+            endpoint_hdrs
+                .get("X-Apple-App-Info")
+                .cloned()
+                .unwrap_or_else(|| GS_APP_XCODE.to_string()),
+        );
+        headers.insert(
+            "X-Apple-Client-App-Name".to_string(),
+            endpoint_hdrs
+                .get("X-Apple-Client-App-Name")
+                .cloned()
+                .unwrap_or_else(|| "Xcode".to_string()),
+        );
+        headers.insert(
+            "X-Xcode-Version".to_string(),
+            endpoint_hdrs
+                .get("X-Xcode-Version")
+                .cloned()
+                .unwrap_or_else(|| crate::auth::anisette::DEFAULT_XCODE_VERSION.to_string()),
+        );
 
-        // Step 1: Send A2k + client CPD parameters
-        let init_plist = build_gs_init_plist(&state.apple_id, &a_pub, anisette);
-        let init_resp = self
-            .post_gs_plist(gs_url, "init", &headers, &init_plist)
+        // Resolve `gsService` URL dynamically from GrandSlam lookup URL bag (matches isideload).
+        let gs_bag = self.fetch_gs_url_bag(anisette).await;
+        let effective_gs_url = gs_bag.get("gsService").map(String::as_str).unwrap_or(gs_url);
+
+        // Step 1: Send A2k + minimal isideload-compatible client CPD parameters.
+        let mut active_anisette = anisette.clone();
+        let init_plist = build_gs_init_plist(&state.apple_id, &a_pub, &active_anisette);
+        let mut init_resp = self
+            .post_gs_plist_with_client(&handshake_http, effective_gs_url, "init", &headers, &init_plist)
             .await?;
+
+        // Handle Apple Anisette resync demand (`Status.hsc == 434` + `Status["X-Apple-I-MD-DATA"]`).
+        if let Some(sim) = extract_resync_sim(&init_resp) {
+            if let Ok(resynced) = self
+                .anisette
+                .resync_v3_with_sim(state, &active_anisette.source_node_id, &sim)
+                .await
+            {
+                active_anisette = resynced;
+                let resync_plist = build_gs_init_plist(&state.apple_id, &a_pub, &active_anisette);
+                init_resp = self
+                    .post_gs_plist_with_client(
+                        &handshake_http,
+                        effective_gs_url,
+                        "init",
+                        &headers,
+                        &resync_plist,
+                    )
+                    .await?;
+            }
+        }
 
         check_gs_status(&init_resp, "init")?;
 
@@ -212,9 +397,9 @@ impl GrandSlamClient {
 
         // Step 3: Submit M1 + cookie using the same Anisette cpd from `init`
         let verify_plist =
-            build_gs_verify_plist(&state.apple_id, m1, &cookie, &anisette);
+            build_gs_verify_plist(&state.apple_id, m1, &cookie, &active_anisette);
         let verify_resp = self
-            .post_gs_plist(gs_url, "complete", &headers, &verify_plist)
+            .post_gs_plist_with_client(&handshake_http, effective_gs_url, "complete", &headers, &verify_plist)
             .await?;
 
         check_gs_status(&verify_resp, "complete")?;
@@ -394,6 +579,24 @@ impl GrandSlamClient {
         ))
     }
 
+    /// Forces a passwordless `o="apptokens"` renewal of `app_name` using the existing
+    /// `adsid` + `GsIdmsToken` + `sk` + `c` cookie (never sends a password or triggers 2FA).
+    pub async fn refresh_app_token(&self, apple_id: &str, app_name: &str) -> Result<String> {
+        let mut state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
+        let cfg = self.anisette.current_config();
+        let gs_url = cfg
+            .endpoints
+            .get("GsService2")
+            .map(|e| e.url.clone())
+            .unwrap_or_else(|| "https://gsa.apple.com/grandslam/GsService2".to_string());
+        let anisette = self.anisette.fetch_anisette_data(&mut state).await?;
+        let token = self
+            .fetch_app_token_into_state(&gs_url, &mut state, &anisette, app_name)
+            .await?;
+        save_user_state(self.keychain.as_ref(), &state)?;
+        Ok(token)
+    }
+
     pub async fn ensure_app_token(&self, apple_id: &str, app_name: &str) -> Result<String> {
         let mut state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
         if let Some(existing) = state.gs_tokens.get(app_name) {
@@ -467,12 +670,18 @@ impl GrandSlamClient {
             .anisette
             .build_headers_for_endpoint("GsService2", &fresh_anisette);
         if app_name == GS_APP_XCODE {
+            let matched_xcode = matched_xcode_version(
+                headers
+                    .get("X-Mme-Client-Info")
+                    .map(String::as_str)
+                    .unwrap_or(""),
+            );
             headers
                 .entry("X-Apple-App-Info".to_string())
                 .or_insert_with(|| GS_APP_XCODE.to_string());
             headers
                 .entry("X-Xcode-Version".to_string())
-                .or_insert_with(|| "27.0 (27A5218g)".to_string());
+                .or_insert_with(|| matched_xcode.to_string());
         }
         let req_plist = build_gs_apptokens_plist(
             &dsid,
@@ -798,68 +1007,79 @@ impl GrandSlamClient {
         };
         let anisette = fresh_anisette;
 
-        // Per Apple's post-2FA GrandSlam flow, re-run full SRP login (with cluster failover) using
-        // the now-trusted session so Apple mints full-privilege `sk`/`c`/`GsIdmsToken` and unlocks
-        // `com.apple.gs.xcode.auth`. Because the password already passed SRP `complete` to trigger
-        // 2FA, retry once after a brief delay if Apple transiently returns `-22406` immediately
-        // after `validateCode` (replication lag / stale Anisette OTP).
-        let mut relogin_err: Option<ZeroStoreError> = None;
-        if let Some(password) = &pending.password {
-            save_user_state(self.keychain.as_ref(), &state)?;
-            let mut last_attempt = Box::pin(self.authenticate(&pending.apple_id, password)).await;
-            if let Err(ZeroStoreError::AppleError { code: -22406, .. }) = &last_attempt {
-                if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
-                    eprintln!(
-                        "[gs-debug] post-2FA re-login hit -22406 despite prior SRP success; retrying once after 1500ms"
-                    );
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                last_attempt = Box::pin(self.authenticate(&pending.apple_id, password)).await;
-            }
-            match last_attempt {
-                Ok((res, _))
-                    if res.status == AuthStatus::Authenticated
-                        && res.available_apps.iter().any(|a| a == GS_APP_XCODE) =>
-                {
-                    return Ok(res);
-                }
-                Ok((res, _)) => {
-                    relogin_err = Some(ZeroStoreError::AppleError {
-                        code: -401,
-                        message: format!(
-                            "Post-2FA session returned {:?} without Xcode GrandSlam token",
-                            res.status
-                        ),
-                    });
-                }
-                Err(err) => {
-                    relogin_err = Some(err);
-                }
-            }
-            state = load_or_create_user_state(self.keychain.as_ref(), &pending.apple_id)?;
-        }
-
+        // First try exchanging `com.apple.gs.xcode.auth` directly via `apptokens` using the
+        // already-authenticated `sk`/`c`/`GsIdmsToken`. This avoids re-submitting the password
+        // right after 2FA and eliminates unnecessary SRP login attempts that can lock accounts.
+        let mut apptoken_err: Option<ZeroStoreError> = None;
         if !state.gs_tokens.contains_key(GS_APP_XCODE)
             && state.session_key.is_some()
             && state.gs_cookie.is_some()
         {
-            self.fetch_app_token_into_state(&gs_url, &mut state, &anisette, GS_APP_XCODE)
+            match self
+                .fetch_app_token_into_state(&gs_url, &mut state, &anisette, GS_APP_XCODE)
                 .await
-                .map_err(|fallback_err| match relogin_err {
-                    Some(ZeroStoreError::AppleError { code: -22406, message }) => {
+            {
+                Ok(_) => {
+                    save_user_state(self.keychain.as_ref(), &state)?;
+                    return Ok(AuthResult {
+                        status: AuthStatus::Authenticated,
+                        apple_id: state.apple_id.clone(),
+                        adsid: state.adsid.clone(),
+                        two_factor_method: None,
+                        active_anisette_node: anisette.source_node_id.clone(),
+                        available_apps: state.gs_tokens.keys().cloned().collect(),
+                        trusted_phone_numbers: pending.trusted_phone_numbers.clone(),
+                    });
+                }
+                Err(err) => {
+                    apptoken_err = Some(err);
+                }
+            }
+        }
+
+        // Only if direct `apptokens` did not return the Xcode token, perform at most ONE
+        // single-attempt post-2FA SRP re-login (never looping or retrying `-22406`).
+        let mut relogin_err: Option<ZeroStoreError> = None;
+        if !state.gs_tokens.contains_key(GS_APP_XCODE) {
+            if let Some(password) = &pending.password {
+                save_user_state(self.keychain.as_ref(), &state)?;
+                match Box::pin(self.authenticate_single_attempt(&pending.apple_id, password)).await {
+                    Ok((res, _))
+                        if res.status == AuthStatus::Authenticated
+                            && res.available_apps.iter().any(|a| a == GS_APP_XCODE) =>
+                    {
+                        return Ok(res);
+                    }
+                    Ok((res, _)) => {
+                        relogin_err = Some(ZeroStoreError::AppleError {
+                            code: -401,
+                            message: format!(
+                                "Post-2FA session returned {:?} without Xcode GrandSlam token",
+                                res.status
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        relogin_err = Some(err);
+                    }
+                }
+                state = load_or_create_user_state(self.keychain.as_ref(), &pending.apple_id)?;
+            }
+        }
+
+        if !state.gs_tokens.contains_key(GS_APP_XCODE) {
+            if let Some(err) = relogin_err.or(apptoken_err) {
+                return Err(match err {
+                    ZeroStoreError::AppleError { code: -22406, message } => {
                         ZeroStoreError::AppleError {
                             code: -22406,
                             message: format!(
-                                "2FA code was accepted, but Apple rejected post-2FA re-login ({message}) and token exchange failed ({fallback_err}). Wait a moment and sign in again (if it repeats, click Repair Session)."
+                                "2FA code was accepted, but Apple rejected post-2FA re-login ({message}). Wait a moment before signing in again to avoid locking your account."
                             ),
                         }
                     }
-                    Some(err) => err,
-                    None => fallback_err,
-                })?;
-        } else if let Some(err) = relogin_err {
-            if !state.gs_tokens.contains_key(GS_APP_XCODE) {
-                return Err(err);
+                    other => other,
+                });
             }
         }
 
@@ -870,7 +1090,7 @@ impl GrandSlamClient {
             apple_id: state.apple_id.clone(),
             adsid: state.adsid.clone(),
             two_factor_method: None,
-            active_anisette_node: pending.anisette.source_node_id.clone(),
+            active_anisette_node: anisette.source_node_id.clone(),
             available_apps: state.gs_tokens.keys().cloned().collect(),
             trusted_phone_numbers: pending.trusted_phone_numbers.clone(),
         })
@@ -946,6 +1166,18 @@ impl GrandSlamClient {
         headers_map: &BTreeMap<String, String>,
         body_plist: &plist::Dictionary,
     ) -> Result<plist::Dictionary> {
+        self.post_gs_plist_with_client(&self.http, url, stage, headers_map, body_plist)
+            .await
+    }
+
+    async fn post_gs_plist_with_client(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        stage: &str,
+        headers_map: &BTreeMap<String, String>,
+        body_plist: &plist::Dictionary,
+    ) -> Result<plist::Dictionary> {
         let mut xml_buf = Vec::new();
         plist::Value::Dictionary(body_plist.clone()).to_writer_xml(&mut xml_buf)?;
         if std::env::var_os("ZEROSTORE_DEBUG").is_some() {
@@ -953,8 +1185,7 @@ impl GrandSlamClient {
         }
         let req_headers = AnisetteClient::to_reqwest_headers(headers_map)?;
 
-        let resp = self
-            .http
+        let resp = http
             .post(url)
             .headers(req_headers)
             .body(xml_buf)
@@ -996,6 +1227,20 @@ impl GrandSlamClient {
     }
 }
 
+/// Extracts the base64 resync SIM (`Status["X-Apple-I-MD-DATA"]`) when GSA returns `hsc == 434`.
+fn extract_resync_sim(resp: &plist::Dictionary) -> Option<String> {
+    let status = resp.get("Status")?.as_dictionary()?;
+    if status.get("hsc").and_then(|v| v.as_signed_integer()) != Some(434) {
+        return None;
+    }
+    match status.get("X-Apple-I-MD-DATA")? {
+        plist::Value::Data(d) => Some(B64.encode(d)),
+        plist::Value::String(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Builds the exact `cpd` dictionary used by `nab138/isideload` (all string values, minimal keys).
 fn build_gs_cpd(anisette: &AnisetteData) -> plist::Dictionary {
     let mut cpd = plist::Dictionary::new();
     cpd.insert("bootstrap".into(), plist::Value::String("true".into()));
@@ -1005,8 +1250,8 @@ fn build_gs_cpd(anisette: &AnisetteData) -> plist::Dictionary {
     cpd.insert("prkgen".into(), plist::Value::String("true".into()));
     cpd.insert("svct".into(), plist::Value::String("iCloud".into()));
     cpd.insert(
-        "X-Apple-I-Client-Time".into(),
-        plist::Value::String(anisette.client_time.clone()),
+        "X-Mme-Device-Id".into(),
+        plist::Value::String(crate::auth::anisette::isideload_device_id(&anisette.device_id)),
     );
     cpd.insert(
         "X-Apple-I-MD".into(),
@@ -1015,30 +1260,6 @@ fn build_gs_cpd(anisette: &AnisetteData) -> plist::Dictionary {
     cpd.insert(
         "X-Apple-I-MD-M".into(),
         plist::Value::String(anisette.machine_id.clone()),
-    );
-    cpd.insert(
-        "X-Apple-I-MD-RINFO".into(),
-        plist::Value::String(anisette.routing_info.clone()),
-    );
-    cpd.insert(
-        "X-Apple-I-MD-LU".into(),
-        plist::Value::String(anisette.local_user_id.clone()),
-    );
-    cpd.insert(
-        "X-Apple-I-SRL-NO".into(),
-        plist::Value::String(anisette.serial_no.clone()),
-    );
-    cpd.insert(
-        "X-Mme-Device-Id".into(),
-        plist::Value::String(anisette.device_id.clone()),
-    );
-    cpd.insert(
-        "X-Apple-I-TimeZone".into(),
-        plist::Value::String("UTC".into()),
-    );
-    cpd.insert(
-        "X-Apple-Locale".into(),
-        plist::Value::String("en_US".into()),
     );
     cpd
 }
@@ -1180,6 +1401,101 @@ fn detect_two_factor_challenge(
     (status_hsc, au, effective_2fa_method)
 }
 
+/// Selects an `X-Xcode-Version` header consistent with the Anisette node's `X-Mme-Client-Info`
+/// OS version so Apple never sees a contradictory environment (e.g. Xcode 27 on macOS 10.12).
+pub(crate) fn matched_xcode_version(client_info: &str) -> &'static str {
+    if client_info.contains("10.12") || client_info.contains("Mac OS X;") {
+        "11.2 (11B41)"
+    } else if client_info.contains("macOS;13") {
+        "14.2 (14C18)"
+    } else if client_info.contains("macOS;14") {
+        "15.4 (15E204a)"
+    } else if client_info.contains("macOS;15") {
+        "16.2 (16C5032a)"
+    } else if client_info.contains("macOS;27") {
+        "27.0 (27A5218g)"
+    } else {
+        "16.2 (16C5032a)"
+    }
+}
+
+/// Validates Anisette headers locally before contacting `gsa.apple.com` so incomplete data or
+/// clock drift (>5 min) never wastes an Apple login attempt or triggers `-29004` / account locks.
+pub(crate) fn validate_anisette_preflight(anisette: &AnisetteData, now_epoch: i64) -> Result<()> {
+    if anisette.machine_id.trim().is_empty()
+        || anisette.one_time_password.trim().is_empty()
+        || anisette.device_id.trim().is_empty()
+        || anisette.local_user_id.trim().is_empty()
+    {
+        return Err(ZeroStoreError::AnisetteUnavailable {
+            message: "Pre-flight blocked login: incomplete Anisette headers (0 requests sent to Apple)."
+                .to_string(),
+        });
+    }
+    if anisette.routing_info.trim().parse::<u64>().is_err() {
+        return Err(ZeroStoreError::AnisetteUnavailable {
+            message: format!(
+                "Pre-flight blocked login: invalid X-Apple-I-MD-RINFO '{}' (0 requests sent to Apple).",
+                anisette.routing_info
+            ),
+        });
+    }
+    if let Ok(parsed_time) = chrono::DateTime::parse_from_rfc3339(&anisette.client_time) {
+        let skew = (now_epoch - parsed_time.timestamp()).abs();
+        if skew > 300 {
+            return Err(ZeroStoreError::AnisetteUnavailable {
+                message: format!(
+                    "Pre-flight blocked login: system clock differs from Anisette time by {skew}s (>5 min). Sync your clock automatically and retry (0 requests sent to Apple)."
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Apple GrandSlam error codes that represent credential, lockout, environment-mismatch, or
+/// security decisions and MUST NEVER be auto-retried (retrying them triggers Apple account
+/// lockouts).
+fn is_non_retryable_apple_error(code: i64) -> bool {
+    matches!(
+        code,
+        -20970
+            | -20101
+            | -20209
+            | -20283
+            | -20751
+            | -20757
+            | -20758
+            | -22406
+            | -22407
+            | -22410
+            | -22411
+            | -22421
+            | -22901
+            | -29004
+            | -36607
+            | -20001
+    )
+}
+
+fn format_gs_error_message(code: i64, stage: &str, raw: &str) -> String {
+    match code {
+        -29004 => format!(
+            "[{stage}] {raw} Your Anisette identity (adi.pb + Device ID) will be rotated automatically."
+        ),
+        -20970 if stage == "init" => format!(
+            "[init] {raw} Apple rejected the Apple ID/session before checking your password. Verify the exact primary Apple ID email (not an alias typo), check account.apple.com to make sure the account is unlocked and terms are accepted, and avoid repeated retries."
+        ),
+        -20209 | -20283 | -20751 | -20757 | -20758 => format!(
+            "[{stage}] {raw} Your Apple Account is locked or requires verification. Stop retrying here and unlock it at iforgot.apple.com / account.apple.com first."
+        ),
+        -20101 | -22406 | -22407 => format!(
+            "[{stage}] {raw} Double-check your Apple ID email and password (do not use an app-specific password) before retrying to avoid locking your account."
+        ),
+        _ => format!("[{stage}] {raw}"),
+    }
+}
+
 fn check_gs_status(dict: &plist::Dictionary, stage: &str) -> Result<()> {
     if let Some(status) = dict.get("Status").and_then(|v| v.as_dictionary()) {
         let ec = status
@@ -1194,7 +1510,7 @@ fn check_gs_status(dict: &plist::Dictionary, stage: &str) -> Result<()> {
                 .to_string();
             return Err(ZeroStoreError::AppleError {
                 code: ec,
-                message: format!("[{stage}] {em}"),
+                message: format_gs_error_message(ec, stage, &em),
             });
         }
     }
@@ -1678,6 +1994,8 @@ mod tests {
             local_user_id: "LU".into(),
             device_id: "DEV".into(),
             client_time: "2026-12-10T00:00:00Z".into(),
+            time_zone: Some("UTC".into()),
+            locale: Some("en_US".into()),
             serial_no: "0".into(),
             client_info: Some("<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.akd/1.0)>".into()),
             user_agent: Some("akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0".into()),
@@ -1910,6 +2228,8 @@ mod tests {
                 local_user_id: "LU".into(),
                 device_id: "DEV".into(),
                 client_time: "2026-12-10T00:00:00Z".into(),
+                time_zone: Some("UTC".into()),
+                locale: Some("en_US".into()),
                 serial_no: "0".into(),
                 client_info: None,
                 user_agent: None,
@@ -1927,6 +2247,260 @@ mod tests {
             .unwrap();
         assert_eq!(res.status, AuthStatus::Authenticated);
         assert!(res.available_apps.contains(&GS_APP_XCODE.to_string()));
+    }
+
+    #[test]
+    fn build_gs_cpd_matches_isideload_minimal_strings() {
+        let ani = AnisetteData {
+            machine_id: "M".into(),
+            one_time_password: "OTP".into(),
+            routing_info: "33883392".into(),
+            local_user_id: "LU".into(),
+            device_id: "B3280DA1-B8E0-5656-B419-A50E20E4A2D2".into(),
+            serial_no: "0".into(),
+            client_time: "2026-12-26T02:00:00Z".into(),
+            time_zone: Some("GMT".into()),
+            locale: Some("en_GB".into()),
+            client_info: None,
+            user_agent: None,
+            adi_pb: None,
+            source_node_id: "iloader-primary".into(),
+        };
+        let cpd = build_gs_cpd(&ani);
+        assert_eq!(cpd.get("bootstrap").and_then(|v| v.as_string()), Some("true"));
+        assert_eq!(cpd.get("icscrec").and_then(|v| v.as_string()), Some("true"));
+        assert_eq!(cpd.get("pbe").and_then(|v| v.as_string()), Some("false"));
+        assert_eq!(cpd.get("prkgen").and_then(|v| v.as_string()), Some("true"));
+        assert_eq!(cpd.get("svct").and_then(|v| v.as_string()), Some("iCloud"));
+        assert_eq!(
+            cpd.get("X-Mme-Device-Id").and_then(|v| v.as_string()),
+            Some("b3280da1-b8e0-5656-b419-a50e20e4a2d2")
+        );
+        assert_eq!(cpd.get("X-Apple-I-MD").and_then(|v| v.as_string()), Some("OTP"));
+        assert_eq!(cpd.get("X-Apple-I-MD-M").and_then(|v| v.as_string()), Some("M"));
+    }
+
+    #[tokio::test]
+    async fn init_20970_never_retries_and_explains_before_password() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let anisette_server = MockServer::start().await;
+        let gs_server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "X-Apple-I-MD": "OTP",
+                "X-Apple-I-MD-M": "M"
+            })))
+            .mount(&anisette_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/grandslam/GsService2"))
+            .respond_with(move |_req: &Request| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let mut st = plist::Dictionary::new();
+                st.insert("ec".into(), plist::Value::Integer((-20970i64).into()));
+                st.insert(
+                    "em".into(),
+                    plist::Value::String("Your account information was entered incorrectly.".into()),
+                );
+                let mut resp = plist::Dictionary::new();
+                resp.insert("Status".into(), plist::Value::Dictionary(st));
+                let mut root = plist::Dictionary::new();
+                root.insert("Response".into(), plist::Value::Dictionary(resp));
+                let mut xml = Vec::new();
+                plist::Value::Dictionary(root).to_writer_xml(&mut xml).unwrap();
+                ResponseTemplate::new(200).set_body_bytes(xml)
+            })
+            .mount(&gs_server)
+            .await;
+
+        let mut cfg: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON).unwrap();
+        cfg.endpoints.get_mut("GsService2").unwrap().url =
+            format!("{}/grandslam/GsService2", gs_server.uri());
+        cfg.anisette_nodes = vec![AnisetteNodeConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            url: anisette_server.uri(),
+            platform: "macos".into(),
+            protocol: "v1".into(),
+            priority: 1,
+            health_path: "/".into(),
+            timeout_ms: 2000,
+            enabled: true,
+        }];
+        let keychain = Arc::new(MemoryKeychainStore::new());
+        keychain
+            .set_bytes(CLIENT_CONFIG_CACHE_KEY.to_string(), serde_json::to_vec(&cfg).unwrap())
+            .unwrap();
+        let anisette = Arc::new(AnisetteClient::new(keychain.clone(), None).unwrap());
+        let gs = GrandSlamClient::new(anisette, keychain).unwrap();
+
+        let err = gs
+            .authenticate("bad@example.com", "pw")
+            .await
+            .expect_err("must return -20970");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "must not retry -20970");
+        assert!(err.to_string().contains("-20970"));
+        assert!(err.to_string().contains("before checking your password"));
+        assert!(is_non_retryable_apple_error(-20209));
+        assert!(is_non_retryable_apple_error(-22406));
+        assert!(is_non_retryable_apple_error(-22411));
+        assert!(is_non_retryable_apple_error(-29004));
+        assert!(is_non_retryable_apple_error(-36607));
+    }
+
+    #[tokio::test]
+    async fn init_29004_rotates_identity_without_lockout_and_preserves_cert() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let anisette_server = MockServer::start().await;
+        let gs_server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "X-Apple-I-MD": "OTP",
+                "X-Apple-I-MD-M": "M"
+            })))
+            .mount(&anisette_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/grandslam/GsService2"))
+            .respond_with(move |_req: &Request| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let mut st = plist::Dictionary::new();
+                st.insert("ec".into(), plist::Value::Integer((-29004i64).into()));
+                st.insert(
+                    "em".into(),
+                    plist::Value::String("This action could not be completed due to possible environment mismatch.".into()),
+                );
+                let mut resp = plist::Dictionary::new();
+                resp.insert("Status".into(), plist::Value::Dictionary(st));
+                let mut root = plist::Dictionary::new();
+                root.insert("Response".into(), plist::Value::Dictionary(resp));
+                let mut xml = Vec::new();
+                plist::Value::Dictionary(root).to_writer_xml(&mut xml).unwrap();
+                ResponseTemplate::new(200).set_body_bytes(xml)
+            })
+            .mount(&gs_server)
+            .await;
+
+        let mut cfg: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON).unwrap();
+        // Simulate hostile/old remote config trying to include -29004 in generic failover codes.
+        cfg.failover_apple_error_codes.push(-29004);
+        cfg.endpoints.get_mut("GsService2").unwrap().url =
+            format!("{}/grandslam/GsService2", gs_server.uri());
+        cfg.anisette_nodes = vec![AnisetteNodeConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            url: anisette_server.uri(),
+            platform: "macos".into(),
+            protocol: "v1".into(),
+            priority: 1,
+            health_path: "/".into(),
+            timeout_ms: 2000,
+            enabled: true,
+        }];
+        let keychain = Arc::new(MemoryKeychainStore::new());
+        keychain
+            .set_bytes(CLIENT_CONFIG_CACHE_KEY.to_string(), serde_json::to_vec(&cfg).unwrap())
+            .unwrap();
+        let mut seeded = UserAccountState::new_isolated("env@example.com");
+        seeded.adi_pb = Some(vec![1, 2, 3, 4]);
+        seeded.adi_pb_node_id = Some("mock".into());
+        seeded.cached_cert_pem = Some("CERT_KEEP".into());
+        seeded.cached_key_pem = Some("KEY_KEEP".into());
+        // Seed a legacy -29004 lockout from an older build to confirm it auto-clears.
+        seeded.last_auth_error_code = Some(-29004);
+        seeded.lockout_until_epoch = Some(Utc::now().timestamp() + 300);
+        save_user_state(keychain.as_ref(), &seeded).unwrap();
+
+        let anisette = Arc::new(AnisetteClient::new(keychain.clone(), None).unwrap());
+        let gs = GrandSlamClient::new(anisette, keychain.clone()).unwrap();
+
+        let err = gs
+            .authenticate("env@example.com", "pw")
+            .await
+            .expect_err("must return -29004 after 4 identities");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "must try initial + 3 rotated identities (SideStore PR #1842)"
+        );
+        assert!(err.to_string().contains("-29004"));
+        assert!(err.to_string().contains("No cooldown lockout was applied"));
+
+        let after = load_or_create_user_state(keychain.as_ref(), "env@example.com").unwrap();
+        assert!(after.adi_pb.is_none(), "stale adi.pb must be cleared on -29004");
+        assert!(after.adi_pb_node_id.is_none());
+        assert_eq!(after.cached_cert_pem.as_deref(), Some("CERT_KEEP"));
+        assert_ne!(after.device_id, seeded.device_id, "device_id must rotate on -29004");
+        assert_eq!(
+            after.anti_lock_remaining_secs(Utc::now().timestamp()),
+            0,
+            "-29004 must never impose a cooldown lockout"
+        );
+    }
+
+    #[test]
+    fn anti_lock_preflight_and_xcode_version_matching() {
+        assert_eq!(
+            matched_xcode_version("<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1>"),
+            "11.2 (11B41)"
+        );
+        assert_eq!(
+            matched_xcode_version("<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1>"),
+            "14.2 (14C18)"
+        );
+        assert_eq!(
+            matched_xcode_version("<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1>"),
+            "27.0 (27A5218g)"
+        );
+
+        let skewed = AnisetteData {
+            machine_id: "M".into(),
+            one_time_password: "OTP".into(),
+            routing_info: "50660608".into(),
+            local_user_id: "LU".into(),
+            device_id: "DEV".into(),
+            serial_no: "0".into(),
+            client_time: "2026-12-26T00:00:00Z".into(),
+            time_zone: Some("GMT".into()),
+            locale: Some("en_US".into()),
+            client_info: None,
+            user_agent: None,
+            adi_pb: None,
+            source_node_id: "iloader-primary".into(),
+        };
+        let now_skewed = chrono::DateTime::parse_from_rfc3339("2026-12-26T00:10:00Z")
+            .unwrap()
+            .timestamp();
+        assert!(validate_anisette_preflight(&skewed, now_skewed).is_err());
+
+        let now_ok = chrono::DateTime::parse_from_rfc3339("2026-12-26T00:01:00Z")
+            .unwrap()
+            .timestamp();
+        assert!(validate_anisette_preflight(&skewed, now_ok).is_ok());
+
+        let mut acct = UserAccountState::new_isolated("locktest@example.com");
+        // -29004 must never trigger a cooldown lockout.
+        assert_eq!(acct.record_auth_failure(-29004, 1000), 0);
+        assert_eq!(acct.anti_lock_remaining_secs(1000), 0);
+        // Wrong password errors still get gentle exponential cooldown.
+        assert_eq!(acct.record_auth_failure(-22406, 1000), 60);
+        assert_eq!(acct.record_auth_failure(-22406, 1000), 300);
+        assert_eq!(acct.record_auth_failure(-22406, 1000), 900);
+        assert_eq!(acct.record_auth_failure(-20209, 1000), 1800);
+        acct.clear_auth_failures();
+        assert_eq!(acct.anti_lock_remaining_secs(1000), 0);
     }
 }
 

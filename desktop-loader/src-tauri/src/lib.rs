@@ -26,6 +26,7 @@ pub fn run() {
             commands::request_sms_2fa,
             commands::submit_2fa,
             commands::repair_session,
+            commands::reset_anisette_state,
             commands::list_teams,
             commands::select_team,
             commands::inspect_ipa,

@@ -12,7 +12,10 @@ use uuid::Uuid;
 use x509_parser::prelude::*;
 
 use crate::auth::anisette::{build_apple_http_client, AnisetteClient};
-use crate::auth::grandslam::{looks_like_html, parse_apple_http_or_plist_error, GS_APP_XCODE};
+use crate::auth::grandslam::{
+    looks_like_html, matched_xcode_version, parse_apple_http_or_plist_error, GrandSlamClient,
+    GS_APP_XCODE,
+};
 use crate::auth::keychain::{load_or_create_user_state, save_user_state, KeychainStore};
 use crate::error::{Result, ZeroStoreError};
 
@@ -80,6 +83,7 @@ pub struct DeveloperPortalClient {
     http: reqwest::Client,
     anisette: Arc<AnisetteClient>,
     keychain: Arc<dyn KeychainStore>,
+    grandslam: Option<Arc<GrandSlamClient>>,
 }
 
 impl DeveloperPortalClient {
@@ -89,7 +93,15 @@ impl DeveloperPortalClient {
             http,
             anisette,
             keychain,
+            grandslam: None,
         })
+    }
+
+    /// Attaches a `GrandSlamClient` so Portal `1100` (expired GS token) can silently renew
+    /// `com.apple.gs.xcode.auth` via passwordless `o="apptokens"` before requiring re-login.
+    pub fn with_grandslam(mut self, grandslam: Arc<GrandSlamClient>) -> Self {
+        self.grandslam = Some(grandslam);
+        self
     }
 
     pub async fn list_teams(&self, apple_id: &str) -> Result<Vec<DeveloperTeam>> {
@@ -814,6 +826,54 @@ impl DeveloperPortalClient {
         action: &str,
         extra_params: plist::Dictionary,
     ) -> Result<plist::Dictionary> {
+        match self
+            .post_portal_once(apple_id, action, extra_params.clone())
+            .await
+        {
+            Err(ZeroStoreError::Portal {
+                code: 1100 | -1100, ..
+            }) => {
+                // Attempt silent, passwordless GS app-token renewal via `o="apptokens"` before
+                // giving up and clearing the cached session.
+                if let Some(gs) = &self.grandslam {
+                    let can_renew = load_or_create_user_state(self.keychain.as_ref(), apple_id)
+                        .map(|s| {
+                            s.adsid.is_some()
+                                && s.idms_token.is_some()
+                                && s.session_key.is_some()
+                                && s.gs_cookie.is_some()
+                        })
+                        .unwrap_or(false);
+                    if can_renew && gs.refresh_app_token(apple_id, GS_APP_XCODE).await.is_ok() {
+                        if let Ok(resp) = self.post_portal_once(apple_id, action, extra_params).await
+                        {
+                            return Ok(resp);
+                        }
+                    }
+                }
+
+                // Root session truly expired: clear stale GS tokens while keeping adi.pb &
+                // cached 365-day cert intact so the UI cleanly transitions to sign-in.
+                if let Ok(mut state) = load_or_create_user_state(self.keychain.as_ref(), apple_id) {
+                    state.clear_stale_tokens_preserving_adi_and_cert();
+                    let _ = save_user_state(self.keychain.as_ref(), &state);
+                }
+                Err(ZeroStoreError::Portal {
+                    code: 1100,
+                    message: "Your Apple session has expired. Please sign in again or import a fresh .zsbundle from ZeroLoader."
+                        .to_string(),
+                })
+            }
+            other => other,
+        }
+    }
+
+    async fn post_portal_once(
+        &self,
+        apple_id: &str,
+        action: &str,
+        extra_params: plist::Dictionary,
+    ) -> Result<plist::Dictionary> {
         let mut state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
         let gs_token = state
             .gs_tokens
@@ -869,20 +929,23 @@ impl DeveloperPortalClient {
                 }
             }
         }
+        let matched_xcode = matched_xcode_version(
+            headers_map
+                .get("X-Mme-Client-Info")
+                .map(String::as_str)
+                .unwrap_or(""),
+        );
         if !self.anisette.has_user_header("X-Xcode-Version")
             && headers_map.get("X-Xcode-Version").map(String::as_str) == Some("16.2 (16C5032a)")
         {
-            headers_map.insert(
-                "X-Xcode-Version".to_string(),
-                "27.0 (27A5218g)".to_string(),
-            );
+            headers_map.insert("X-Xcode-Version".to_string(), matched_xcode.to_string());
         }
         headers_map
             .entry("X-Apple-App-Info".to_string())
             .or_insert_with(|| GS_APP_XCODE.to_string());
         headers_map
             .entry("X-Xcode-Version".to_string())
-            .or_insert_with(|| "27.0 (27A5218g)".to_string());
+            .or_insert_with(|| matched_xcode.to_string());
         headers_map
             .entry("X-Apple-I-TimeZone".to_string())
             .or_insert_with(|| "UTC".to_string());
@@ -946,6 +1009,14 @@ impl DeveloperPortalClient {
             .and_then(|v| v.as_signed_integer())
             .unwrap_or(0);
         if result_code != 0 {
+            if result_code == 1100 || result_code == -1100 {
+                // Signal `post_portal` to attempt silent `apptokens` renewal before clearing state.
+                return Err(ZeroStoreError::Portal {
+                    code: 1100,
+                    message: "Your Apple session has expired. Please sign in again or import a fresh .zsbundle from ZeroLoader."
+                        .to_string(),
+                });
+            }
             if result_code == 4550 || result_code == -4550 {
                 return Err(ZeroStoreError::Portal {
                     code: 4550,
@@ -1626,5 +1697,231 @@ mod tests {
         assert!(!reused);
         assert!(revoked.load(Ordering::SeqCst));
         assert!(cert.cert_pem.contains("BEGIN CERTIFICATE"));
+    }
+
+    #[tokio::test]
+    async fn portal_1100_clears_stale_tokens_while_preserving_adi_and_cert() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use crate::auth::anisette::{AnisetteNodeConfig, ClientConfig, EMBEDDED_CLIENT_CONFIG_JSON};
+        use crate::auth::keychain::CLIENT_CONFIG_CACHE_KEY;
+
+        let portal_server = MockServer::start().await;
+        let anisette_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "X-Apple-I-MD": "OTP",
+                "X-Apple-I-MD-M": "MID"
+            })))
+            .mount(&anisette_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path_regex(".*listTeams\\.action"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes({
+                let mut d = plist::Dictionary::new();
+                d.insert("resultCode".into(), plist::Value::Integer(1100.into()));
+                d.insert(
+                    "userString".into(),
+                    plist::Value::String("Your session has expired. Please log in.".into()),
+                );
+                let mut buf = Vec::new();
+                plist::Value::Dictionary(d).to_writer_xml(&mut buf).unwrap();
+                buf
+            }))
+            .mount(&portal_server)
+            .await;
+
+        let mut cfg: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON).unwrap();
+        cfg.endpoints.get_mut("developerPortal").unwrap().url =
+            format!("{}/services/QH65B2", portal_server.uri());
+        cfg.anisette_nodes = vec![AnisetteNodeConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            url: anisette_server.uri(),
+            platform: "macos".into(),
+            protocol: "v1".into(),
+            priority: 1,
+            health_path: "/".into(),
+            timeout_ms: 2000,
+            enabled: true,
+        }];
+
+        let keychain = Arc::new(MemoryKeychainStore::new());
+        keychain
+            .set_bytes(CLIENT_CONFIG_CACHE_KEY.to_string(), serde_json::to_vec(&cfg).unwrap())
+            .unwrap();
+        let mut state = UserAccountState::new_isolated("expired@example.com");
+        state.adsid = Some("ADSID".into());
+        state.gs_tokens.insert(GS_APP_XCODE.into(), "STALE_TOK".into());
+        state.adi_pb = Some(vec![7, 8, 9]);
+        state.cached_cert_pem = Some("CERT".into());
+        state.cached_key_pem = Some("KEY".into());
+        save_user_state(keychain.as_ref(), &state).unwrap();
+
+        let anisette = Arc::new(AnisetteClient::new(keychain.clone(), None).unwrap());
+        let portal = DeveloperPortalClient::new(anisette, keychain.clone()).unwrap();
+
+        let err = portal
+            .list_teams("expired@example.com")
+            .await
+            .expect_err("must surface 1100");
+        assert!(matches!(err, ZeroStoreError::Portal { code: 1100, .. }));
+
+        let after = load_or_create_user_state(keychain.as_ref(), "expired@example.com").unwrap();
+        assert!(after.adsid.is_none());
+        assert!(after.gs_tokens.is_empty());
+        assert_eq!(after.adi_pb, Some(vec![7, 8, 9]));
+        assert_eq!(after.cached_cert_pem.as_deref(), Some("CERT"));
+    }
+
+    #[tokio::test]
+    async fn portal_1100_silently_renews_xcode_apptoken_and_retries_without_password() {
+        use aes_gcm::{AeadInPlace, AesGcm, Nonce};
+        use aes::cipher::consts::U16;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        use crate::auth::anisette::{AnisetteNodeConfig, ClientConfig, EMBEDDED_CLIENT_CONFIG_JSON};
+        use crate::auth::keychain::CLIENT_CONFIG_CACHE_KEY;
+
+        let portal_server = MockServer::start().await;
+        let gsa_server = MockServer::start().await;
+        let anisette_server = MockServer::start().await;
+        let renewed = Arc::new(AtomicBool::new(false));
+        let renewed_flag = renewed.clone();
+
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "X-Apple-I-MD": "OTP",
+                "X-Apple-I-MD-M": "MID"
+            })))
+            .mount(&anisette_server)
+            .await;
+
+        let session_key = vec![0x44u8; 32];
+        let sk_for_mock = session_key.clone();
+        Mock::given(method("POST"))
+            .and(path("/grandslam/GsService2"))
+            .respond_with(move |_req: &Request| {
+                renewed_flag.store(true, Ordering::SeqCst);
+                let mut xcode_entry = plist::Dictionary::new();
+                xcode_entry.insert(
+                    "token".into(),
+                    plist::Value::String("FRESH_XCODE_TOK".into()),
+                );
+                let mut t_dict = plist::Dictionary::new();
+                t_dict.insert(GS_APP_XCODE.into(), plist::Value::Dictionary(xcode_entry));
+                let mut plain_dict = plist::Dictionary::new();
+                plain_dict.insert("status-code".into(), plist::Value::Integer(200.into()));
+                plain_dict.insert("t".into(), plist::Value::Dictionary(t_dict));
+                let mut plain_xml = Vec::new();
+                plist::Value::Dictionary(plain_dict)
+                    .to_writer_xml(&mut plain_xml)
+                    .unwrap();
+
+                let iv = [0x33u8; 16];
+                let cipher = <AesGcm<aes::Aes256, U16> as aes_gcm::KeyInit>::new(
+                    aes_gcm::Key::<AesGcm<aes::Aes256, U16>>::from_slice(&sk_for_mock),
+                );
+                let mut enc = plain_xml;
+                cipher
+                    .encrypt_in_place(Nonce::<U16>::from_slice(&iv), b"XYZ", &mut enc)
+                    .unwrap();
+                let mut et = Vec::new();
+                et.extend_from_slice(b"XYZ");
+                et.extend_from_slice(&iv);
+                et.extend_from_slice(&enc);
+
+                let mut resp_dict = plist::Dictionary::new();
+                resp_dict.insert("et".into(), plist::Value::Data(et));
+                let mut root = plist::Dictionary::new();
+                root.insert("Response".into(), plist::Value::Dictionary(resp_dict));
+                let mut out = Vec::new();
+                plist::Value::Dictionary(root).to_writer_xml(&mut out).unwrap();
+                ResponseTemplate::new(200).set_body_bytes(out)
+            })
+            .mount(&gsa_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path_regex(".*listTeams\\.action"))
+            .respond_with(move |req: &Request| {
+                let tok = req
+                    .headers
+                    .get("X-Apple-GS-Token")
+                    .and_then(|v| v.to_str().ok());
+                let mut d = plist::Dictionary::new();
+                if tok == Some("FRESH_XCODE_TOK") {
+                    let mut team = plist::Dictionary::new();
+                    team.insert("teamId".into(), plist::Value::String("TEAM_RENEW".into()));
+                    team.insert("name".into(), plist::Value::String("Personal Team".into()));
+                    team.insert("type".into(), plist::Value::String("Individual".into()));
+                    team.insert("status".into(), plist::Value::String("active".into()));
+                    d.insert("resultCode".into(), plist::Value::Integer(0.into()));
+                    d.insert(
+                        "teams".into(),
+                        plist::Value::Array(vec![plist::Value::Dictionary(team)]),
+                    );
+                } else {
+                    d.insert("resultCode".into(), plist::Value::Integer(1100.into()));
+                    d.insert(
+                        "userString".into(),
+                        plist::Value::String("Your session has expired. Please log in.".into()),
+                    );
+                }
+                let mut buf = Vec::new();
+                plist::Value::Dictionary(d).to_writer_xml(&mut buf).unwrap();
+                ResponseTemplate::new(200).set_body_bytes(buf)
+            })
+            .mount(&portal_server)
+            .await;
+
+        let mut cfg: ClientConfig = serde_json::from_str(EMBEDDED_CLIENT_CONFIG_JSON).unwrap();
+        cfg.endpoints.get_mut("developerPortal").unwrap().url =
+            format!("{}/services/QH65B2", portal_server.uri());
+        cfg.endpoints.get_mut("GsService2").unwrap().url =
+            format!("{}/grandslam/GsService2", gsa_server.uri());
+        cfg.anisette_nodes = vec![AnisetteNodeConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            url: anisette_server.uri(),
+            platform: "macos".into(),
+            protocol: "v1".into(),
+            priority: 1,
+            health_path: "/".into(),
+            timeout_ms: 2000,
+            enabled: true,
+        }];
+
+        let keychain = Arc::new(MemoryKeychainStore::new());
+        keychain
+            .set_bytes(CLIENT_CONFIG_CACHE_KEY.to_string(), serde_json::to_vec(&cfg).unwrap())
+            .unwrap();
+        let mut state = UserAccountState::new_isolated("renew@example.com");
+        state.adsid = Some("ADSID".into());
+        state.idms_token = Some("IDMS".into());
+        state.session_key = Some(session_key);
+        state.gs_cookie = Some(vec![1, 2, 3, 4]);
+        state.gs_tokens.insert(GS_APP_XCODE.into(), "OLD_EXPIRED_TOK".into());
+        save_user_state(keychain.as_ref(), &state).unwrap();
+
+        let anisette = Arc::new(AnisetteClient::new(keychain.clone(), None).unwrap());
+        let gs = Arc::new(GrandSlamClient::new(anisette.clone(), keychain.clone()).unwrap());
+        let portal = DeveloperPortalClient::new(anisette, keychain.clone())
+            .unwrap()
+            .with_grandslam(gs);
+
+        let teams = portal.list_teams("renew@example.com").await.unwrap();
+        assert!(renewed.load(Ordering::SeqCst));
+        assert_eq!(teams.len(), 1);
+        assert_eq!(teams[0].team_id, "TEAM_RENEW");
+
+        let after = load_or_create_user_state(keychain.as_ref(), "renew@example.com").unwrap();
+        assert_eq!(
+            after.gs_tokens.get(GS_APP_XCODE).map(String::as_str),
+            Some("FRESH_XCODE_TOK")
+        );
     }
 }

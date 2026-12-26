@@ -1,25 +1,26 @@
 {
-  "schemaVersion": 2,
-  "updatedAt": "2026-12-01T00:00:00Z",
+  "schemaVersion": 8,
+  "updatedAt": "2026-12-26T06:00:00Z",
   "ttlSeconds": 3600,
-  "defaultPlatform": "windows",
+  "defaultPlatform": "macos",
   "failoverStatusCodes": [502, 503, 504],
-  "failoverAppleErrorCodes": [-80045, -22410, -22411, -29004, -36607],
+  "failoverAppleErrorCodes": [-80045],
   "retryPolicy": {
-    "maxAttempts": 5,
-    "initialBackoffMs": 350,
-    "maxBackoffMs": 4000,
+    "maxAttempts": 3,
+    "initialBackoffMs": 1200,
+    "maxBackoffMs": 3000,
     "jitterRatio": 0.2
   },
   "endpoints": {
     "GsService2": {
       "url": "https://gsa.apple.com/grandslam/GsService2",
       "headers": {
-        "X-Apple-I-Client-Time": "{iso8601_utc}",
+        "User-Agent": "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0",
+        "X-Mme-Client-Info": "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
         "X-Apple-App-Info": "com.apple.gs.xcode.auth",
+        "X-Apple-Client-App-Name": "Xcode",
         "X-Xcode-Version": "27.0 (27A5218g)",
         "Accept": "text/x-xml-plist",
-        "Accept-Language": "en-us",
         "Content-Type": "text/x-xml-plist",
         "Connection": "close"
       }
@@ -28,22 +29,22 @@
       "url": "https://idmsa.apple.com/appleauth/auth/signin",
       "headers": {
         "User-Agent": "Xcode",
-        "X-Mme-Client-Info": "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+        "X-Mme-Client-Info": "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
         "X-Apple-App-Info": "com.apple.gs.xcode.auth",
-        "X-Xcode-Version": "16.2 (16C5032a)",
+        "X-Xcode-Version": "27.0 (27A5218g)",
         "Accept": "application/x-apple-plist",
-        "Accept-Language": "en-us",
         "Content-Type": "text/x-xml-plist"
       }
     },
     "developerPortal": {
       "url": "https://developerservices2.apple.com/services/QH65B2",
       "headers": {
-        "X-Apple-I-Client-Time": "{iso8601_utc}",
+        "User-Agent": "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0",
+        "X-Mme-Client-Info": "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
         "X-Apple-App-Info": "com.apple.gs.xcode.auth",
+        "X-Apple-Client-App-Name": "Xcode",
         "X-Xcode-Version": "27.0 (27A5218g)",
         "Accept": "text/x-xml-plist",
-        "Accept-Language": "en-us",
         "Content-Type": "text/x-xml-plist",
         "Connection": "close"
       }
@@ -51,25 +52,58 @@
   },
   "anisetteNodes": [
     {
-      "id": "win-primary-jkcoxson",
-      "name": "jkcoxson ADI Primary",
-      "url": "https://ani.jkcoxson.com",
-      "platform": "windows",
+      "id": "iloader-primary",
+      "name": "iLoader Official V3",
+      "url": "https://ani.iloader.app",
+      "platform": "macos",
       "protocol": "v3",
       "priority": 1,
       "healthPath": "/v3/client_info",
-      "timeoutMs": 5000,
+      "timeoutMs": 8000,
       "enabled": true
     },
     {
-      "id": "win-secondary-sidestore",
-      "name": "SideStore Windows Primary",
-      "url": "https://ani.sidestore.io",
-      "platform": "windows",
+      "id": "stikstore-v3",
+      "name": "StikStore Anisette V3 (ani3)",
+      "url": "https://ani3.stikstore.app",
+      "platform": "macos",
       "protocol": "v3",
       "priority": 2,
       "healthPath": "/v3/client_info",
-      "timeoutMs": 5000,
+      "timeoutMs": 8000,
+      "enabled": true
+    },
+    {
+      "id": "stikstore-primary",
+      "name": "StikStore Anisette V3",
+      "url": "https://ani.stikstore.app",
+      "platform": "macos",
+      "protocol": "v3",
+      "priority": 3,
+      "healthPath": "/v3/client_info",
+      "timeoutMs": 8000,
+      "enabled": true
+    },
+    {
+      "id": "win-primary-jkcoxson",
+      "name": "jkcoxson Anisette V3",
+      "url": "https://ani.jkcoxson.com",
+      "platform": "macos",
+      "protocol": "v3",
+      "priority": 4,
+      "healthPath": "/v3/client_info",
+      "timeoutMs": 8000,
+      "enabled": true
+    },
+    {
+      "id": "mac-fallback-jkcoxson",
+      "name": "jkcoxson Fallback V3",
+      "url": "https://mac-ani.jkcoxson.com",
+      "platform": "macos",
+      "protocol": "v3",
+      "priority": 5,
+      "healthPath": "/v3/client_info",
+      "timeoutMs": 8000,
       "enabled": true
     },
     {
@@ -78,42 +112,31 @@
       "url": "https://ani.uwucloud.fun",
       "platform": "macos",
       "protocol": "v3",
-      "priority": 5,
-      "healthPath": "/v3/client_info",
-      "timeoutMs": 5000,
-      "enabled": true
-    },
-    {
-      "id": "community-koremi",
-      "name": "koremi Anisette V3",
-      "url": "https://ani.sjwon0368.dpdns.org",
-      "platform": "macos",
-      "protocol": "v3",
       "priority": 6,
       "healthPath": "/v3/client_info",
-      "timeoutMs": 5000,
+      "timeoutMs": 8000,
       "enabled": true
     },
     {
-      "id": "mac-fallback-jkcoxson",
-      "name": "jkcoxson Fallback",
-      "url": "https://mac-ani.jkcoxson.com",
+      "id": "win-secondary-sidestore",
+      "name": "SideStore Anisette V3",
+      "url": "https://ani.sidestore.io",
       "platform": "macos",
       "protocol": "v3",
-      "priority": 2,
+      "priority": 7,
       "healthPath": "/v3/client_info",
-      "timeoutMs": 5000,
+      "timeoutMs": 8000,
       "enabled": true
     },
     {
-      "id": "community-idh",
-      "name": "iDH Anisette V3",
-      "url": "https://ani.idevicehacked.com",
+      "id": "sidestore-new",
+      "name": "SideStore New V3",
+      "url": "https://new.ani.sidestore.io",
       "platform": "macos",
       "protocol": "v3",
-      "priority": 3,
+      "priority": 8,
       "healthPath": "/v3/client_info",
-      "timeoutMs": 5000,
+      "timeoutMs": 8000,
       "enabled": true
     },
     {
@@ -122,10 +145,32 @@
       "url": "https://anisette.wedotstud.io",
       "platform": "macos",
       "protocol": "v3",
-      "priority": 4,
+      "priority": 9,
+      "healthPath": "/v3/client_info",
+      "timeoutMs": 8000,
+      "enabled": true
+    },
+    {
+      "id": "community-idh",
+      "name": "iDH Anisette V3",
+      "url": "https://ani.idevicehacked.com",
+      "platform": "macos",
+      "protocol": "v3",
+      "priority": 10,
+      "healthPath": "/v3/client_info",
+      "timeoutMs": 8000,
+      "enabled": true
+    },
+    {
+      "id": "community-koremi",
+      "name": "koremi Anisette V3",
+      "url": "https://ani.sjwon0368.dpdns.org",
+      "platform": "macos",
+      "protocol": "v3",
+      "priority": 11,
       "healthPath": "/v3/client_info",
       "timeoutMs": 5000,
-      "enabled": true
+      "enabled": false
     }
   ]
 }

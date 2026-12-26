@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import NetworkExtension
 import UIKit
@@ -36,6 +37,15 @@ final class ZeroStoreService: ObservableObject {
     @Published var activeAppleID: String?
     @Published var savedAccounts: [SavedAccountInfo] = []
     @Published var isAuthenticated = false
+    /// When true (default while signed in), Re-Authenticate & Repair Login stay locked
+    /// so users never accidentally clear a working session or trigger Apple login lockouts.
+    @Published var sessionLocked: Bool {
+        didSet {
+            UserDefaults.standard.set(sessionLocked, forKey: "zerostore.session_locked")
+        }
+    }
+    @Published var cachedRefreshBundleIDs: Set<String> = []
+    @Published var antiLockUntil: Date?
     @Published var requiresTwoFactor = false
     @Published var twoFactorMethod = "trustedDeviceSecondaryAuth"
     @Published var trustedPhoneNumbers: [TrustedPhoneNumber] = []
@@ -113,6 +123,11 @@ final class ZeroStoreService: ObservableObject {
             ?? Self.defaultRemoteConfigURL
         self.loopbackIP = UserDefaults.standard.string(forKey: "zerostore.loopback_ip")
             ?? LoopbackMode.defaultHost
+        if UserDefaults.standard.object(forKey: "zerostore.session_locked") != nil {
+            self.sessionLocked = UserDefaults.standard.bool(forKey: "zerostore.session_locked")
+        } else {
+            self.sessionLocked = true
+        }
         self.loopbackMode = {
             let stored = UserDefaults.standard.string(forKey: "zerostore.loopback_mode")
                 .flatMap(LoopbackMode.init(rawValue:))
@@ -166,6 +181,7 @@ final class ZeroStoreService: ObservableObject {
             scanDocumentsForPairingFiles()
         }
         _ = try? await engine.refreshRemoteConfig()
+        refreshCachedArchiveList()
         anisetteNodes = await engine.checkAnisetteNodesHealth()
         if loopbackMode == .external && hasAnyPairingRecord {
             // Avoid a bare TCP connect+close right before probePairing;
@@ -293,17 +309,18 @@ final class ZeroStoreService: ObservableObject {
             errorMessage = "ZeroStore engine failed to initialize. Reinstall the app."
             return
         }
+        let cleanedAppleID = appleID.trimmingCharacters(in: .whitespacesAndNewlines)
         isBusy = true
         errorMessage = nil
-        statusMessage = "Connecting via Windows ADI cluster..."
+        statusMessage = "Connecting via Anisette cluster..."
         defer { isBusy = false }
 
         do {
-            let result = try await engine.signIn(appleId: appleID, password: password)
+            let result = try await engine.signIn(appleId: cleanedAppleID, password: password)
             if savePassword {
-                try? engine.saveAccountPassword(appleId: appleID, password: password)
+                try? engine.saveAccountPassword(appleId: cleanedAppleID, password: password)
             } else {
-                try? engine.clearAccountPassword(appleId: appleID)
+                try? engine.clearAccountPassword(appleId: cleanedAppleID)
             }
             activeAppleID = result.appleId
             activeAnisetteNode = result.activeAnisetteNode
@@ -313,6 +330,7 @@ final class ZeroStoreService: ObservableObject {
             switch result.status {
             case .authenticated:
                 isAuthenticated = true
+                sessionLocked = true
                 requiresTwoFactor = false
                 trustedPhoneNumbers = []
                 statusMessage = "Signed in via \(result.activeAnisetteNode)"
@@ -328,8 +346,30 @@ final class ZeroStoreService: ObservableObject {
                 statusMessage = "Enter 6-digit Apple 2FA verification code"
             }
         } catch {
-            errorMessage = error.localizedDescription
+            statusMessage = nil
+            let msg = error.localizedDescription
+            updateAntiLockFromErrorMessage(msg)
+            errorMessage = msg
         }
+    }
+
+    private func updateAntiLockFromErrorMessage(_ message: String) {
+        // Parse "(<N>s)" emitted by the Rust Anti-Lock Shield so the Sign In button stays disabled.
+        guard let regex = try? NSRegularExpression(pattern: "\\((\\d+)s\\)"),
+              let match = regex.firstMatch(
+                  in: message,
+                  range: NSRange(message.startIndex..., in: message)
+              ),
+              let range = Range(match.range(at: 1), in: message),
+              let secs = TimeInterval(message[range]),
+              secs > 0
+        else { return }
+        antiLockUntil = Date().addingTimeInterval(secs)
+    }
+
+    var antiLockRemainingSeconds: Int {
+        guard let until = antiLockUntil else { return 0 }
+        return max(0, Int(ceil(until.timeIntervalSinceNow)))
     }
 
     func refreshSavedAccounts() {
@@ -347,6 +387,7 @@ final class ZeroStoreService: ObservableObject {
             let info = try engine.switchAccount(appleId: appleID)
             activeAppleID = info.appleId
             isAuthenticated = info.hasValidSession
+            sessionLocked = info.hasValidSession
             selectedTeamID = info.selectedTeamId
             developerTeams = []
             refreshCertSerial()
@@ -372,9 +413,11 @@ final class ZeroStoreService: ObservableObject {
             if let active = try? engine.getActiveAppleId() {
                 activeAppleID = active
                 isAuthenticated = (try? engine.hasValidCachedSession(appleId: active)) ?? false
+                sessionLocked = isAuthenticated
             } else {
                 activeAppleID = nil
                 isAuthenticated = false
+                sessionLocked = false
                 developerTeams = []
                 selectedTeamID = nil
             }
@@ -402,6 +445,7 @@ final class ZeroStoreService: ObservableObject {
             )
             activeAppleID = result.appleId
             isAuthenticated = result.status == .authenticated
+            if isAuthenticated { sessionLocked = true }
             requiresTwoFactor = false
             trustedPhoneNumbers = []
             refreshSavedAccounts()
@@ -425,6 +469,18 @@ final class ZeroStoreService: ObservableObject {
         }
     }
 
+    private func handlePortalAuthErrorIfNeeded(_ error: Error) {
+        if case let ZeroStoreError.Portal(code, _) = error,
+           code == 1100 || code == -1100 || code == -401
+        {
+            isAuthenticated = false
+            sessionLocked = false
+            developerTeams = []
+            refreshSavedAccounts()
+            statusMessage = nil
+        }
+    }
+
     func refreshDeveloperTeams() async {
         guard let engine, let appleID = activeAppleID else { return }
         do {
@@ -438,6 +494,7 @@ final class ZeroStoreService: ObservableObject {
                 selectedTeamID = teams.first?.teamId
             }
         } catch {
+            handlePortalAuthErrorIfNeeded(error)
             errorMessage = error.localizedDescription
         }
     }
@@ -475,6 +532,7 @@ final class ZeroStoreService: ObservableObject {
         do {
             let adiPreserved = try engine.repairSession(appleId: appleID)
             isAuthenticated = false
+            sessionLocked = false
             requiresTwoFactor = false
             anisetteNodes = engine.getAnisetteNodeStatuses()
             statusMessage = adiPreserved
@@ -582,32 +640,15 @@ final class ZeroStoreService: ObservableObject {
         ) else { return }
 
         for url in entries where url.pathExtension.lowercased() == "zsbundle" {
-            if let data = try? Data(contentsOf: url),
-               let summary = try? engine.importSessionBundle(bundleBytes: data) {
-                activeAppleID = summary.appleId
-                isAuthenticated = summary.hasSessionTokens
-                selectedTeamID = summary.selectedTeamId
-                if let mdp = summary.mobiledevicepairingBytes {
-                    try? keychain.setBytes(key: "zerostore.pairing_file", value: mdp)
-                    try? keychain.setBytes(key: "zerostore.pairing_file.mobile", value: mdp)
-                    UserDefaults.standard.set("zerostore.mobiledevicepairing", forKey: "zerostore.pairing_filename")
-                    pairingBytes = mdp
-                    lockdownPairingBytes = mdp
-                    pairingSummary = try? engine.inspectPairingFile(pairingBytes: mdp)
-                    pairingFileName = "zerostore.mobiledevicepairing"
+            if let data = try? Data(contentsOf: url) {
+                let digest = sha256Hex(data)
+                if importedBundleHashes.contains(digest) {
+                    continue
                 }
-                if let rp = summary.rppairingBytes {
-                    try? keychain.setBytes(key: "zerostore.pairing_file.remote", value: rp)
-                    remotePairingBytes = rp
-                    if lockdownPairingBytes == nil {
-                        try? keychain.setBytes(key: "zerostore.pairing_file", value: rp)
-                        UserDefaults.standard.set("zerostore.rppairing", forKey: "zerostore.pairing_filename")
-                        pairingBytes = rp
-                        pairingSummary = try? engine.inspectPairingFile(pairingBytes: rp)
-                        pairingFileName = "zerostore.rppairing"
-                    }
+                if let summary = try? engine.importSessionBundle(bundleBytes: data) {
+                    markBundleHashImported(digest)
+                    applyImportedSessionSummary(summary)
                 }
-                statusMessage = "Imported ZeroLoader session bundle for \(summary.appleId)"
             }
         }
 
@@ -1110,6 +1151,7 @@ final class ZeroStoreService: ObservableObject {
             signerStatusMessage = statusMessage
             await refreshInstalledAppsList()
         } catch {
+            handlePortalAuthErrorIfNeeded(error)
             errorMessage = error.localizedDescription
             signerErrorMessage = error.localizedDescription
         }
@@ -1153,10 +1195,12 @@ final class ZeroStoreService: ObservableObject {
         }
 
         let signedDir = refreshCacheDirectory()
+        ensureSelfArchiveIfPossible(in: signedDir)
         let archives = ((try? FileManager.default.contentsOfDirectory(
             at: signedDir,
             includingPropertiesForKeys: nil
         )) ?? []).filter { $0.pathExtension.lowercased() == "ipa" }
+        refreshCachedArchiveList()
 
         guard !archives.isEmpty else {
             errorMessage = nil
@@ -1237,6 +1281,14 @@ final class ZeroStoreService: ObservableObject {
                 try? FileManager.default.moveItem(at: outURL, to: ipa)
                 refreshedCount += 1
             } catch {
+                handlePortalAuthErrorIfNeeded(error)
+                if case let ZeroStoreError.Portal(code, _) = error,
+                   code == 1100 || code == -1100 || code == -401
+                {
+                    lastFailure = error.localizedDescription
+                    errorMessage = lastFailure
+                    break
+                }
                 lastFailure = "Refresh failed for \(ipa.deletingPathExtension().lastPathComponent): \(error.localizedDescription)"
                 errorMessage = lastFailure
             }
@@ -1245,11 +1297,123 @@ final class ZeroStoreService: ObservableObject {
             ? "Refreshed \(refreshedCount) app\(refreshedCount == 1 ? "" : "s")"
             : ""
         if refreshedCount > 0 {
-            statusMessage = "Refreshed \(refreshedCount) app\(refreshedCount == 1 ? "" : "s")"
+            let uncachedExternal = installedApps.filter { app in
+                (app.profileUuid != nil || app.daysRemaining != nil)
+                    && app.bundleId != selfBundleID
+                    && !cachedRefreshBundleIDs.contains(app.bundleId)
+            }
+            if uncachedExternal.isEmpty {
+                statusMessage = "Refreshed \(refreshedCount) app\(refreshedCount == 1 ? "" : "s")"
+            } else {
+                let names = uncachedExternal.map(\.name).joined(separator: ", ")
+                statusMessage = "Refreshed \(refreshedCount) app\(refreshedCount == 1 ? "" : "s"). Not cached here: \(names) — import its .ipa in Signer once to auto-refresh."
+            }
         }
+        refreshCachedArchiveList()
         await refreshInstalledAppsList()
         if let lastFailure { errorMessage = lastFailure }
         return refreshedCount
+    }
+
+    // MARK: - Session Bundle Import & Self-Refresh Cache Helpers
+
+    private var importedBundleHashes: Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: "zerostore.imported_zsbundle_hashes") ?? [])
+    }
+
+    private func markBundleHashImported(_ digest: String) {
+        var hashes = importedBundleHashes
+        hashes.insert(digest)
+        UserDefaults.standard.set(Array(hashes), forKey: "zerostore.imported_zsbundle_hashes")
+    }
+
+    private func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func applyImportedSessionSummary(_ summary: ImportedSessionSummary) {
+        activeAppleID = summary.appleId
+        isAuthenticated = summary.hasSessionTokens
+        if summary.hasSessionTokens {
+            sessionLocked = true
+        }
+        selectedTeamID = summary.selectedTeamId
+        if let mdp = summary.mobiledevicepairingBytes {
+            try? keychain.setBytes(key: "zerostore.pairing_file", value: mdp)
+            try? keychain.setBytes(key: "zerostore.pairing_file.mobile", value: mdp)
+            UserDefaults.standard.set("zerostore.mobiledevicepairing", forKey: "zerostore.pairing_filename")
+            pairingBytes = mdp
+            lockdownPairingBytes = mdp
+            pairingSummary = try? engine?.inspectPairingFile(pairingBytes: mdp)
+            pairingFileName = "zerostore.mobiledevicepairing"
+        }
+        if let rp = summary.rppairingBytes {
+            try? keychain.setBytes(key: "zerostore.pairing_file.remote", value: rp)
+            remotePairingBytes = rp
+            if lockdownPairingBytes == nil {
+                try? keychain.setBytes(key: "zerostore.pairing_file", value: rp)
+                UserDefaults.standard.set("zerostore.rppairing", forKey: "zerostore.pairing_filename")
+                pairingBytes = rp
+                pairingSummary = try? engine?.inspectPairingFile(pairingBytes: rp)
+                pairingFileName = "zerostore.rppairing"
+            }
+        }
+        refreshSavedAccounts()
+        refreshCertSerial()
+        statusMessage = "Imported ZeroLoader session bundle for \(summary.appleId)"
+        errorMessage = nil
+    }
+
+    /// Imports a `.zsbundle` exported from ZeroLoader PC so users can move a live
+    /// login + `adi.pb` + `.p12` cert onto the phone without typing a password on-device.
+    @discardableResult
+    func importSessionBundleFile(from url: URL) -> Bool {
+        guard let engine else {
+            errorMessage = "ZeroStore engine failed to initialize. Reinstall the app."
+            return false
+        }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try Data(contentsOf: url)
+            let summary = try engine.importSessionBundle(bundleBytes: data)
+            markBundleHashImported(sha256Hex(data))
+            applyImportedSessionSummary(summary)
+            return true
+        } catch {
+            errorMessage = "Could not import session bundle: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func canAutoRefresh(bundleID: String) -> Bool {
+        bundleID == selfBundleID || cachedRefreshBundleIDs.contains(bundleID)
+    }
+
+    func refreshCachedArchiveList() {
+        let dir = refreshCacheDirectory()
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil
+        )) ?? []
+        cachedRefreshBundleIDs = Set(
+            files
+                .filter { $0.pathExtension.lowercased() == "ipa" }
+                .map { $0.deletingPathExtension().lastPathComponent }
+        )
+    }
+
+    /// Packs the running `ZeroStore.app` bundle into `Documents/SignedApps/<selfBundleID>.ipa`
+    /// when missing, so USB-bootstrapped installs can refresh ZeroStore in-place without
+    /// requiring a separate copy in `SignedApps/`.
+    private func ensureSelfArchiveIfPossible(in dir: URL) {
+        let selfArchive = dir.appendingPathComponent("\(selfBundleID).ipa")
+        guard !FileManager.default.fileExists(atPath: selfArchive.path) else { return }
+        do {
+            try IPAStaging.packInstalledAppBundle(appURL: Bundle.main.bundleURL, to: selfArchive)
+        } catch {
+            // Non-fatal; other cached apps can still refresh.
+        }
     }
 
     private func stageFileInSandbox(_ source: URL) throws -> URL {
@@ -1276,6 +1440,7 @@ final class ZeroStoreService: ObservableObject {
         let dest = refreshCacheDirectory().appendingPathComponent("\(bundleID).ipa")
         try? FileManager.default.removeItem(at: dest)
         try? FileManager.default.copyItem(at: signedIPA, to: dest)
+        refreshCachedArchiveList()
     }
 }
 

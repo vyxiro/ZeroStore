@@ -266,7 +266,10 @@
         <input id="auth-email" class="field-input" type="email" placeholder="user@icloud.com" />
 
         <label class="field-label">Password</label>
-        <input id="auth-password" class="field-input" type="password" placeholder="&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;" />
+        <div style="position:relative;display:flex;align-items:center;">
+          <input id="auth-password" class="field-input" type="password" placeholder="&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;" style="padding-right:64px;" />
+          <button id="btn-toggle-auth-password" type="button" class="btn-ghost-sm" style="position:absolute;right:8px;" aria-label="Show password">Show</button>
+        </div>
 
         <label class="toggle-card">
           <input id="toggle-save-creds" type="checkbox" checked />
@@ -278,10 +281,15 @@
         </label>
 
         <div id="auth-error" class="inline-alert hidden"></div>
+        <div class="muted" style="font-size:11px;margin-top:8px;">
+          Auto-rotates up to 4 fresh Anisette identities on <code>-29004</code> (no lockout cooldown). Tip: use a dedicated secondary Apple ID for sideloading.
+        </div>
 
         <div class="modal-actions">
           <button id="btn-auth-signin" class="btn-gradient">Sign In</button>
-          <button id="btn-auth-repair" class="btn-glass">Reset Login</button>
+          <button id="btn-auth-unlock" class="btn-glass hidden">Unlock Re-Login</button>
+          <button id="btn-reset-anisette" class="btn-glass" type="button">Reset Anisette</button>
+          <button id="btn-auth-repair" class="btn-glass" type="button">Reset Login</button>
         </div>
       </div>
     </div>

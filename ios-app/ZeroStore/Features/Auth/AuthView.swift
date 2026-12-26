@@ -29,16 +29,25 @@ struct AuthView: View {
     @EnvironmentObject private var service: ZeroStoreService
     @State private var appleID = ""
     @State private var password = ""
+    @State private var showPassword = false
     @State private var savePassword = true
     @State private var twoFactorCode = ""
     @State private var useSMS = false
     @State private var p12Password = ""
     @State private var p12ShareItem: P12ShareItem?
-    @State private var showP12Importer = false
+    private enum AuthPickerMode: Equatable { case p12, bundle }
+    @State private var showFileImporter = false
+    @State private var lastPickerMode: AuthPickerMode = .p12
 
     private let p12Types: [UTType] = [
         UTType(filenameExtension: "p12") ?? .data,
         UTType(filenameExtension: "pfx") ?? .data,
+        .data
+    ]
+
+    private let bundleTypes: [UTType] = [
+        UTType(filenameExtension: "zsbundle") ?? .json,
+        .json,
         .data
     ]
 
@@ -86,48 +95,12 @@ struct AuthView: View {
                 }
 
                 Section("Apple Account") {
-                    TextField("Apple ID Email", text: $appleID)
-                        .textContentType(.username)
-                        .keyboardType(.emailAddress)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    SecureField("Password", text: $password)
-                        .textContentType(.password)
-
-                    Toggle("Save password in iOS Keychain", isOn: $savePassword)
-                        .font(.footnote)
-
-                    HStack {
-                        Button {
-                            Task {
-                                await service.signIn(
-                                    appleID: appleID,
-                                    password: password,
-                                    savePassword: savePassword
-                                )
-                            }
-                        } label: {
-                            if service.isBusy {
-                                ProgressView()
-                            } else {
-                                Text(service.isAuthenticated ? "Re-Authenticate" : "Sign In")
-                            }
-                        }
-                        .buttonStyle(PrimaryMonoButtonStyle(compact: true))
-                        .disabled(appleID.isEmpty || password.isEmpty || service.isBusy)
-
-                        Spacer()
-
-                        Button("Repair Login", role: .destructive) {
-                            service.repairLoginSession()
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(service.activeAppleID == nil)
-                    }
-
-                    if service.isAuthenticated, let active = service.activeAppleID {
+                    if service.isAuthenticated, let active = service.activeAppleID, service.sessionLocked {
                         Label("Signed in as \(active)", systemImage: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+
+                        Label("Session Locked — no phone login needed while active.", systemImage: "lock.fill")
+                            .font(.caption)
                             .foregroundStyle(.green)
 
                         if !service.developerTeams.isEmpty {
@@ -143,7 +116,116 @@ struct AuthView: View {
                                 }
                             }
                         }
+
+                        Button {
+                            service.sessionLocked = false
+                        } label: {
+                            Label("Unlock Re-Authenticate / Repair", systemImage: "lock.open")
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .buttonStyle(.bordered)
+                    } else {
+                        TextField("Apple ID Email", text: $appleID)
+                            .textContentType(.username)
+                            .keyboardType(.emailAddress)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        HStack {
+                            if showPassword {
+                                TextField("Password", text: $password)
+                                    .textContentType(.password)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            } else {
+                                SecureField("Password", text: $password)
+                                    .textContentType(.password)
+                            }
+                            Button {
+                                showPassword.toggle()
+                            } label: {
+                                Image(systemName: showPassword ? "eye.slash.fill" : "eye.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(showPassword ? "Hide password" : "Show password")
+                        }
+
+                        Toggle("Save password in iOS Keychain", isOn: $savePassword)
+                            .font(.footnote)
+
+                        HStack {
+                            Button {
+                                Task {
+                                    await service.signIn(
+                                        appleID: appleID.trimmingCharacters(in: .whitespacesAndNewlines),
+                                        password: password,
+                                        savePassword: savePassword
+                                    )
+                                }
+                            } label: {
+                                if service.isBusy {
+                                    ProgressView()
+                                } else {
+                                    Text(service.isAuthenticated ? "Re-Authenticate" : "Sign In")
+                                }
+                            }
+                            .buttonStyle(PrimaryMonoButtonStyle(compact: true))
+                            .disabled(appleID.isEmpty || password.isEmpty || service.isBusy || service.antiLockRemainingSeconds > 0)
+
+                            Spacer()
+
+                            Button("Repair Login", role: .destructive) {
+                                service.repairLoginSession()
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(service.activeAppleID == nil)
+                        }
+
+                        if service.isAuthenticated, let active = service.activeAppleID {
+                            Label("Signed in as \(active)", systemImage: "checkmark.seal.fill")
+                                .foregroundStyle(.green)
+
+                            Button {
+                                service.sessionLocked = true
+                            } label: {
+                                Label("Lock Session", systemImage: "lock.fill")
+                            }
+                            .font(.caption.weight(.semibold))
+
+                            if !service.developerTeams.isEmpty {
+                                Picker("Developer Team", selection: Binding(
+                                    get: { service.selectedTeamID ?? service.developerTeams.first?.teamId ?? "" },
+                                    set: { newTeam in
+                                        Task { await service.selectDeveloperTeam(teamID: newTeam) }
+                                    }
+                                )) {
+                                    ForEach(service.developerTeams, id: \.teamId) { team in
+                                        Text("\(team.name) (\(team.isFreePersonal ? "Personal Free" : team.teamType))")
+                                            .tag(team.teamId)
+                                    }
+                                }
+                            }
+                        }
                     }
+
+                    Button {
+                        lastPickerMode = .bundle
+                        showFileImporter = true
+                    } label: {
+                        Label("Import ZeroLoader Session (.zsbundle)", systemImage: "square.and.arrow.down.on.square")
+                    }
+                    .font(.footnote.weight(.semibold))
+
+                    if let until = service.antiLockUntil, until > Date() {
+                        Label("Anti-Lock Shield active — wait until \(until.formatted(date: .omitted, time: .standard)) before signing in again.", systemImage: "shield.lefthalf.filled")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    Text("Anti-Lock tip: use a dedicated secondary Apple ID for sideloading and keep Session Locked ON once signed in.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section("Signing Certificate (.p12)") {
@@ -170,7 +252,8 @@ struct AuthView: View {
                         .disabled(p12Password.isEmpty || service.cachedCertSerial == nil)
 
                         Button {
-                            showP12Importer = true
+                            lastPickerMode = .p12
+                            showFileImporter = true
                         } label: {
                             Label("Import .p12", systemImage: "square.and.arrow.down")
                         }
@@ -194,7 +277,7 @@ struct AuthView: View {
                     }
                 }
 
-                Section("Anisette V3 Cluster (Windows ADI Priority)") {
+                Section("Anisette V3 Cluster (Sticky ADI)") {
                     ForEach(service.anisetteNodes, id: \.id) { node in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
@@ -237,6 +320,11 @@ struct AuthView: View {
                 if let err = service.errorMessage {
                     Section("Error") {
                         Text(err).foregroundStyle(.red)
+                        if err.contains("-20970") || err.localizedCaseInsensitiveContains("locked") {
+                            Text("Tip: Do not tap Sign In repeatedly. Confirm your primary Apple ID email and check account.apple.com first.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                     }
                 }
             }
@@ -260,16 +348,24 @@ struct AuthView: View {
                 }
             }
             .fileImporter(
-                isPresented: $showP12Importer,
-                allowedContentTypes: p12Types,
+                isPresented: $showFileImporter,
+                allowedContentTypes: lastPickerMode == .bundle ? bundleTypes : p12Types,
                 allowsMultipleSelection: false
             ) { result in
+                let mode = lastPickerMode
                 if case .success(let urls) = result, let url = urls.first {
-                    Task {
-                        _ = await service.importSigningCertificate(
-                            from: url,
-                            password: p12Password
-                        )
+                    switch mode {
+                    case .p12:
+                        Task {
+                            _ = await service.importSigningCertificate(
+                                from: url,
+                                password: p12Password
+                            )
+                        }
+                    case .bundle:
+                        if service.importSessionBundleFile(from: url) {
+                            Task { await service.refreshDeveloperTeams() }
+                        }
                     }
                 }
             }

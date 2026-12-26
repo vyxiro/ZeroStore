@@ -127,6 +127,9 @@ interface ProgressEvent {
 
 let activeAppleId: string | null = null;
 let hasValidSession = false;
+let desktopSessionLocked = true;
+let antiLockTimer: number | null = null;
+let antiLockUntilMs = 0;
 let selectedTeamId: string | null = null;
 let selectedUdid: string | null = null;
 let currentIpaPath: string | null = null;
@@ -143,10 +146,79 @@ function notify(message: string, isError = false) {
   setFooter(message, isError ? 0 : undefined);
 }
 
+function handleSessionExpiredIfNeeded(message: string) {
+  const lower = message.toLowerCase();
+  if (lower.includes("(1100)") || lower.includes("session has expired")) {
+    hasValidSession = false;
+    syncAuthDisplay(activeAppleId, false);
+    void loadSavedAccounts();
+  }
+}
+
 function setFooter(text: string, percent?: number) {
   el("footer-status").textContent = text;
   if (typeof percent === "number") {
     el("global-progress-fill").style.width = `${Math.max(0, Math.min(100, percent))}%`;
+  }
+}
+
+function syncAuthModalLock() {
+  const locked = hasValidSession && desktopSessionLocked;
+  const emailInput = el<HTMLInputElement>("auth-email");
+  const pwInput = el<HTMLInputElement>("auth-password");
+  const togglePwBtn = el<HTMLButtonElement>("btn-toggle-auth-password");
+  const signInBtn = el<HTMLButtonElement>("btn-auth-signin");
+  const unlockBtn = el<HTMLButtonElement>("btn-auth-unlock");
+  const repairBtn = el<HTMLButtonElement>("btn-auth-repair");
+
+  emailInput.disabled = locked;
+  pwInput.disabled = locked;
+  togglePwBtn.disabled = locked;
+  if (locked) {
+    pwInput.type = "password";
+    togglePwBtn.textContent = "Show";
+  }
+  repairBtn.disabled = locked;
+  unlockBtn.classList.toggle("hidden", !locked);
+  signInBtn.classList.toggle("hidden", locked);
+
+  if (locked) {
+    setInlineAlert("auth-error", "Session Locked — no re-login needed while active. Click 'Unlock Re-Login' only if you want to switch or re-authenticate.", true);
+  }
+  updateAntiLockButtonState();
+}
+
+function updateAntiLockButtonState() {
+  const signInBtn = el<HTMLButtonElement>("btn-auth-signin");
+  const remaining = Math.max(0, Math.ceil((antiLockUntilMs - Date.now()) / 1000));
+  if (remaining > 0) {
+    const mins = Math.floor(remaining / 60);
+    const secs = String(remaining % 60).padStart(2, "0");
+    signInBtn.disabled = true;
+    signInBtn.textContent = `Anti-Lock Wait (${mins}:${secs})`;
+    if (antiLockTimer === null) {
+      antiLockTimer = window.setInterval(updateAntiLockButtonState, 1000);
+    }
+  } else {
+    if (antiLockTimer !== null) {
+      window.clearInterval(antiLockTimer);
+      antiLockTimer = null;
+    }
+    signInBtn.disabled = false;
+    if (signInBtn.textContent?.startsWith("Anti-Lock Wait")) {
+      signInBtn.textContent = "Sign In";
+    }
+  }
+}
+
+function applyAntiLockFromMessage(msg: string) {
+  const match = msg.match(/\((\d+)s\)/);
+  if (match) {
+    const secs = Number(match[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      antiLockUntilMs = Date.now() + secs * 1000;
+      updateAntiLockButtonState();
+    }
   }
 }
 
@@ -157,6 +229,9 @@ function openModal(id: string) {
     box.className = "inline-alert hidden";
   });
   modal.classList.remove("hidden");
+  if (id === "modal-auth") {
+    syncAuthModalLock();
+  }
 }
 
 function closeModal(id: string) {
@@ -242,7 +317,9 @@ async function refreshDevices() {
           ? "Developer Mode OFF"
           : "Developer Mode: Check iPhone";
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    handleSessionExpiredIfNeeded(msg);
+    notify(msg, true);
   }
 }
 
@@ -376,8 +453,8 @@ async function refreshAuthAndCluster() {
     const clusterPill = el("adi-cluster-pill");
     clusterPill.textContent =
       healthyCount > 0
-        ? `Windows ADI Cluster: ${healthyCount}/${nodes.length} Healthy`
-        : "Windows ADI Cluster: Offline";
+        ? `Anisette Cluster: ${healthyCount}/${nodes.length} Healthy`
+        : "Anisette Cluster: Offline";
     clusterPill.className = `mini-pill ${healthyCount > 0 ? "pill-ok" : "pill-warn"}`;
 
     const list = el("anisette-health-list");
@@ -389,7 +466,9 @@ async function refreshAuthAndCluster() {
       list.appendChild(row);
     }
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    handleSessionExpiredIfNeeded(msg);
+    notify(msg, true);
   }
 }
 
@@ -411,7 +490,9 @@ async function loadTeams() {
     if (selectedTeamId) sel.value = selectedTeamId;
     el("team-picker-wrap").classList.toggle("hidden", teams.length === 0);
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    handleSessionExpiredIfNeeded(msg);
+    notify(msg, true);
   }
 }
 
@@ -423,7 +504,9 @@ el<HTMLSelectElement>("team-select").addEventListener("change", async (e) => {
     selectedTeamId = newId;
     notify(`Team switched to ${newId}`);
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    handleSessionExpiredIfNeeded(msg);
+    notify(msg, true);
   }
 });
 
@@ -453,6 +536,15 @@ el<HTMLInputElement>("auth-password").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter") {
     el<HTMLButtonElement>("btn-auth-signin").click();
   }
+});
+
+el("btn-toggle-auth-password").addEventListener("click", () => {
+  const pwInput = el<HTMLInputElement>("auth-password");
+  const btn = el<HTMLButtonElement>("btn-toggle-auth-password");
+  const showing = pwInput.type === "text";
+  pwInput.type = showing ? "password" : "text";
+  btn.textContent = showing ? "Show" : "Hide";
+  btn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
 });
 
 function setSmsMode(sms: boolean, expandPanel = sms) {
@@ -535,6 +627,7 @@ el("btn-auth-signin").addEventListener("click", async () => {
       setFooter("Enter 6-digit Apple 2FA verification code", 50);
     } else {
       hasValidSession = res.available_apps.includes("com.apple.gs.xcode.auth");
+      if (hasValidSession) desktopSessionLocked = true;
       syncAuthDisplay(res.apple_id, hasValidSession);
       closeModal("modal-auth");
       await loadTeams();
@@ -544,12 +637,20 @@ el("btn-auth-signin").addEventListener("click", async () => {
     }
   } catch (err) {
     const msg = String(err);
+    applyAntiLockFromMessage(msg);
     setInlineAlert("auth-error", msg);
     notify(msg, true);
   } finally {
     btn.disabled = false;
     btn.textContent = "Sign In";
+    updateAntiLockButtonState();
   }
+});
+
+el("btn-auth-unlock").addEventListener("click", () => {
+  desktopSessionLocked = false;
+  setInlineAlert("auth-error", null);
+  syncAuthModalLock();
 });
 
 el("btn-send-sms").addEventListener("click", async () => {
@@ -608,15 +709,43 @@ el("btn-verify-2fa").addEventListener("click", async () => {
   }
 });
 
+el("btn-reset-anisette").addEventListener("click", async () => {
+  const emailVal = el<HTMLInputElement>("auth-email").value.trim() || activeAppleId;
+  const btn = el<HTMLButtonElement>("btn-reset-anisette");
+  btn.disabled = true;
+  btn.textContent = "Resetting...";
+  try {
+    const newId = await invoke<string>("reset_anisette_state", { appleId: emailVal || null });
+    antiLockUntilMs = 0;
+    updateAntiLockButtonState();
+    const msg = newId
+      ? `Fresh Anisette Device ID (${newId.slice(0, 8)}...) created. 365-day cert preserved — ready to Sign In.`
+      : "Anisette node health reset — ready to Sign In.";
+    setInlineAlert("auth-error", msg, true);
+    notify(msg);
+  } catch (err) {
+    const msg = String(err);
+    setInlineAlert("auth-error", msg);
+    notify(msg, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Reset Anisette";
+  }
+});
+
 el("btn-auth-repair").addEventListener("click", async () => {
   if (!activeAppleId) return notify("Sign in with an Apple ID first.", true);
   try {
     const ok = await invoke<boolean>("repair_session", { appleId: activeAppleId });
     hasValidSession = false;
+    desktopSessionLocked = false;
     syncAuthDisplay(activeAppleId, false);
+    syncAuthModalLock();
     notify(`Login reset cleanly (device identity preserved: ${ok}). Enter password & Sign In again.`);
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    handleSessionExpiredIfNeeded(msg);
+    notify(msg, true);
   }
 });
 
@@ -644,7 +773,9 @@ el("btn-install-zerostore").addEventListener("click", async () => {
     notify(`ZeroStore (${res.signed_bundle_id}) installed, paired & logged in!`);
     setFooter("ZeroStore Ready on iPhone • Pairing & Session Synced", 100);
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    handleSessionExpiredIfNeeded(msg);
+    notify(msg, true);
   }
 });
 
@@ -676,7 +807,9 @@ async function handleSelectedIpa(path: string) {
     el("drop-loaded").classList.remove("hidden");
     renderTweaks();
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    handleSessionExpiredIfNeeded(msg);
+    notify(msg, true);
   }
 }
 
@@ -741,7 +874,9 @@ el("btn-sign-install").addEventListener("click", async () => {
     notify(`Installed ${meta.app_name} (${meta.bundle_id})!`);
     setFooter("Ready • 365-Day Cert Active", 100);
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    handleSessionExpiredIfNeeded(msg);
+    notify(msg, true);
   }
 });
 
@@ -809,7 +944,9 @@ async function refreshPortalDrawer() {
       appsEl.appendChild(row);
     }
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    handleSessionExpiredIfNeeded(msg);
+    notify(msg, true);
   }
 }
 
@@ -865,7 +1002,9 @@ el("btn-export-identity").addEventListener("click", async () => {
       : `Exported ${res.bundle_path} (no cached certificate yet)`;
     notify(res.p12_path ? `Saved .p12 to ${res.p12_path}` : `Saved session bundle to ${res.bundle_path}`);
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    handleSessionExpiredIfNeeded(msg);
+    notify(msg, true);
   }
 });
 el("btn-import-identity").addEventListener("click", async () => {
@@ -881,7 +1020,9 @@ el("btn-import-identity").addEventListener("click", async () => {
     await refreshAuthAndCluster();
     await refreshPortalDrawer();
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    handleSessionExpiredIfNeeded(msg);
+    notify(msg, true);
   }
 });
 el("btn-reveal-devmode").addEventListener("click", async () => {
@@ -890,7 +1031,9 @@ el("btn-reveal-devmode").addEventListener("click", async () => {
     await invoke("reveal_developer_mode", { udid: selectedUdid });
     notify("Developer Mode option revealed in iPhone Settings -> Privacy & Security.");
   } catch (err) {
-    notify(String(err), true);
+    const msg = String(err);
+    handleSessionExpiredIfNeeded(msg);
+    notify(msg, true);
   }
 });
 el("btn-pick-local-zerostore").addEventListener("click", async () => {
