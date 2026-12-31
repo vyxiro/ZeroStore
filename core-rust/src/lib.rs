@@ -45,7 +45,9 @@ use device::installer::{
     list_installed_apps_with_expiry, pair_wireless_with_pin, probe_pairing, query_device_details,
     DeviceDetails, InstallProgressCallback, InstalledAppInfo, PairingProbe, PairingSummary,
 };
-use device::wireguard::{load_or_create_wireguard_keypair, WireGuardLoopbackServer};
+use device::wireguard::{
+    load_or_create_wireguard_keypair, WireGuardLoopbackServer, WireGuardProxyStatus,
+};
 use error::{Result, ZeroStoreError};
 
 #[derive(uniffi::Object)]
@@ -642,7 +644,7 @@ impl ZeroStoreEngine {
         installer_inspect_pairing(&pairing_bytes)
     }
 
-    /// Returns a persistent WireGuard `.conf` profile (`10.7.0.2/32` -> `10.7.0.1/32` via
+    /// Returns a persistent WireGuard `.conf` profile (`10.7.0.2/24` -> `10.7.0.1/32` via
     /// `127.0.0.1:51820`) so any user worldwide can use the free **WireGuard** App Store app
     /// as a LocalDevVPN replacement.
     pub fn get_or_create_wireguard_config(&self) -> Result<String> {
@@ -662,6 +664,10 @@ impl ZeroStoreEngine {
 
     pub fn is_wireguard_proxy_running(&self) -> bool {
         self.wireguard.is_running()
+    }
+
+    pub fn get_wireguard_proxy_status(&self) -> WireGuardProxyStatus {
+        self.wireguard.status()
     }
 
     pub async fn query_device(

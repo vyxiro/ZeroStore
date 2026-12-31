@@ -117,6 +117,7 @@ pub struct InstalledAppInfo {
     pub profile_uuid: Option<String>,
     pub expires_at_epoch: Option<i64>,
     pub days_remaining: Option<i64>,
+    pub is_sideloaded: bool,
 }
 
 #[uniffi::export(callback_interface)]
@@ -1069,29 +1070,33 @@ pub async fn list_installed_apps_with_expiry(
                     describe_idevice_error(&e)
                 ),
             })?;
-        // Query BOTH app types: some sideloaded apps (e.g. LiveContainer
-        // installed via certain flows) come back under "Any"/system-scoped
-        // listings rather than "User", and a User-only query silently
-        // drops them from My Apps even though they are installed.
         let mut apps = inst_client
             .get_apps(Some("User"), None)
             .await
             .map_err(|e| ZeroStoreError::DeviceInstall {
-                message: format!("Failed querying installed apps: {e}"),
+                message: format!("Failed querying installed apps: {}", describe_idevice_error(&e)),
             })?;
-        if let Ok(extra) = inst_client.get_apps(Some("Any"), None).await {
-            for (bid, info) in extra {
-                apps.entry(bid).or_insert(info);
+        if apps.is_empty() {
+            if let Ok(extra) = inst_client.get_apps(Some("Any"), None).await {
+                for (bid, info) in extra {
+                    apps.entry(bid).or_insert(info);
+                }
             }
         }
         let mut profiles_map: BTreeMap<String, (String, i64)> = BTreeMap::new();
-        if let Ok(mut misagent) = rsd.connect::<MisagentClient>(&mut handle).await {
-            if let Ok(profiles) = misagent.copy_all().await {
-                for raw_profile in profiles {
-                    if let Some((app_id, uuid, exp)) = parse_profile_summary(&raw_profile) {
-                        profiles_map.insert(app_id, (uuid, exp));
+        match rsd.connect::<MisagentClient>(&mut handle).await {
+            Ok(mut misagent) => match misagent.copy_all().await {
+                Ok(profiles) => {
+                    for raw_profile in profiles {
+                        insert_newest_profile(&mut profiles_map, &raw_profile);
                     }
                 }
+                Err(e) => {
+                    tracing::warn!("RSD misagent copy_all failed: {}", describe_idevice_error(&e));
+                }
+            },
+            Err(e) => {
+                tracing::warn!("RSD misagent connect failed: {}", describe_idevice_error(&e));
             }
         }
         (apps, profiles_map)
@@ -1101,30 +1106,41 @@ pub async fn list_installed_apps_with_expiry(
         let mut inst_client = connect_service_with_handshake::<InstallationProxyClient>(&provider)
             .await
             .map_err(|e| ZeroStoreError::DeviceInstall {
-                message: format!("Failed connecting to installation_proxy: {e}"),
+                message: format!(
+                    "Failed connecting to installation_proxy: {}",
+                    describe_idevice_error(&e)
+                ),
             })?;
 
         let mut apps = inst_client
             .get_apps(Some("User"), None)
             .await
             .map_err(|e| ZeroStoreError::DeviceInstall {
-                message: format!("Failed querying installed apps: {e}"),
+                message: format!("Failed querying installed apps: {}", describe_idevice_error(&e)),
             })?;
-        if let Ok(extra) = inst_client.get_apps(Some("Any"), None).await {
-            for (bid, info) in extra {
-                apps.entry(bid).or_insert(info);
+        if apps.is_empty() {
+            if let Ok(extra) = inst_client.get_apps(Some("Any"), None).await {
+                for (bid, info) in extra {
+                    apps.entry(bid).or_insert(info);
+                }
             }
         }
 
-        // Map AppID prefix / bundle ID suffix -> (UUID, ExpirationEpoch) via misagent
+        // Map AppID (lowercased) -> newest (UUID, ExpirationEpoch) via misagent.
         let mut profiles_map: BTreeMap<String, (String, i64)> = BTreeMap::new();
-        if let Ok(mut misagent) = connect_service_with_handshake::<MisagentClient>(&provider).await {
-            if let Ok(profiles) = misagent.copy_all().await {
-                for raw_profile in profiles {
-                    if let Some((app_id, uuid, exp)) = parse_profile_summary(&raw_profile) {
-                        profiles_map.insert(app_id, (uuid, exp));
+        match connect_service_with_handshake::<MisagentClient>(&provider).await {
+            Ok(mut misagent) => match misagent.copy_all().await {
+                Ok(profiles) => {
+                    for raw_profile in profiles {
+                        insert_newest_profile(&mut profiles_map, &raw_profile);
                     }
                 }
+                Err(e) => {
+                    tracing::warn!("misagent copy_all failed: {}", describe_idevice_error(&e));
+                }
+            },
+            Err(e) => {
+                tracing::warn!("misagent connect failed: {}", describe_idevice_error(&e));
             }
         }
         (apps, profiles_map)
@@ -1148,13 +1164,18 @@ pub async fn list_installed_apps_with_expiry(
             .unwrap_or("1.0")
             .to_string();
 
-        let matched_profile = profile_expiry_by_bundle.iter().find(|(app_id, _)| {
-            !app_id.is_empty()
-                && (app_id.ends_with(&format!(".{bundle_id}")) || app_id.as_str() == bundle_id)
+        let exact_profile = match_profile(&profile_expiry_by_bundle, &bundle_id, false);
+        let is_sideloaded = is_sideloaded_app_dict(dict, exact_profile.is_some());
+        let matched_profile = exact_profile.or_else(|| {
+            if is_sideloaded {
+                match_profile(&profile_expiry_by_bundle, &bundle_id, true)
+            } else {
+                None
+            }
         });
 
         let (profile_uuid, expires_at_epoch, days_remaining) = match matched_profile {
-            Some((_, (uuid, exp))) => {
+            Some((uuid, exp)) => {
                 let days = ((*exp - now) as f64 / 86_400.0).ceil() as i64;
                 (Some(uuid.clone()), Some(*exp), Some(days.max(0)))
             }
@@ -1168,6 +1189,7 @@ pub async fn list_installed_apps_with_expiry(
             profile_uuid,
             expires_at_epoch,
             days_remaining,
+            is_sideloaded,
         });
     }
 
@@ -2170,6 +2192,94 @@ pub async fn pair_wireless_with_pin(
     Ok(rp_file.to_bytes())
 }
 
+/// Inserts a parsed provisioning profile into `map` keyed by lowercased
+/// App ID, keeping the entry with the **latest** expiration date so an older
+/// expired profile can never overwrite a newly refreshed one.
+fn insert_newest_profile(map: &mut BTreeMap<String, (String, i64)>, profile_bytes: &[u8]) {
+    let Some((app_id, uuid, exp)) = parse_profile_summary(profile_bytes) else {
+        return;
+    };
+    let key = app_id.to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    match map.get(&key) {
+        Some((_, existing_exp)) if *existing_exp >= exp => {}
+        _ => {
+            map.insert(key, (uuid, exp));
+        }
+    }
+}
+
+/// Matches a lowercased bundle ID against `profiles_map` (case-insensitive).
+/// Exact / suffix (`TEAMID.bundle.id`) matches are always checked first;
+/// wildcard (`TEAMID.*`) matches are only considered when `allow_wildcard` is
+/// true (i.e. when `installation_proxy` already confirmed the app is sideloaded).
+fn match_profile<'a>(
+    map: &'a BTreeMap<String, (String, i64)>,
+    bundle_id: &str,
+    allow_wildcard: bool,
+) -> Option<&'a (String, i64)> {
+    let target = bundle_id.to_ascii_lowercase();
+    let suffix = format!(".{target}");
+    if let Some((_, val)) = map
+        .iter()
+        .filter(|(app_id, _)| app_id.as_str() == target || app_id.ends_with(&suffix))
+        .max_by_key(|(_, (_, exp))| *exp)
+    {
+        return Some(val);
+    }
+    if allow_wildcard {
+        return map
+            .iter()
+            .filter(|(app_id, _)| app_id.as_str() == "*" || app_id.ends_with(".*"))
+            .max_by_key(|(_, (_, exp))| *exp)
+            .map(|(_, val)| val);
+    }
+    None
+}
+
+/// Reliably distinguishes sideloaded apps (including LiveContainer when
+/// `misagent` fails or misses its profile) from App Store and Apple system apps
+/// using `installation_proxy` metadata.
+fn is_sideloaded_app_dict(dict: &plist::Dictionary, has_matched_profile: bool) -> bool {
+    if has_matched_profile {
+        return true;
+    }
+    if let Some(app_type) = dict.get("ApplicationType").and_then(|v| v.as_string()) {
+        if app_type.eq_ignore_ascii_case("System") {
+            return false;
+        }
+    }
+    let signer = dict
+        .get("SignerIdentity")
+        .and_then(|v| v.as_string())
+        .unwrap_or("");
+    if signer == "Apple iPhone OS Application Signing" || signer.contains("App Store") {
+        return false;
+    }
+    if signer.starts_with("Apple Development:")
+        || signer.starts_with("iPhone Developer:")
+        || signer.starts_with("Apple Distribution:")
+        || signer.starts_with("iPhone Distribution:")
+    {
+        return true;
+    }
+    if dict
+        .get("Entitlements")
+        .and_then(|v| v.as_dictionary())
+        .and_then(|e| e.get("get-task-allow"))
+        .and_then(|v| v.as_boolean())
+        == Some(true)
+    {
+        return true;
+    }
+    if dict.get("ProfileValidated").and_then(|v| v.as_boolean()) == Some(true) {
+        return true;
+    }
+    false
+}
+
 fn parse_profile_summary(profile_bytes: &[u8]) -> Option<(String, String, i64)> {
     let text = String::from_utf8_lossy(profile_bytes);
     let start = text.find("<?xml").or_else(|| text.find("<plist"))?;
@@ -2886,5 +2996,77 @@ mod tests {
         assert_eq!(err.stage, AfcUploadStage::Verify);
         let msg = err.format_for("PublicStaging/short.ipa");
         assert!(msg.contains("verify failed") && msg.contains("123/4096"), "got: {msg}");
+    }
+
+    // MARK: - Sideloaded detection & profile matching tests
+
+    fn make_test_profile_xml(app_id: &str, uuid: &str, exp_iso: &str) -> Vec<u8> {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <plist version=\"1.0\"><dict>\
+            <key>UUID</key><string>{uuid}</string>\
+            <key>ExpirationDate</key><date>{exp_iso}</date>\
+            <key>Entitlements</key><dict>\
+            <key>application-identifier</key><string>{app_id}</string>\
+            </dict></dict></plist>"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn profile_summary_keeps_newest_expiration_and_matches_wildcard() {
+        let mut map = BTreeMap::new();
+        let old_p = make_test_profile_xml("TEAM1.com.kdt.LiveContainer.TEAM1", "old-uuid", "2026-01-01T00:00:00Z");
+        let new_p = make_test_profile_xml("TEAM1.com.kdt.livecontainer.team1", "new-uuid", "2027-01-05T00:00:00Z");
+        let wild_p = make_test_profile_xml("TEAM1.*", "wild-uuid", "2027-02-01T00:00:00Z");
+
+        insert_newest_profile(&mut map, &new_p);
+        insert_newest_profile(&mut map, &old_p);
+        insert_newest_profile(&mut map, &wild_p);
+
+        // Case-insensitive exact match must keep newer profile (never overwritten by old).
+        let exact = match_profile(&map, "com.kdt.livecontainer.TEAM1", false).unwrap();
+        assert_eq!(exact.0, "new-uuid");
+
+        // Wildcard must NOT match when allow_wildcard == false (prevents matching App Store apps).
+        assert!(match_profile(&map, "com.whatsapp.WhatsApp", false).is_none());
+
+        // Wildcard matches when allow_wildcard == true (confirmed sideloaded app without explicit profile).
+        let wild = match_profile(&map, "com.example.sideload", true).unwrap();
+        assert_eq!(wild.0, "wild-uuid");
+    }
+
+    #[test]
+    fn detects_sideloaded_livecontainer_without_misagent_profile() {
+        // LiveContainer signed by a personal team (no misagent profile match).
+        let mut lc = plist::Dictionary::new();
+        lc.insert("ApplicationType".into(), plist::Value::String("User".into()));
+        lc.insert(
+            "SignerIdentity".into(),
+            plist::Value::String("Apple Development: Dev User (TEAM1)".into()),
+        );
+        assert!(is_sideloaded_app_dict(&lc, false));
+
+        // ProfileValidated + get-task-allow without SignerIdentity string.
+        let mut ent = plist::Dictionary::new();
+        ent.insert("get-task-allow".into(), plist::Value::Boolean(true));
+        let mut dev = plist::Dictionary::new();
+        dev.insert("ApplicationType".into(), plist::Value::String("User".into()));
+        dev.insert("Entitlements".into(), plist::Value::Dictionary(ent));
+        assert!(is_sideloaded_app_dict(&dev, false));
+
+        // App Store app must NOT be flagged as sideloaded.
+        let mut store_app = plist::Dictionary::new();
+        store_app.insert("ApplicationType".into(), plist::Value::String("User".into()));
+        store_app.insert(
+            "SignerIdentity".into(),
+            plist::Value::String("Apple iPhone OS Application Signing".into()),
+        );
+        assert!(!is_sideloaded_app_dict(&store_app, false));
+
+        // System app must NOT be flagged as sideloaded.
+        let mut sys = plist::Dictionary::new();
+        sys.insert("ApplicationType".into(), plist::Value::String("System".into()));
+        assert!(!is_sideloaded_app_dict(&sys, false));
     }
 }

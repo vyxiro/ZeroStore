@@ -112,6 +112,7 @@ final class ZeroStoreService: ObservableObject {
     @Published var tunnelConnected = false
     @Published var wireGuardProxyRunning = false
     @Published var wireGuardProxyEndpoint = "127.0.0.1:51820"
+    @Published var wireGuardProxyStatus: WireGuardProxyStatus?
     @Published var installedApps: [InstalledAppInfo] = []
     @Published var showingCachedApps = false
     @Published var appIcons: [String: UIImage] = [:]
@@ -257,7 +258,8 @@ final class ZeroStoreService: ObservableObject {
             version: version,
             profileUuid: profileUUID,
             expiresAtEpoch: expiresAt.map { Int64($0.timeIntervalSince1970) },
-            daysRemaining: days.map { Int64($0) }
+            daysRemaining: days.map { Int64($0) },
+            isSideloaded: true
         )
     }
 
@@ -294,16 +296,21 @@ final class ZeroStoreService: ObservableObject {
                 return
             }
             lastLibraryLoad = Date()
-            if let list = try? await engine.listInstalledApps(
-                pairingBytes: conn.bytes,
-                loopbackIp: conn.endpoint
-            ) {
+            do {
+                let list = try await engine.listInstalledApps(
+                    pairingBytes: conn.bytes,
+                    loopbackIp: conn.endpoint
+                )
                 installedApps = list
                 showingCachedApps = false
                 mergeSelfEntryIfNeeded()
                 pruneOrphanedRefreshArchives(installedBundleIDs: Set(list.map(\.bundleId)))
                 persistInstalledAppsCache()
                 refreshCachedAppIconsFromArchives()
+            } catch {
+                if force || installedApps.count <= 1 {
+                    errorMessage = "Could not load installed apps: \(error.localizedDescription)"
+                }
             }
             return
         }
@@ -318,16 +325,21 @@ final class ZeroStoreService: ObservableObject {
         }
         guard let conn = await activeDeviceConnection() else { return }
         lastLibraryLoad = Date()
-        if let list = try? await engine.listInstalledApps(
-            pairingBytes: conn.bytes,
-            loopbackIp: conn.endpoint
-        ) {
+        do {
+            let list = try await engine.listInstalledApps(
+                pairingBytes: conn.bytes,
+                loopbackIp: conn.endpoint
+            )
             installedApps = list
             showingCachedApps = false
             mergeSelfEntryIfNeeded()
             pruneOrphanedRefreshArchives(installedBundleIDs: Set(list.map(\.bundleId)))
             persistInstalledAppsCache()
             refreshCachedAppIconsFromArchives()
+        } catch {
+            if force || installedApps.count <= 1 {
+                errorMessage = "Could not load installed apps: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -972,21 +984,52 @@ final class ZeroStoreService: ObservableObject {
         guard let engine else { return }
         if engine.isWireguardProxyRunning() {
             wireGuardProxyRunning = true
+            refreshWireGuardStatus()
             return
         }
         do {
             let endpoint = try await engine.startWireguardProxy()
             wireGuardProxyEndpoint = endpoint
             wireGuardProxyRunning = true
+            refreshWireGuardStatus()
         } catch {
             wireGuardProxyRunning = false
+            wireGuardProxyStatus = nil
             loopbackHint = "WireGuard loopback proxy failed to start: \(error.localizedDescription)"
         }
+    }
+
+    func refreshWireGuardStatus() {
+        guard let engine else {
+            wireGuardProxyStatus = nil
+            return
+        }
+        let status = engine.getWireguardProxyStatus()
+        wireGuardProxyRunning = status.running
+        wireGuardProxyStatus = status
+    }
+
+    var wireGuardStatusSummary: String {
+        guard let s = wireGuardProxyStatus else {
+            return wireGuardProxyRunning ? "Waiting for WireGuard handshake…" : "Proxy stopped"
+        }
+        if !s.running {
+            return s.lastError.map { "Stopped: \($0)" } ?? "Proxy stopped"
+        }
+        if s.handshakes == 0 && s.rxPackets == 0 {
+            return "Listening — waiting for WireGuard handshake…"
+        }
+        var line = "Handshakes: \(s.handshakes) · RX \(s.rxPackets) / TX \(s.txPackets) · Flows \(s.activeFlows)"
+        if let err = s.lastError {
+            line += " · \(err)"
+        }
+        return line
     }
 
     func stopWireGuardProxy() {
         engine?.stopWireguardProxy()
         wireGuardProxyRunning = false
+        wireGuardProxyStatus = nil
     }
 
     func exportWireGuardConfig() -> URL? {
@@ -1016,10 +1059,12 @@ final class ZeroStoreService: ObservableObject {
         switch loopbackMode {
         case .wireGuard:
             await startWireGuardProxyIfNeeded()
+            refreshWireGuardStatus()
             guard loopbackStatus != .checking else { return }
             if engine != nil, hasAnyPairingRecord {
                 loopbackStatus = .checking
                 _ = await runPairingProbe(showReceipt: false)
+                refreshWireGuardStatus()
                 return
             }
             loopbackStatus = .checking
@@ -1838,13 +1883,18 @@ final class ZeroStoreService: ObservableObject {
         let profileUuid: String?
         let expiresAtEpoch: Int64?
         let daysRemaining: Int64?
+        let isSideloaded: Bool?
     }
 
     private static let cachedAppsKey = "zerostore.cached_installed_apps"
 
     private func persistInstalledAppsCache() {
         let sideloadedOnly = installedApps.filter {
-            $0.profileUuid != nil || $0.daysRemaining != nil || $0.bundleId == selfBundleID || cachedRefreshBundleIDs.contains($0.bundleId)
+            $0.isSideloaded
+                || $0.profileUuid != nil
+                || $0.daysRemaining != nil
+                || $0.bundleId == selfBundleID
+                || cachedRefreshBundleIDs.contains($0.bundleId)
         }
         let records = sideloadedOnly.map {
             CachedInstalledAppRecord(
@@ -1853,7 +1903,8 @@ final class ZeroStoreService: ObservableObject {
                 version: $0.version,
                 profileUuid: $0.profileUuid,
                 expiresAtEpoch: $0.expiresAtEpoch,
-                daysRemaining: $0.daysRemaining
+                daysRemaining: $0.daysRemaining,
+                isSideloaded: $0.isSideloaded
             )
         }
         if let data = try? JSONEncoder().encode(records) {
@@ -1880,7 +1931,8 @@ final class ZeroStoreService: ObservableObject {
                     version: rec.version,
                     profileUuid: rec.profileUuid,
                     expiresAtEpoch: rec.expiresAtEpoch,
-                    daysRemaining: computedDays
+                    daysRemaining: computedDays,
+                    isSideloaded: rec.isSideloaded ?? true
                 )
             }
         }

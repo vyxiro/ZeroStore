@@ -108,6 +108,14 @@ struct OnboardingView: View {
                                 .buttonStyle(.bordered)
                             }
 
+                            Text(service.wireGuardStatusSummary)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(
+                                    (service.wireGuardProxyStatus?.handshakes ?? 0) > 0
+                                        ? Color.green
+                                        : Color.secondary
+                                )
+
                             Button {
                                 if let url = service.exportWireGuardConfig() {
                                     wgShareItem = WGConfigShareItem(url: url)
@@ -118,7 +126,7 @@ struct OnboardingView: View {
                             }
                             .buttonStyle(PrimaryMonoButtonStyle(compact: true))
 
-                            Text("1. Install **WireGuard** from the App Store (free worldwide).\n2. Tap **Export ZeroStore.conf** and import it into WireGuard.\n3. Turn the **ZeroStore** tunnel **ON** in WireGuard, then tap **Check Connection**.")
+                            Text("1. Install **WireGuard** from the App Store (free worldwide).\n2. Tap **Export ZeroStore.conf** and import it into WireGuard (re-export once after updating).\n3. Turn the **ZeroStore** tunnel **ON** in WireGuard, then tap **Check Connection**.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
