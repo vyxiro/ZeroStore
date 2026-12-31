@@ -122,7 +122,7 @@ struct SignerView: View {
                         }
                     }
                     .buttonStyle(PrimaryMonoButtonStyle())
-                    .disabled(selectedIPA == nil || service.isBusy || !service.isAuthenticated)
+                    .disabled(selectedIPA == nil || service.isInstallingIPA || !service.isAuthenticated)
 
                     if service.isInstallingIPA {
                         InstallProgressCard(

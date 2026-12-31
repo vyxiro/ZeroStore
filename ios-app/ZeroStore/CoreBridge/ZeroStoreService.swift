@@ -1203,8 +1203,15 @@ final class ZeroStoreService: ObservableObject {
         customDisplayName: String?,
         tweakURLs: [URL]
     ) async {
+        // Re-entrancy guard: a second tap while busy must not silently
+        // no-op — surface why nothing is happening.
+        guard !isInstallingIPA else {
+            signerErrorMessage = "Install already in progress — please wait."
+            return
+        }
         signerStatusMessage = nil
         signerErrorMessage = nil
+        signerCompletedAppName = nil
         guard let engine, let appleID = activeAppleID else {
             signerErrorMessage = "Sign in with your Apple ID in Account first."
             return
@@ -1225,30 +1232,34 @@ final class ZeroStoreService: ObservableObject {
                 return
             }
         }
-        if let probe = await runPairingProbe(showReceipt: false),
-           !(probe.sessionOk && probe.udidMatches)
-        {
-            errorMessage = probe.message
-            signerErrorMessage = probe.message
-            return
-        }
-        guard let conn = await activeDeviceConnection() else {
-            signerErrorMessage = "Could not discover _remotepairing._tcp service port."
-            return
-        }
-
+        // Show progress IMMEDIATELY (before the probe). Previously the probe
+        // ran first and a failure/timeout returned silently with no spinner
+        // and no error, so tapping Install looked like "nothing happening".
         isBusy = true
         isInstallingIPA = true
-        signerCompletedAppName = nil
         errorMessage = nil
-        progressPercent = 0.06
-        progressStage = "Inspecting IPA..."
+        progressPercent = 0.03
+        progressStage = "Checking pairing…"
         defer {
             isBusy = false
             isInstallingIPA = false
         }
-
         do {
+            if let probe = await runPairingProbe(showReceipt: false),
+               !(probe.sessionOk && probe.udidMatches)
+            {
+                errorMessage = probe.message
+                signerErrorMessage = probe.message
+                progressStage = "Pairing check failed"
+                return
+            }
+            guard let conn = await activeDeviceConnection() else {
+                signerErrorMessage = "No usable pairing route — import a .mobiledevicepairing (USB) or valid .rppairing in Setup, then retry."
+                progressStage = "No device route"
+                return
+            }
+            progressPercent = 0.06
+            progressStage = "Inspecting IPA..."
             let localIPA = try stageFileInSandbox(ipaURL)
             let stagedTweaks = try tweakURLs.map { try stageFileInSandbox($0) }
 
