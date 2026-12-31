@@ -23,7 +23,7 @@ use auth::keychain::{
     save_account_password as kc_save_account_password,
     save_user_state,
     set_active_account as kc_set_active_account,
-    ImportedP12Summary, ImportedSessionSummary, KeychainStore, SavedAccountInfo,
+    ImportedP12Summary, ImportedSessionSummary, KeychainStore, SavedAccountInfo, CertStatus,
     UserAccountState, ZeroStoreSessionBundle, ACTIVE_APPLE_ID_KEY,
 };
 use developer::portal::{
@@ -269,6 +269,30 @@ impl ZeroStoreEngine {
         Ok(state.cert_serial.clone().filter(|s| !s.is_empty()))
     }
 
+    /// Per-account certificate pre-flight: cached cert for `apple_id` vs Apple's
+    /// live certificates on `team_id`, with a verdict (`ready` / `mint` /
+    /// `foreign` / `replace` / `stale` / `offline`). Never throws on portal
+    /// failure — the verdict carries the outcome so UIs can warn *before*
+    /// Bootstrap instead of surfacing a raw 7460 mid-install.
+    pub async fn cert_status(&self, apple_id: String, team_id: String) -> Result<CertStatus> {
+        let state = load_or_create_user_state(self.keychain.as_ref(), &apple_id)?;
+        let live = match self
+            .portal
+            .list_development_certificates(&apple_id, &team_id)
+            .await
+        {
+            Ok(certs) => Some(certs),
+            Err(_) => {
+                // Fall back to the session-hydrated list path once.
+                match self.list_development_certificates(apple_id.clone(), team_id.clone()).await {
+                    Ok(certs) => Some(certs),
+                    Err(_) => None,
+                }
+            }
+        };
+        Ok(auth::keychain::build_cert_status(&state, &team_id, live))
+    }
+
     /// Dry-run signing plan: inspects the `.ipa`, marks each nested extension
     /// keep/strip, and fails when the kept bundle count would exceed the free
     /// account's remaining weekly App IDs. No portal calls, no mutations.
@@ -380,6 +404,33 @@ impl ZeroStoreEngine {
         let key_pem = der_to_pem("PRIVATE KEY", &key_der);
 
         let mut state = load_or_create_user_state(self.keychain.as_ref(), &apple_id)?;
+
+        // Cross-account guard: never adopt a cert serial that another saved
+        // account already owns — that is almost always a wrong-account import
+        // (e.g. pushing your own .p12 into your friend's account).
+        let serial_norm = auth::keychain::normalize_cert_serial(&serial);
+        if let Ok(accounts) = kc_list_saved_accounts(self.keychain.as_ref()) {
+            for other in &accounts {
+                if auth::keychain::normalize_apple_id(&other.apple_id)
+                    == auth::keychain::normalize_apple_id(&apple_id)
+                {
+                    continue;
+                }
+                if let Some(other_serial) = &other.cert_serial {
+                    if auth::keychain::normalize_cert_serial(other_serial) == serial_norm
+                        && !serial_norm.is_empty()
+                    {
+                        return Err(ZeroStoreError::InvalidInput {
+                            message: format!(
+                                "This .p12 (serial {serial}) already belongs to saved account {}. Import it while that account is active, or remove that account first.",
+                                other.apple_id
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
         state.cached_cert_pem = Some(cert_pem);
         state.cached_key_pem = Some(key_pem);
         state.cert_serial = Some(serial.clone());

@@ -229,6 +229,11 @@ struct AuthView: View {
                 }
 
                 Section("Signing Certificate (.p12)") {
+                    if let active = service.activeAppleID {
+                        Text("For \(active) — switch accounts above to manage another email's certificate.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     if let serial = service.cachedCertSerial {
                         LabeledContent("Active Cert Serial", value: serial)
                     } else {
@@ -419,7 +424,18 @@ struct AuthView: View {
     private func accountBadges(_ account: SavedAccountInfo) -> String {
         var parts: [String] = []
         parts.append(account.hasValidSession ? "Session Ready" : "Sign-In Needed")
-        if account.hasCachedCert { parts.append("Cert") }
+        if account.hasCachedCert {
+            if let serial = account.certSerial, !serial.isEmpty {
+                parts.append("Cert \(serial)")
+            } else {
+                parts.append("Cert")
+            }
+            if account.allowCertRotation {
+                parts.append("Rotation Unlocked")
+            }
+        } else {
+            parts.append("No Cert Yet")
+        }
         if account.hasSavedPassword { parts.append("PW Saved") }
         return parts.joined(separator: " • ")
     }

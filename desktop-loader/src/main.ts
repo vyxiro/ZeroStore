@@ -51,6 +51,28 @@ interface SavedAccountInfo {
   has_cached_cert: boolean;
   selected_team_id: string | null;
   is_active: boolean;
+  cert_serial: string | null;
+  cert_team_id: string | null;
+  cert_expiry_epoch: number | null;
+  allow_cert_rotation: boolean;
+}
+
+interface CertStatus {
+  apple_id: string;
+  team_id: string;
+  cached_serial: string | null;
+  cached_team_id: string | null;
+  cached_expiry_epoch: number | null;
+  live_certs: DevelopmentCertificateInfo[];
+  verdict: "ready" | "mint" | "foreign" | "replace" | "stale" | "offline" | string;
+  allow_cert_rotation: boolean;
+  message: string;
+}
+
+interface ImportedP12Summary {
+  serial: string;
+  team_id: string;
+  expiry_epoch: number;
 }
 
 interface DeveloperTeam {
@@ -389,10 +411,17 @@ async function loadSavedAccounts() {
       ]
         .filter(Boolean)
         .join(" • ");
+      const expiry = acc.cert_expiry_epoch
+        ? new Date(acc.cert_expiry_epoch * 1000).toISOString().slice(0, 10)
+        : "";
+      const certLine = acc.has_cached_cert
+        ? `Cert ${acc.cert_serial ?? "?"}${acc.cert_team_id ? ` • Team ${acc.cert_team_id}` : ""}${expiry ? ` • Exp ${expiry}` : ""} • ${acc.allow_cert_rotation ? "Rotation UNLOCKED" : "Cert lock ON"}`
+        : "No certificate yet — minted on first install";
       row.innerHTML = `
         <div style="min-width:0;flex:1;">
           <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(acc.apple_id)}</strong>
           <small class="muted">${escapeHtml(badges)}</small>
+          <small class="muted mono" style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(certLine)}</small>
         </div>
         <div class="row-gap" style="flex-shrink:0;">
           <button class="btn-glass-sm" data-switch="${escapeHtml(acc.apple_id)}">${acc.is_active ? "Use" : "Switch"}</button>
@@ -991,6 +1020,68 @@ el("btn-settings").addEventListener("click", () => openModal("modal-settings"));
 el("btn-save-settings").addEventListener("click", () => closeModal("modal-settings"));
 el("btn-refresh-usb").addEventListener("click", refreshDevices);
 el("btn-refresh-portal").addEventListener("click", refreshPortalDrawer);
+async function refreshCertStatusPanel() {
+  const copy = el("cert-status-copy");
+  const verdictEl = el("cert-status-verdict");
+  const toggle = el<HTMLInputElement>("toggle-cert-rotation");
+  if (!activeAppleId || !selectedTeamId) {
+    copy.textContent = "Sign in and pick a team to check this account's certificate.";
+    verdictEl.textContent = "";
+    return;
+  }
+  try {
+    const status = await invoke<CertStatus>("get_cert_status", {
+      appleId: activeAppleId,
+      teamId: selectedTeamId,
+    });
+    toggle.checked = status.allow_cert_rotation;
+    copy.textContent = status.message;
+    verdictEl.textContent = `Verdict: ${status.verdict} • Team ${status.team_id}${status.cached_serial ? ` • Cached ${status.cached_serial}` : ""}`;
+  } catch (err) {
+    copy.textContent = String(err);
+  }
+}
+el("btn-refresh-cert-status").addEventListener("click", refreshCertStatusPanel);
+el<HTMLInputElement>("toggle-cert-rotation").addEventListener("change", async (e) => {
+  if (!activeAppleId) return;
+  const allow = (e.target as HTMLInputElement).checked;
+  try {
+    await invoke("set_cert_lock", { appleId: activeAppleId, allowRotation: allow });
+    notify(
+      allow
+        ? `Cert rotation UNLOCKED for ${activeAppleId} — next mint may revoke a foreign cert.`
+        : `Cert lock ON for ${activeAppleId} — foreign certs will never be revoked.`,
+    );
+    await loadSavedAccounts();
+    await refreshCertStatusPanel();
+  } catch (err) {
+    (e.target as HTMLInputElement).checked = !allow;
+    notify(String(err), true);
+  }
+});
+el("btn-import-p12").addEventListener("click", async () => {
+  if (!activeAppleId) return notify("Sign in with your Apple ID first.", true);
+  const chosen = await open({
+    multiple: false,
+    filters: [{ name: "PKCS#12 Certificate", extensions: ["p12", "pfx"] }],
+  });
+  if (typeof chosen !== "string") return;
+  const password = prompt(`Password for this .p12 (leave empty if none)?`) ?? "";
+  try {
+    const summary = await invoke<ImportedP12Summary>("import_signing_p12", {
+      appleId: activeAppleId,
+      p12Path: chosen,
+      password,
+      teamId: selectedTeamId || null,
+    });
+    notify(`Imported cert ${summary.serial} (team ${summary.team_id}) for ${activeAppleId}`);
+    await loadSavedAccounts();
+    await refreshCertStatusPanel();
+    await refreshPortalDrawer();
+  } catch (err) {
+    notify(String(err), true);
+  }
+});
 el("btn-export-identity").addEventListener("click", async () => {
   if (!activeAppleId) return notify("Sign in with your Apple ID first.", true);
   try {

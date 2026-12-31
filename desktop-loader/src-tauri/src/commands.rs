@@ -11,8 +11,8 @@ use uuid::Uuid;
 use zerostore_core::auth::anisette::AnisetteNodeStatus;
 use zerostore_core::auth::grandslam::AuthResult;
 use zerostore_core::auth::keychain::{
-    adi_pb_key, load_or_create_user_state, save_user_state, ImportedSessionSummary, KeychainStore,
-    SavedAccountInfo, ZeroStoreSessionBundle,
+    adi_pb_key, load_or_create_user_state, save_user_state, CertStatus, ImportedSessionSummary,
+    KeychainStore, SavedAccountInfo, ZeroStoreSessionBundle,
 };
 use zerostore_core::developer::portal::{
     AppIdRecord, DeveloperTeam, DevelopmentCertificateInfo, ExtensionTarget,
@@ -394,6 +394,37 @@ pub async fn bootstrap_zerostore(
     custom_bundle_id: Option<String>,
     source_url: Option<String>,
 ) -> Result<BootstrapResultPayload, String> {
+    // Pre-flight: name the exact account this Bootstrap will use. The session
+    // bundle is exported for `apple_id` (not whoever is active), and the cert
+    // verdict below runs before any signing so a foreign-owned slot fails fast
+    // with an actionable message instead of a raw 7460 mid-install.
+    let saved_for_check = state
+        .engine
+        .list_saved_accounts()
+        .map_err(|e| e.to_string())?;
+    let target_norm = apple_id.trim().to_ascii_lowercase();
+    let target_info = saved_for_check
+        .iter()
+        .find(|a| a.apple_id.trim().to_ascii_lowercase() == target_norm);
+    emit_progress(
+        &app,
+        "bootstrap-progress",
+        3,
+        &format!(
+            "Account check: {} ({})",
+            apple_id,
+            match target_info {
+                Some(info) if info.has_cached_cert => format!(
+                    "cert {} • rotation {}",
+                    info.cert_serial.as_deref().unwrap_or("?"),
+                    if info.allow_cert_rotation { "UNLOCKED" } else { "locked" }
+                ),
+                Some(_) => "no cached cert yet".to_string(),
+                None => "new account".to_string(),
+            }
+        ),
+    );
+
     emit_progress(&app, "bootstrap-progress", 5, "Resolving ZeroStore.ipa...");
     let (ipa_path, cleanup_downloaded) = match local_ipa_path
         .as_deref()
@@ -450,6 +481,37 @@ pub async fn bootstrap_zerostore(
     emit_progress(&app, "bootstrap-progress", 25, "Selecting Personal Free Team & reconciling cert...");
     let resolved_team = resolve_team_id(&state, &apple_id, team_id).await?;
     let dev_name = resolve_device_name(&udid).await;
+
+    // Cert pre-flight for this exact account/team. A foreign-owned slot with
+    // cert lock ON is the classic "friend logged in, developer error" case:
+    // stop here with the owner/serial named, before signing anything.
+    match state.engine.cert_status(apple_id.clone(), resolved_team.clone()).await {
+        Ok(status) => {
+            emit_progress(
+                &app,
+                "bootstrap-progress",
+                27,
+                &format!("Certificate check [{}]: {}", status.verdict, status.message),
+            );
+            if status.verdict == "foreign" || status.verdict == "stale" {
+                return Err(format!(
+                    "Certificate blocked for {apple_id} on team {resolved_team}: {} \
+                     Fix: in Account & Device → Certificate for Active Account, Import this \
+                     account's .p12, or unlock Cert Rotation for this account only if you \
+                     intend to replace the foreign cert.",
+                    status.message
+                ));
+            }
+        }
+        Err(e) => {
+            emit_progress(
+                &app,
+                "bootstrap-progress",
+                27,
+                &format!("Certificate check skipped ({e}) — continuing to signing bundle."),
+            );
+        }
+    }
 
     let ipa_str = ipa_path.to_string_lossy().into_owned();
     let attempt_bundle = async |bid: String| -> Result<_, String> {
@@ -593,6 +655,57 @@ pub async fn list_certificates(
         .engine
         .list_development_certificates(apple_id, team_id)
         .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_cert_status(
+    state: State<'_, DesktopAppState>,
+    apple_id: String,
+    team_id: String,
+) -> Result<CertStatus, String> {
+    state
+        .engine
+        .cert_status(apple_id, team_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_cert_lock(
+    state: State<'_, DesktopAppState>,
+    apple_id: String,
+) -> Result<bool, String> {
+    state
+        .engine
+        .allow_cert_rotation(apple_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_cert_lock(
+    state: State<'_, DesktopAppState>,
+    apple_id: String,
+    allow_rotation: bool,
+) -> Result<(), String> {
+    state
+        .engine
+        .set_allow_cert_rotation(apple_id, allow_rotation)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn import_signing_p12(
+    state: State<'_, DesktopAppState>,
+    apple_id: String,
+    p12_path: String,
+    password: String,
+    team_id: Option<String>,
+) -> Result<zerostore_core::auth::keychain::ImportedP12Summary, String> {
+    let bytes = fs::read(&p12_path).map_err(|e| e.to_string())?;
+    state
+        .engine
+        .import_signing_p12(apple_id, bytes, password, team_id)
         .map_err(|e| e.to_string())
 }
 

@@ -222,6 +222,27 @@
             <div class="drawer-col">
               <div class="subcard">
                 <div class="subcard-head">
+                  <strong>Certificate for Active Account</strong>
+                  <button id="btn-refresh-cert-status" class="btn-ghost-sm">Check</button>
+                </div>
+                <p id="cert-status-copy" class="muted">Sign in, then tap Check — shows whether this account's cert slot is free, ready, or owned by another tool.</p>
+                <p id="cert-status-verdict" class="muted mono"></p>
+                <label class="toggle-card">
+                  <input id="toggle-cert-rotation" type="checkbox" />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span class="toggle-copy">
+                    <strong>Unlock Cert Rotation (this account only)</strong>
+                    <small>OFF = never revoke another tool's cert. ON = allow replacing a foreign cert on this account.</small>
+                  </span>
+                </label>
+                <div class="row-gap" style="margin-top:8px;">
+                  <button id="btn-import-p12" class="btn-glass-sm">Import .p12 for this account</button>
+                </div>
+                <p class="muted" style="font-size:11px;">Import adopts an existing cert (e.g. SideStore's) for the active account without revoking anything.</p>
+              </div>
+
+              <div class="subcard">
+                <div class="subcard-head">
                   <strong>Saved 365-Day Certificates</strong>
                   <button id="btn-refresh-portal" class="btn-ghost-sm">Reload</button>
                 </div>

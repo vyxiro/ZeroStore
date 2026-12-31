@@ -113,13 +113,20 @@ async fn handle_connection(mut stream: TcpStream, ctx: RelayContext) -> std::io:
 }
 
 async fn dispatch_route(path: &str, ctx: &RelayContext) -> (&'static str, &'static str, Vec<u8>) {
+    // Pin every relay-served identity to the account the relay was started
+    // for. Without this a friend handoff could silently export whichever
+    // account happens to be active in ZeroLoader.
+    let resolved_apple_id = ctx
+        .apple_id
+        .clone()
+        .or_else(|| ctx.engine.get_active_apple_id().ok().flatten());
     match path {
         "/health" => {
             let payload = serde_json::json!({
                 "status": "ok",
                 "service": "ZeroLoader LAN Relay",
                 "lan_url": ctx.lan_url,
-                "apple_id": ctx.apple_id,
+                "apple_id": resolved_apple_id,
                 "udid": ctx.udid,
             });
             ("200 OK", "application/json", payload.to_string().into_bytes())
@@ -132,10 +139,8 @@ async fn dispatch_route(path: &str, ctx: &RelayContext) -> (&'static str, &'stat
             ("200 OK", "application/json", payload.to_string().into_bytes())
         }
         "/" | "/v3/get_headers" => {
-            let target_user = ctx
-                .apple_id
+            let target_user = resolved_apple_id
                 .clone()
-                .or_else(|| ctx.engine.get_active_apple_id().ok().flatten())
                 .unwrap_or_else(|| "relay-local@zerostore.invalid".to_string());
 
             let mut state = load_or_create_user_state(ctx.keychain.as_ref(), &target_user)
@@ -178,11 +183,7 @@ async fn dispatch_route(path: &str, ctx: &RelayContext) -> (&'static str, &'stat
             }
         }
         "/session-bundle" => {
-            let Some(apple_id) = ctx
-                .apple_id
-                .clone()
-                .or_else(|| ctx.engine.get_active_apple_id().ok().flatten())
-            else {
+            let Some(apple_id) = resolved_apple_id.clone() else {
                 let err = serde_json::json!({ "error": "No signed-in Apple ID to export" });
                 return ("404 Not Found", "application/json", err.to_string().into_bytes());
             };

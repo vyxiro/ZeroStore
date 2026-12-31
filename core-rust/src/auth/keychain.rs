@@ -293,7 +293,7 @@ pub fn saved_password_key(apple_id: &str) -> String {
     format!("zerostore.password.{}", account_namespace(&normalized))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 pub struct SavedAccountInfo {
     pub apple_id: String,
     pub has_valid_session: bool,
@@ -301,6 +301,18 @@ pub struct SavedAccountInfo {
     pub has_cached_cert: bool,
     pub selected_team_id: Option<String>,
     pub is_active: bool,
+    /// Serial of this account's cached 365-day development certificate.
+    #[serde(default)]
+    pub cert_serial: Option<String>,
+    /// Team ID that owns this account's cached certificate, if any.
+    #[serde(default)]
+    pub cert_team_id: Option<String>,
+    /// Expiry (unix seconds) of this account's cached certificate.
+    #[serde(default)]
+    pub cert_expiry_epoch: Option<i64>,
+    /// Whether silent cert rotation is unlocked for this account (cert lock off).
+    #[serde(default)]
+    pub allow_cert_rotation: bool,
 }
 
 fn load_saved_account_ids(store: &dyn KeychainStore) -> Result<Vec<String>> {
@@ -354,6 +366,10 @@ pub fn build_saved_account_info(
         has_cached_cert,
         selected_team_id: state.selected_team_id,
         is_active,
+        cert_serial: state.cert_serial.clone().filter(|s| !s.is_empty()),
+        cert_team_id: state.cert_team_id.clone().filter(|s| !s.is_empty()),
+        cert_expiry_epoch: state.cert_expiry_epoch,
+        allow_cert_rotation: state.allow_cert_rotation,
     })
 }
 
@@ -458,6 +474,140 @@ pub struct ZeroStoreSessionBundle {
     pub rppairing_base64: Option<String>,
 }
 
+/// Per-account certificate verdict used by ZeroLoader's pre-flight panel and
+/// the phone's Account screen. Combines the locally cached cert with Apple's
+/// live certificate list so UIs can say exactly what Bootstrap would do —
+/// reuse, mint, or refuse because another tool owns the slot — before any
+/// signing happens.
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct CertStatus {
+    pub apple_id: String,
+    pub team_id: String,
+    /// Serial of this account's cached certificate, if any.
+    pub cached_serial: Option<String>,
+    pub cached_team_id: Option<String>,
+    pub cached_expiry_epoch: Option<i64>,
+    /// Apple's live certs for this team (empty when offline/unauthenticated).
+    pub live_certs: Vec<crate::developer::portal::DevelopmentCertificateInfo>,
+    /// One of: `ready` (cached cert confirmed live), `mint` (slot free),
+    /// `foreign` (another tool owns the slot, cert lock on), `replace`
+    /// (rotation unlocked — minting would revoke the foreign cert),
+    /// `stale` (cached cert no longer live), `offline` (portal unreachable).
+    pub verdict: String,
+    pub allow_cert_rotation: bool,
+    pub message: String,
+}
+
+/// Normalizes a certificate serial for comparison (strip separators/case).
+pub fn normalize_cert_serial(serial: &str) -> String {
+    serial
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+/// Builds the pre-flight verdict from local state + the live cert list.
+/// Pure logic (no portal calls) so it is unit-testable offline.
+pub fn build_cert_status(
+    state: &UserAccountState,
+    team_id: &str,
+    live_certs: Option<Vec<crate::developer::portal::DevelopmentCertificateInfo>>,
+) -> CertStatus {
+    let cached_serial = state
+        .cert_serial
+        .clone()
+        .filter(|s| !s.trim().is_empty());
+    let cached_norm = cached_serial
+        .as_deref()
+        .map(normalize_cert_serial)
+        .unwrap_or_default();
+    let live = live_certs.clone().unwrap_or_default();
+
+    let (verdict, message) = match &live_certs {
+        None => (
+            "offline".to_string(),
+            "Apple portal unreachable — showing the locally cached certificate only.".to_string(),
+        ),
+        Some(_) if !cached_norm.is_empty() => {
+            if live.iter().any(|c| {
+                normalize_cert_serial(&c.serial_number) == cached_norm && c.status_code == 0
+            }) {
+                (
+                    "ready".to_string(),
+                    format!(
+                        "Ready — cached certificate {} is live on team {}. Bootstrap will reuse it.",
+                        cached_serial.as_deref().unwrap_or(""),
+                        team_id
+                    ),
+                )
+            } else if state.allow_cert_rotation {
+                (
+                    "mint".to_string(),
+                    format!(
+                        "Cached certificate {} is no longer live on team {}. Bootstrap will mint a fresh one.",
+                        cached_serial.as_deref().unwrap_or(""),
+                        team_id
+                    ),
+                )
+            } else {
+                (
+                    "stale".to_string(),
+                    format!(
+                        "Cached certificate {} is no longer live on team {} and cert lock is ON. Import a .p12 for this account, or unlock rotation to mint a replacement.",
+                        cached_serial.as_deref().unwrap_or(""),
+                        team_id
+                    ),
+                )
+            }
+        }
+        Some(_) => {
+            if let Some(foreign) = live
+                .iter()
+                .find(|c| !c.is_zerostore && c.status_code == 0 && !c.serial_number.is_empty())
+            {
+                if state.allow_cert_rotation {
+                    (
+                        "replace".to_string(),
+                        format!(
+                            "Cert rotation is UNLOCKED for this account: minting would revoke the {} certificate {} (machine \"{}\").",
+                            "foreign", foreign.serial_number, foreign.machine_name
+                        ),
+                    )
+                } else {
+                    (
+                        "foreign".to_string(),
+                        format!(
+                            "Another tool owns this account's certificate slot: {} (machine \"{}\"). Import that tool's .p12 for this account, or unlock rotation to replace it.",
+                            foreign.serial_number, foreign.machine_name
+                        ),
+                    )
+                }
+            } else {
+                (
+                    "mint".to_string(),
+                    format!(
+                        "No live certificate on team {} — Bootstrap will mint this account's own 365-day certificate.",
+                        team_id
+                    ),
+                )
+            }
+        }
+    };
+
+    CertStatus {
+        apple_id: state.apple_id.clone(),
+        team_id: team_id.to_string(),
+        cached_serial,
+        cached_team_id: state.cert_team_id.clone(),
+        cached_expiry_epoch: state.cert_expiry_epoch,
+        live_certs: live,
+        verdict,
+        allow_cert_rotation: state.allow_cert_rotation,
+        message,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 pub struct ImportedSessionSummary {
     pub apple_id: String,
@@ -539,6 +689,95 @@ mod tests {
         assert_eq!(repaired.adi_pb, Some(vec![1, 2, 3, 4, 5]));
         assert_eq!(repaired.md_machine_id.as_deref(), Some("machine-id"));
         assert!(repaired.has_valid_cached_cert("TEAM123", 1_700_000_000));
+    }
+
+    #[test]
+    fn saved_account_info_carries_per_account_cert_fields() {
+        let store = MemoryKeychainStore::new();
+        let mut alice = load_or_create_user_state(&store, "alice@example.com").unwrap();
+        alice.cached_cert_pem = Some("CERT-A".into());
+        alice.cached_key_pem = Some("KEY-A".into());
+        alice.cert_serial = Some("AA:BB:01".into());
+        alice.cert_team_id = Some("TEAMA".into());
+        alice.cert_expiry_epoch = Some(2_000_000_000);
+        save_user_state(&store, &alice).unwrap();
+
+        let mut bob = load_or_create_user_state(&store, "bob@example.com").unwrap();
+        bob.allow_cert_rotation = true;
+        save_user_state(&store, &bob).unwrap();
+
+        let accounts = list_saved_accounts(&store).unwrap();
+        let a = accounts.iter().find(|x| x.apple_id == "alice@example.com").unwrap();
+        assert_eq!(a.cert_serial.as_deref(), Some("AA:BB:01"));
+        assert_eq!(a.cert_team_id.as_deref(), Some("TEAMA"));
+        assert_eq!(a.cert_expiry_epoch, Some(2_000_000_000));
+        assert!(!a.allow_cert_rotation);
+
+        let b = accounts.iter().find(|x| x.apple_id == "bob@example.com").unwrap();
+        assert!(b.cert_serial.is_none());
+        assert!(b.allow_cert_rotation);
+        // Removing alice must not touch bob's cert slot.
+        remove_saved_account(&store, "alice@example.com").unwrap();
+        let after = list_saved_accounts(&store).unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(after[0].allow_cert_rotation);
+    }
+
+    #[test]
+    fn cert_status_verdicts_cover_ready_foreign_replace_and_stale() {
+        use crate::developer::portal::DevelopmentCertificateInfo;
+
+        let live = |serial: &str, machine: &str, ours: bool| DevelopmentCertificateInfo {
+            serial_number: serial.to_string(),
+            name: "Apple Development".to_string(),
+            machine_name: machine.to_string(),
+            expiration_date: "2030-01-01".to_string(),
+            status_code: 0,
+            is_zerostore: ours,
+        };
+
+        let mut state = UserAccountState::new_isolated("friend@example.com");
+
+        // Slot free -> mint.
+        let s = build_cert_status(&state, "TEAMF", Some(vec![]));
+        assert_eq!(s.verdict, "mint");
+
+        // Foreign-owned slot + cert lock -> foreign.
+        let s = build_cert_status(
+            &state,
+            "TEAMF",
+            Some(vec![live("FF:01", "SideStore", false)]),
+        );
+        assert_eq!(s.verdict, "foreign");
+        assert!(s.message.contains("FF:01"));
+
+        // Rotation unlocked -> replace.
+        state.allow_cert_rotation = true;
+        let s = build_cert_status(
+            &state,
+            "TEAMF",
+            Some(vec![live("FF:01", "SideStore", false)]),
+        );
+        assert_eq!(s.verdict, "replace");
+
+        // Cached cert confirmed live -> ready.
+        state.allow_cert_rotation = false;
+        state.cert_serial = Some("AA BB 02".into());
+        state.cert_team_id = Some("TEAMF".into());
+        let s = build_cert_status(&state, "TEAMF", Some(vec![live("aabb02", "ZeroStore", true)]));
+        assert_eq!(s.verdict, "ready");
+
+        // Cached cert gone + lock on -> stale.
+        let s = build_cert_status(
+            &state,
+            "TEAMF",
+            Some(vec![live("FF:01", "SideStore", false)]),
+        );
+        assert_eq!(s.verdict, "stale");
+
+        // Portal unreachable -> offline.
+        let s = build_cert_status(&state, "TEAMF", None);
+        assert_eq!(s.verdict, "offline");
     }
 
     #[test]
