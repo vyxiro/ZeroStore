@@ -726,6 +726,64 @@ final class ZeroStoreService: ObservableObject {
         }
     }
 
+    /// Installs an IPA via the active connection; if legacy `lockdownd` AFC drops
+    /// with a TLS/EOF/reset error and a `.rppairing` record is imported, retries
+    /// automatically over RemotePairing + CDTunnel + RSD (`com.apple.afc.shim.remote`)
+    /// and remembers the working RSD port for future installs/refreshes.
+    private func installIPAWithRSDFallback(
+        engine: ZeroStoreEngine,
+        conn: (bytes: Data, endpoint: String),
+        ipaPath: String,
+        callback: InstallProgressCallback?
+    ) async throws {
+        do {
+            try await engine.installIpa(
+                pairingBytes: conn.bytes,
+                loopbackIp: conn.endpoint,
+                ipaPath: ipaPath,
+                callback: callback
+            )
+            return
+        } catch {
+            guard let rp = remotePairingBytes, conn.bytes != rp else {
+                throw error
+            }
+            let primaryMsg = error.localizedDescription
+            let lower = primaryMsg.lowercased()
+            let shouldFallbackToRSD =
+                lower.contains("unexpected_eof")
+                || lower.contains("close_notify")
+                || lower.contains("unexpected eof")
+                || lower.contains("os error 54")
+                || lower.contains("connection reset")
+                || lower.contains("broken pipe")
+                || lower.contains("service tls handshake")
+            guard shouldFallbackToRSD else {
+                throw error
+            }
+
+            progressStage = "Retrying over RemotePairing + RSD…"
+            guard let port = await RemotePairingDiscovery.discoverPort() else {
+                throw ZeroStoreError.DeviceInstall(
+                    message: "\(primaryMsg) | RSD fallback unavailable: _remotepairing._tcp service not found (keep Wi-Fi on with VPN connected)."
+                )
+            }
+            do {
+                try await engine.installIpa(
+                    pairingBytes: rp,
+                    loopbackIp: "\(loopbackIP):\(port)",
+                    ipaPath: ipaPath,
+                    callback: callback
+                )
+                activeRemotePairingPort = port
+            } catch {
+                throw ZeroStoreError.DeviceInstall(
+                    message: "\(primaryMsg) | RSD fallback failed (\(loopbackIP):\(port)): \(error.localizedDescription)"
+                )
+            }
+        }
+    }
+
     private func activeDeviceConnection() async -> (bytes: Data, endpoint: String)? {
         if let port = activeRemotePairingPort, let rp = remotePairingBytes {
             return (rp, "\(loopbackIP):\(port)")
@@ -1272,9 +1330,9 @@ final class ZeroStoreService: ObservableObject {
             }
             progressPercent = 0.60
             progressStage = "Installing \(signedMeta.appName)..."
-            try await engine.installIpa(
-                pairingBytes: conn.bytes,
-                loopbackIp: conn.endpoint,
+            try await installIPAWithRSDFallback(
+                engine: engine,
+                conn: conn,
                 ipaPath: signedPath.path,
                 callback: cb
             )
@@ -1472,9 +1530,9 @@ final class ZeroStoreService: ObservableObject {
                         }
                     }
                 }
-                try await engine.installIpa(
-                    pairingBytes: conn.bytes,
-                    loopbackIp: conn.endpoint,
+                try await installIPAWithRSDFallback(
+                    engine: engine,
+                    conn: conn,
                     ipaPath: outURL.path,
                     callback: installCB
                 )
