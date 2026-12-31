@@ -209,6 +209,21 @@ impl DeveloperPortalClient {
         Ok(teams)
     }
 
+    /// Whether `team_id` is in this account's live team list. Never trusts a
+    /// caller-supplied team ID blindly: presenting another account's team
+    /// (e.g. your own `M867DGWAJ8` while signed in as a friend) makes Apple
+    /// return `3170 Unable to find a team… to which you belong`.
+    pub async fn team_belongs_to_account(&self, apple_id: &str, team_id: &str) -> bool {
+        let t = team_id.trim();
+        if t.is_empty() {
+            return false;
+        }
+        match self.list_teams(apple_id).await {
+            Ok(teams) => teams.iter().any(|x| x.team_id == t),
+            Err(_) => false,
+        }
+    }
+
     pub fn select_team(&self, apple_id: &str, team_id: &str) -> Result<()> {
         let mut state = load_or_create_user_state(self.keychain.as_ref(), apple_id)?;
         state.selected_team_id = if team_id.trim().is_empty() {

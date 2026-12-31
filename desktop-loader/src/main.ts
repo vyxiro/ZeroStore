@@ -432,6 +432,9 @@ async function loadSavedAccounts() {
         try {
           const switched = await invoke<SavedAccountInfo>("switch_account", { appleId: acc.apple_id });
           activeAppleId = switched.apple_id;
+          // Drop the previous account's team immediately — loadTeams() will
+          // re-pick this account's own team (prevents 3170 cross-account leak).
+          selectedTeamId = switched.selected_team_id ?? null;
           hasValidSession = switched.has_valid_session;
           syncAuthDisplay(switched.apple_id, switched.has_valid_session);
           el<HTMLInputElement>("auth-email").value = switched.apple_id;
@@ -506,15 +509,19 @@ async function loadTeams() {
   try {
     const teams = await invoke<DeveloperTeam[]>("list_teams", { appleId: activeAppleId });
     const sel = el<HTMLSelectElement>("team-select");
-    sel.innerHTML = "";
-    for (const t of teams) {
-      const opt = document.createElement("option");
-      opt.value = t.team_id;
-      opt.textContent = `${t.name} (${t.is_free_personal ? "Personal Team • Free" : t.team_type})`;
-      sel.appendChild(opt);
-      if (t.selected || !selectedTeamId) {
-        selectedTeamId = t.team_id;
-      }
+    sel.innerHTML = teams
+      .map(
+        (t) =>
+          `<option value="${escapeHtml(t.team_id)}">${escapeHtml(t.name)} (${t.is_free_personal ? "Personal Team • Free" : escapeHtml(t.team_type)})</option>`,
+      )
+      .join("");
+    // Per-account team: never carry the previous account's team ID over.
+    // A stale ID (e.g. your own team while signed in as a friend) makes
+    // Apple return 3170 "Unable to find a team… to which you belong".
+    const belongs = selectedTeamId && teams.some((t) => t.team_id === selectedTeamId);
+    if (!belongs) {
+      const picked = teams.find((t) => t.selected) ?? teams[0];
+      selectedTeamId = picked ? picked.team_id : null;
     }
     if (selectedTeamId) sel.value = selectedTeamId;
     el("team-picker-wrap").classList.toggle("hidden", teams.length === 0);
@@ -649,6 +656,8 @@ el("btn-auth-signin").addEventListener("click", async () => {
     const savePassword = el<HTMLInputElement>("toggle-save-creds").checked;
     const res = await invoke<AuthResult>("sign_in", { appleId, password, savePassword });
     activeAppleId = res.apple_id;
+    // New/different account: forget the previous account's team selection.
+    selectedTeamId = null;
     if (res.status === "TwoFactorRequired") {
       hasValidSession = false;
       closeModal("modal-auth");

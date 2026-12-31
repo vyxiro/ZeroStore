@@ -299,7 +299,7 @@ pub async fn sideload_ipa(
         .to_string();
 
     emit_progress(&app, "sideload-progress", 15, "Resolving developer team...");
-    let resolved_team = resolve_team_id(&state, &apple_id, team_id).await?;
+    let resolved_team = resolve_team_id(&app, &state, &apple_id, team_id).await?;
     let dev_name = resolve_device_name(&udid).await;
 
     emit_progress(
@@ -479,7 +479,7 @@ pub async fn bootstrap_zerostore(
         .unwrap_or_else(|| meta.bundle_id.clone());
 
     emit_progress(&app, "bootstrap-progress", 25, "Selecting Personal Free Team & reconciling cert...");
-    let resolved_team = resolve_team_id(&state, &apple_id, team_id).await?;
+    let resolved_team = resolve_team_id(&app, &state, &apple_id, team_id).await?;
     let dev_name = resolve_device_name(&udid).await;
 
     // Cert pre-flight for this exact account/team. A foreign-owned slot with
@@ -962,22 +962,45 @@ async fn download_zerostore_from_source(source_url: &str) -> Result<PathBuf, Str
 }
 
 async fn resolve_team_id(
+    app: &AppHandle,
     state: &DesktopAppState,
     apple_id: &str,
     explicit: Option<String>,
 ) -> Result<String, String> {
-    if let Some(tid) = explicit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(tid.to_string());
-    }
+    // Always validate against THIS account's live teams. The UI keeps a
+    // single `selectedTeamId` variable across account switches, so a stale
+    // team from the previous account (e.g. your own team while logged in as
+    // your friend) would otherwise be sent to Apple -> error 3170.
     let teams = state
         .engine
         .list_teams(apple_id.to_string())
         .await
         .map_err(|e| e.to_string())?;
-    teams
+    if teams.is_empty() {
+        return Err("No Apple Developer teams available for this Apple ID".to_string());
+    }
+    if let Some(tid) = explicit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if teams.iter().any(|t| t.team_id == tid) {
+            return Ok(tid.to_string());
+        }
+        let fallback = teams
+            .first()
+            .map(|t| t.team_id.clone())
+            .unwrap_or_default();
+        emit_progress(
+            app,
+            "bootstrap-progress",
+            24,
+            &format!(
+                "Team {tid} does not belong to {apple_id} — using this account's team {fallback} instead."
+            ),
+        );
+        return Ok(fallback);
+    }
+    Ok(teams
         .first()
         .map(|t| t.team_id.clone())
-        .ok_or_else(|| "No Apple Developer teams available for this Apple ID".to_string())
+        .unwrap_or_default())
 }
 
 async fn resolve_device_name(udid: &str) -> String {
