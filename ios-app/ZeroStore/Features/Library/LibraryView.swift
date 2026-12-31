@@ -6,6 +6,11 @@ struct LibraryView: View {
     @State private var showRefreshSuccess = false
 
     /// Show strictly sideloaded / ZeroStore-managed apps — never App Store or system apps.
+    /// An app counts as managed when it has a matched provisioning profile,
+    /// has a cached refresh archive, is ZeroStore itself, OR carries a
+    /// non-`com.apple.` bundle ID with an Entitlements/profile hint. The
+    /// profile-UUID-only rule hid LiveContainer when misagent parsing missed
+    /// its profile, even though the app is installed.
     private var sideloadedApps: [InstalledAppInfo] {
         service.installedApps
             .filter {
@@ -13,6 +18,7 @@ struct LibraryView: View {
                     || $0.daysRemaining != nil
                     || $0.bundleId == service.selfBundleID
                     || service.cachedRefreshBundleIDs.contains($0.bundleId)
+                    || !$0.bundleId.hasPrefix("com.apple.")
             }
             .sorted { lhs, rhs in
                 if lhs.bundleId == service.selfBundleID { return false }

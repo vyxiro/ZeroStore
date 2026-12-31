@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,8 +8,9 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use serde::{Deserialize, Serialize};
-use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::{mpsc, watch};
 
 use crate::auth::keychain::KeychainStore;
 use crate::error::{Result, ZeroStoreError};
@@ -152,6 +154,250 @@ pub fn reflect_ipv4_packet(pkt: &mut [u8]) -> bool {
     true
 }
 
+/// Parses the TCP header fields needed for loopback forwarding. Returns
+/// `(src_ip, src_port, dst_ip, dst_port, seq, ack, flags, payload_offset)`
+/// or `None` if `pkt` is not a well-formed IPv4/TCP packet.
+fn parse_ipv4_tcp(pkt: &[u8]) -> Option<([u8; 4], u16, [u8; 4], u16, u32, u32, u8, usize)> {
+    if pkt.len() < 40 {
+        return None;
+    }
+    if (pkt[0] >> 4) != 4 || pkt[9] != 6 {
+        return None;
+    }
+    let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || pkt.len() < ihl + 20 {
+        return None;
+    }
+    let mut src = [0u8; 4];
+    let mut dst = [0u8; 4];
+    src.copy_from_slice(&pkt[12..16]);
+    dst.copy_from_slice(&pkt[16..20]);
+    let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+    let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+    let seq = u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
+    let ack = u32::from_be_bytes([pkt[ihl + 8], pkt[ihl + 9], pkt[ihl + 10], pkt[ihl + 11]]);
+    let data_offset = ((pkt[ihl + 12] >> 4) as usize) * 4;
+    let flags = pkt[ihl + 13];
+    if data_offset < 20 || pkt.len() < ihl + data_offset {
+        return None;
+    }
+    Some((src, src_port, dst, dst_port, seq, ack, flags, ihl + data_offset))
+}
+
+/// One forwarded TCP flow: client = tunnel side (`10.7.0.2:SPORT`), upstream
+/// = real local socket to `127.0.0.1:DPORT`.
+struct FwdFlow {
+    /// Write half of the upstream socket (reader lives in its own task).
+    stream: Option<tokio::io::WriteHalf<TcpStream>>,
+    /// Next upstream sequence number we expect the client to acknowledge.
+    snd_una: u32,
+    /// Next sequence number to send upstream→client.
+    snd_nxt: u32,
+    fin_from_client: bool,
+    fin_from_server: bool,
+    client_fin_seq: u32,
+}
+
+/// Builds an IPv4/TCP packet `src→dst` with correct checksums.
+fn build_tcp_packet(
+    src: [u8; 4],
+    dst: [u8; 4],
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let tcp_len = 20 + payload.len();
+    let total_len = 20 + tcp_len;
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45;
+    pkt[1] = 0;
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[4..6].copy_from_slice(&1u16.to_be_bytes());
+    pkt[6] = 0x40;
+    pkt[7] = 0;
+    pkt[8] = 64;
+    pkt[9] = 6;
+    pkt[12..16].copy_from_slice(&src);
+    pkt[16..20].copy_from_slice(&dst);
+    // IPv4 checksum
+    let mut sum: u32 = 0;
+    for i in (0..20).step_by(2) {
+        sum += u16::from_be_bytes([pkt[i], pkt[i + 1]]) as u32;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let ip_cksum = !(sum as u16);
+    pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+    // TCP header
+    pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+    pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+    pkt[28..32].copy_from_slice(&ack.to_be_bytes());
+    pkt[32] = 0x50;
+    pkt[33] = flags;
+    pkt[34..36].copy_from_slice(&0x4000u16.to_be_bytes()); // window 16384
+    pkt[40..40 + payload.len()].copy_from_slice(payload);
+    // TCP checksum over pseudo-header
+    let mut tsum: u32 = 0;
+    let mut add16 = |a: u16, b: u32| b + a as u32;
+    for i in (0..4).step_by(2) {
+        tsum = add16(u16::from_be_bytes([src[i], src[i + 1]]), tsum);
+    }
+    for i in (0..4).step_by(2) {
+        tsum = add16(u16::from_be_bytes([dst[i], dst[i + 1]]), tsum);
+    }
+    tsum += 6u32;
+    tsum += tcp_len as u32;
+    for i in (0..tcp_len).step_by(2) {
+        let hi = pkt[20 + i];
+        let lo = if 20 + i + 1 < pkt.len() { pkt[20 + i + 1] } else { 0 };
+        tsum += u16::from_be_bytes([hi, lo]) as u32;
+    }
+    while (tsum >> 16) != 0 {
+        tsum = (tsum & 0xffff) + (tsum >> 16);
+    }
+    let tcp_cksum = !(tsum as u16);
+    pkt[36..38].copy_from_slice(&tcp_cksum.to_be_bytes());
+    pkt
+}
+
+/// Handles one decrypted tunnel packet. Returns `true` when it was consumed
+/// as forwarded TCP (SYN/data/FIN/RST for a `10.7.0.1` destination) so the
+/// caller must not also reflect it. Non-TCP (ICMP/UDP) returns `false` and
+/// falls back to reflection.
+async fn handle_forwarded_packet(
+    pkt: &[u8],
+    flows: &mut HashMap<(u16, u16), FwdFlow>,
+    tunn: &mut Tunn,
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    up_tx: &mpsc::UnboundedSender<(u16, u16, Vec<u8>, bool)>,
+) -> bool {
+    let Some((_src, sport, dst, dport, seq, ack, flags, payload_off)) = parse_ipv4_tcp(pkt) else {
+        return false;
+    };
+    if dst != [10, 7, 0, 1] {
+        return false;
+    }
+    let key = (sport, dport);
+    let is_syn = flags & TCP_SYN != 0 && flags & TCP_ACK == 0;
+    let is_rst = flags & TCP_RST != 0;
+    let is_fin = flags & TCP_FIN != 0;
+    let payload = &pkt[payload_off..];
+
+    let send_pkt = |pkt: &[u8], tunn: &mut Tunn, enc_buf: &mut [u8]| -> Option<Vec<u8>> {
+        match tunn.encapsulate(pkt, enc_buf) {
+            TunnResult::WriteToNetwork(data) => Some(data.to_vec()),
+            _ => None,
+        }
+    };
+
+    if is_syn && !flows.contains_key(&key) {
+        // New flow: connect upstream, synthesize SYN-ACK.
+        let target: SocketAddr = ([127, 0, 0, 1], dport).into();
+        let stream = match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(target)).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                // RST-ACK back to the client.
+                let rst = build_tcp_packet([10, 7, 0, 1], [10, 7, 0, 2], dport, sport, 0, seq.wrapping_add(1), TCP_RST | TCP_ACK, &[]);
+                let mut enc = vec![0u8; 4096];
+                if let Some(data) = send_pkt(&rst, tunn, &mut enc) {
+                    let _ = socket.send_to(&data, peer).await;
+                }
+                return true;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let server_isn = 0x1000_0000u32.wrapping_add((sport as u32) << 8).wrapping_add(dport as u32);
+        let mut flow = FwdFlow {
+            stream: None,
+            snd_una: seq.wrapping_add(1),
+            snd_nxt: server_isn.wrapping_add(1),
+            fin_from_client: false,
+            fin_from_server: false,
+            client_fin_seq: 0,
+        };
+        // Reader task: upstream → tunnel via channel. Split the stream so the
+        // write half stays usable by the forwarding loop.
+        let (mut reader, writer) = tokio::io::split(stream);
+        flow.stream = Some(writer);
+        let tx = up_tx.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) => {
+                        let _ = tx.send((sport, dport, Vec::new(), true));
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx.send((sport, dport, buf[..n].to_vec(), false)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tx.send((sport, dport, Vec::new(), true));
+                        break;
+                    }
+                }
+            }
+        });
+        let synack = build_tcp_packet([10, 7, 0, 1], [10, 7, 0, 2], dport, sport, server_isn, seq.wrapping_add(1), TCP_SYN | TCP_ACK, &[]);
+        flows.insert(key, flow);
+        let mut enc = vec![0u8; 4096];
+        if let Some(data) = send_pkt(&synack, tunn, &mut enc) {
+            let _ = socket.send_to(&data, peer).await;
+        }
+        return true;
+    }
+
+    let Some(flow) = flows.get_mut(&key) else {
+        return false;
+    };
+
+    if is_rst {
+        flows.remove(&key);
+        return true;
+    }
+
+    // ACK tracking (client ack of our data).
+    if flags & TCP_ACK != 0 {
+        flow.snd_una = ack;
+    }
+
+    if !payload.is_empty() {
+        if let Some(stream) = flow.stream.as_mut() {
+            let _ = stream.write_all(payload).await;
+        }
+    }
+
+    if is_fin {
+        flow.fin_from_client = true;
+        flow.client_fin_seq = seq.wrapping_add(payload.len() as u32);
+        // ACK the FIN.
+        let ackpkt = build_tcp_packet(
+            [10, 7, 0, 1], [10, 7, 0, 2], dport, sport,
+            flow.snd_nxt, flow.client_fin_seq.wrapping_add(1), TCP_ACK, &[],
+        );
+        let mut enc = vec![0u8; 4096];
+        if let Some(data) = send_pkt(&ackpkt, tunn, &mut enc) {
+            let _ = socket.send_to(&data, peer).await;
+        }
+    }
+
+    true
+}
+
+const TCP_FIN: u8 = 0x01;
+const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
+const TCP_PSH: u8 = 0x08;
+const TCP_ACK: u8 = 0x10;
+
 /// Pure-Rust, MIT/BSD-3-compatible WireGuard loopback proxy server (`EMProxy` replacement).
 /// Listens on `127.0.0.1:51820` UDP inside ZeroStore so any user worldwide can install the
 /// official **WireGuard** app from the App Store, import `ZeroStore.conf`, and refresh apps
@@ -231,11 +477,54 @@ impl WireGuardLoopbackServer {
             let mut ticker = tokio::time::interval(Duration::from_millis(250));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+            // Forwarded TCP flows keyed by (src_port, dst_port).
+            let mut flows: HashMap<(u16, u16), FwdFlow> = HashMap::new();
+            // Server→client bytes produced by reader tasks, drained each select
+            // pass and encapsulated back into the tunnel.
+            let (up_tx, mut up_rx) = mpsc::unbounded_channel::<(u16, u16, Vec<u8>, bool)>();
+
             loop {
                 tokio::select! {
                     changed = rx.changed() => {
                         if changed.is_err() || *rx.borrow() {
                             break;
+                        }
+                    }
+                    up = up_rx.recv() => {
+                        if let Some((sport, dport, data, eof)) = up {
+                            let Some(peer) = last_peer else { continue };
+                            let entry = flows.get_mut(&(sport, dport));
+                            let Some(flow) = entry else { continue };
+                            if eof {
+                                let pkt = if !data.is_empty() {
+                                    let p = build_tcp_packet(
+                                        [10,7,0,1], [10,7,0,2], dport, sport,
+                                        flow.snd_nxt, flow.snd_una, TCP_FIN|TCP_ACK, &data,
+                                    );
+                                    flow.snd_nxt = flow.snd_nxt.wrapping_add(data.len() as u32 + 1);
+                                    p
+                                } else {
+                                    let p = build_tcp_packet(
+                                        [10,7,0,1], [10,7,0,2], dport, sport,
+                                        flow.snd_nxt, flow.snd_una, TCP_FIN|TCP_ACK, &[],
+                                    );
+                                    flow.snd_nxt = flow.snd_nxt.wrapping_add(1);
+                                    p
+                                };
+                                flow.fin_from_server = true;
+                                if let TunnResult::WriteToNetwork(reply) = tunn.encapsulate(&pkt, &mut enc_buf) {
+                                    let _ = socket.send_to(reply, peer).await;
+                                }
+                            } else if !data.is_empty() {
+                                let pkt = build_tcp_packet(
+                                    [10,7,0,1], [10,7,0,2], dport, sport,
+                                    flow.snd_nxt, flow.snd_una, TCP_PSH|TCP_ACK, &data,
+                                );
+                                flow.snd_nxt = flow.snd_nxt.wrapping_add(data.len() as u32);
+                                if let TunnResult::WriteToNetwork(reply) = tunn.encapsulate(&pkt, &mut enc_buf) {
+                                    let _ = socket.send_to(reply, peer).await;
+                                }
+                            }
                         }
                     }
                     recv = socket.recv_from(&mut udp_buf) => {
@@ -256,9 +545,13 @@ impl WireGuardLoopbackServer {
                                 }
                             }
                             TunnResult::WriteToTunnelV4(pkt, _) => {
-                                if reflect_ipv4_packet(pkt) {
+                                // Copy out: dec_buf is reused below.
+                                let pkt_owned: Vec<u8> = pkt.to_vec();
+                                if handle_forwarded_packet(&pkt_owned, &mut flows, &mut tunn, &socket, peer, &up_tx).await {
+                                    // handled as TCP forward
+                                } else if reflect_ipv4_packet(&mut dec_buf[..pkt_owned.len()]) {
                                     if let TunnResult::WriteToNetwork(reply) =
-                                        tunn.encapsulate(pkt, &mut enc_buf)
+                                        tunn.encapsulate(&dec_buf[..pkt_owned.len()], &mut enc_buf)
                                     {
                                         let _ = socket.send_to(reply, peer).await;
                                     }
@@ -311,6 +604,44 @@ mod tests {
             sum = (sum & 0xffff) + (sum >> 16);
         }
         !(sum as u16)
+    }
+
+    #[test]
+    fn builds_and_parses_tcp_packets_with_valid_checksums() {
+        let pkt = build_tcp_packet(
+            [10, 7, 0, 1],
+            [10, 7, 0, 2],
+            62078,
+            51234,
+            1000,
+            2000,
+            TCP_PSH | TCP_ACK,
+            b"hello",
+        );
+        // IPv4 checksum must validate to zero.
+        let mut sum: u32 = 0;
+        for i in (0..20).step_by(2) {
+            sum += u16::from_be_bytes([pkt[i], pkt[i + 1]]) as u32;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        assert_eq!(!(sum as u16), 0, "IPv4 checksum should fold to zero");
+
+        let (src, sport, dst, dport, seq, ack, flags, off) = parse_ipv4_tcp(&pkt).unwrap();
+        assert_eq!(src, [10, 7, 0, 1]);
+        assert_eq!(sport, 62078);
+        assert_eq!(dst, [10, 7, 0, 2]);
+        assert_eq!(dport, 51234);
+        assert_eq!(seq, 1000);
+        assert_eq!(ack, 2000);
+        assert_eq!(flags, TCP_PSH | TCP_ACK);
+        assert_eq!(&pkt[off..], b"hello");
+
+        // Non-TCP must not parse as forwardable.
+        let mut icmp = pkt.clone();
+        icmp[9] = 1;
+        assert!(parse_ipv4_tcp(&icmp).is_none());
     }
 
     #[test]

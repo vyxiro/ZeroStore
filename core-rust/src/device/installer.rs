@@ -1069,12 +1069,21 @@ pub async fn list_installed_apps_with_expiry(
                     describe_idevice_error(&e)
                 ),
             })?;
-        let apps = inst_client
+        // Query BOTH app types: some sideloaded apps (e.g. LiveContainer
+        // installed via certain flows) come back under "Any"/system-scoped
+        // listings rather than "User", and a User-only query silently
+        // drops them from My Apps even though they are installed.
+        let mut apps = inst_client
             .get_apps(Some("User"), None)
             .await
             .map_err(|e| ZeroStoreError::DeviceInstall {
                 message: format!("Failed querying installed apps: {e}"),
             })?;
+        if let Ok(extra) = inst_client.get_apps(Some("Any"), None).await {
+            for (bid, info) in extra {
+                apps.entry(bid).or_insert(info);
+            }
+        }
         let mut profiles_map: BTreeMap<String, (String, i64)> = BTreeMap::new();
         if let Ok(mut misagent) = rsd.connect::<MisagentClient>(&mut handle).await {
             if let Ok(profiles) = misagent.copy_all().await {
@@ -1095,12 +1104,17 @@ pub async fn list_installed_apps_with_expiry(
                 message: format!("Failed connecting to installation_proxy: {e}"),
             })?;
 
-        let apps = inst_client
+        let mut apps = inst_client
             .get_apps(Some("User"), None)
             .await
             .map_err(|e| ZeroStoreError::DeviceInstall {
                 message: format!("Failed querying installed apps: {e}"),
             })?;
+        if let Ok(extra) = inst_client.get_apps(Some("Any"), None).await {
+            for (bid, info) in extra {
+                apps.entry(bid).or_insert(info);
+            }
+        }
 
         // Map AppID prefix / bundle ID suffix -> (UUID, ExpirationEpoch) via misagent
         let mut profiles_map: BTreeMap<String, (String, i64)> = BTreeMap::new();
@@ -1135,7 +1149,8 @@ pub async fn list_installed_apps_with_expiry(
             .to_string();
 
         let matched_profile = profile_expiry_by_bundle.iter().find(|(app_id, _)| {
-            app_id.ends_with(&format!(".{bundle_id}")) || app_id.as_str() == bundle_id
+            !app_id.is_empty()
+                && (app_id.ends_with(&format!(".{bundle_id}")) || app_id.as_str() == bundle_id)
         });
 
         let (profile_uuid, expires_at_epoch, days_remaining) = match matched_profile {
@@ -2164,13 +2179,25 @@ fn parse_profile_summary(profile_bytes: &[u8]) -> Option<(String, String, i64)> 
         .ok()?
         .into_dictionary()?;
 
-    let uuid = dict.get("UUID")?.as_string()?.to_string();
-    let app_id = dict
-        .get("Entitlements")?
-        .as_dictionary()?
-        .get("application-identifier")?
-        .as_string()?
-        .to_string();
+    let uuid = dict.get("UUID").and_then(|v| v.as_string()).unwrap_or("").to_string();
+    let entitlements = dict
+        .get("Entitlements")
+        .and_then(|v| v.as_dictionary());
+    let mut app_id = entitlements
+        .and_then(|e| e.get("application-identifier"))
+        .and_then(|v| v.as_string())
+        .map(str::to_string)
+        .unwrap_or_default();
+    if app_id.is_empty() {
+        // Fallbacks used by some provisioning tools (LiveContainer etc.):
+        // AppIDName / application-identifier variants, else empty (matched
+        // by bundle-ID suffix search in the caller, never fatal).
+        app_id = dict
+            .get("AppIDName")
+            .and_then(|v| v.as_string())
+            .map(str::to_string)
+            .unwrap_or_default();
+    }
 
     let exp_date = dict.get("ExpirationDate")?.as_date()?;
     let system_time: std::time::SystemTime = exp_date.into();
