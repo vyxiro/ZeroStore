@@ -300,11 +300,39 @@ async fn start_lockdown_session_with_fallback(
     }
 }
 
+/// Wraps a connected service client together with its lockdownd control
+/// socket. idevice's stock `IdeviceService::connect` keeps the lockdown
+/// client alive in its local scope for the whole call (it is dropped only
+/// after `from_stream`, i.e. after the service socket exists) — but on the
+/// direct-TCP loopback route dropping the control socket immediately after
+/// `StartService` can make lockdownd tear down the just-started service
+/// session, which surfaces as the peer closing the AFC TLS socket mid-write
+/// (`unexpected_eof` without `close_notify`). Holding the lockdown client
+/// next to the service client for the service's whole lifetime mirrors the
+/// stock flow and avoids that teardown.
+pub struct ServiceConnection<T> {
+    client: T,
+    _lockdown: Option<LockdownClient>,
+}
+
+impl<T> std::ops::Deref for ServiceConnection<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.client
+    }
+}
+
+impl<T> std::ops::DerefMut for ServiceConnection<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.client
+    }
+}
+
 /// `IdeviceService::connect` with the `QueryType` handshake and direct
 /// `StartSession` fallback (see above).
 async fn connect_service_with_handshake<T: IdeviceService>(
     provider: &dyn IdeviceProvider,
-) -> std::result::Result<T, idevice::IdeviceError> {
+) -> std::result::Result<ServiceConnection<T>, idevice::IdeviceError> {
     let lockdown = lockdown_with_handshake(provider).await?;
     let pairing_file = provider.get_pairing_file().await?;
     let (mut lockdown, legacy) =
@@ -323,7 +351,12 @@ async fn connect_service_with_handshake<T: IdeviceService>(
     if let Some(udid) = udid_value {
         idevice_conn.set_udid(udid);
     }
-    T::from_stream(idevice_conn).await
+    let client = T::from_stream(idevice_conn).await?;
+    Ok(ServiceConnection {
+        client,
+        // Keep the TLS lockdown session open alongside the service socket.
+        _lockdown: Some(lockdown),
+    })
 }
 
 async fn connect_lockdown(provider: &TcpProvider) -> Result<LockdownClient> {
@@ -1076,12 +1109,86 @@ pub async fn list_installed_apps_with_expiry(
     Ok(results)
 }
 
+/// True for the "peer closed without TLS close_notify" EOF that lockdownd
+/// produces when it drops an established session socket. Matched on the
+/// inner io error text (`unexpected_eof` / `close_notify`) rather than the
+/// variant, because idevice surfaces it as `Socket(io::Error)`.
+fn is_tlseof_drop(e: &idevice::IdeviceError) -> bool {
+    let text = describe_idevice_error(e).to_ascii_lowercase();
+    text.contains("unexpected_eof")
+        || text.contains("close_notify")
+        || text.contains("unexpected eof")
+}
+
+/// Uploads `ipa_bytes` to `remote_path` over AFC in 256 KiB chunks,
+/// verifying the on-device size afterwards. `write_entire` sends 1 MiB
+/// packets; over the loopback route the device-side AFC/TLS stack can drop
+/// the socket mid-packet, which reads back as a rustls `unexpected_eof`
+/// even when every byte already landed. Smaller chunks plus the size check
+/// make a completed-but-unacknowledged upload succeed instead of failing,
+/// and a genuinely truncated file fails here with the byte counts named.
+/// The `ServiceConnection` lockdown guard must stay alive for the whole
+/// upload (see its docs).
+async fn afc_upload_verified(
+    afc: &mut ServiceConnection<AfcClient>,
+    remote_path: &str,
+    ipa_bytes: &[u8],
+) -> std::result::Result<(), idevice::IdeviceError> {
+    if afc.get_file_info("PublicStaging").await.is_err() {
+        afc.mk_dir("PublicStaging").await?;
+    }
+    let mut fd = afc.open(remote_path, AfcFopenMode::WrOnly).await?;
+    const CHUNK: usize = 256 * 1024;
+    let mut write_err: Option<idevice::IdeviceError> = None;
+    let mut offset = 0usize;
+    while offset < ipa_bytes.len() {
+        let end = (offset + CHUNK).min(ipa_bytes.len());
+        match fd.write_entire(&ipa_bytes[offset..end]).await {
+            Ok(()) => offset = end,
+            Err(e) => {
+                write_err = Some(e);
+                break;
+            }
+        }
+    }
+    let close_res = fd.close().await;
+    if write_err.is_none() {
+        close_res?;
+        // Clean close: still confirm the device holds every byte.
+        let info = afc.get_file_info(remote_path).await?;
+        if info.size != ipa_bytes.len() {
+            return Err(idevice::IdeviceError::UnexpectedResponse(format!(
+                "AFC upload truncated: device has {} of {} bytes",
+                info.size,
+                ipa_bytes.len()
+            )));
+        }
+        return Ok(());
+    }
+    let write_err = write_err.expect("write_err set above");
+    if is_tlseof_drop(&write_err) {
+        // The peer may have received everything and only the final
+        // acknowledgement was lost in the drop. The size stat is the truth.
+        match afc.get_file_info(remote_path).await {
+            Ok(info) if info.size == ipa_bytes.len() => return Ok(()),
+            Ok(info) => {
+                return Err(idevice::IdeviceError::UnexpectedResponse(format!(
+                    "AFC upload dropped mid-write after {}/{} bytes (device has {})",
+                    offset,
+                    ipa_bytes.len(),
+                    info.size
+                )));
+            }
+            Err(_) => return Err(write_err),
+        }
+    }
+    Err(write_err)
+}
+
 /// Ensures `PublicStaging` exists (stat-or-create, like idevice's
-/// `ensure_public_staging`) and uploads `ipa_bytes` in one go. Our previous
-/// code ignored `mk_dir` errors: on a device where the directory already
-/// exists AFC replies with an error status, and continuing on that same
-/// socket with `open` then surfaces as a bare `device socket io failed`.
-/// On any failure the caller retries once on a FRESH AFC connection.
+/// `ensure_public_staging`) and uploads `ipa_bytes`. On any failure the
+/// caller retries once on a FRESH AFC connection (fresh lockdown session +
+/// fresh service socket).
 async fn afc_upload_ipa_fresh<P: IdeviceProvider>(
     provider: &P,
     remote_path: &str,
@@ -1096,27 +1203,11 @@ async fn afc_upload_ipa_fresh<P: IdeviceProvider>(
                 continue;
             }
         };
-        // Stat first; only create when missing. Either way a device error
-        // status here fails the attempt and we retry on a clean socket.
-        if afc.get_file_info("PublicStaging").await.is_err() {
-            if let Err(e) = afc.mk_dir("PublicStaging").await {
-                last_err = Some(e);
-                continue;
-            }
-        }
-        let mut fd = match afc.open(remote_path, AfcFopenMode::WrOnly).await {
-            Ok(fd) => fd,
-            Err(e) => {
-                last_err = Some(e);
-                continue;
-            }
-        };
-        let write_res = fd.write_entire(ipa_bytes).await;
-        let close_res = fd.close().await;
-        match write_res.and(close_res) {
+        match afc_upload_verified(&mut afc, remote_path, ipa_bytes).await {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(400)).await;
                 continue;
             }
         }
@@ -1192,11 +1283,56 @@ pub async fn install_ipa_over_loopback(
                     describe_idevice_error(&e)
                 ),
             })?;
-        let write_res = fd.write_entire(&ipa_bytes).await;
+        // Chunked upload with on-device size verification (256 KiB writes;
+        // a lost final ACK after a peer drop still succeeds if size matches).
+        let mut write_err: Option<idevice::IdeviceError> = None;
+        const RSD_CHUNK: usize = 256 * 1024;
+        let mut offset = 0usize;
+        while offset < ipa_bytes.len() {
+            let end = (offset + RSD_CHUNK).min(ipa_bytes.len());
+            match fd.write_entire(&ipa_bytes[offset..end]).await {
+                Ok(()) => offset = end,
+                Err(e) => {
+                    write_err = Some(e);
+                    break;
+                }
+            }
+        }
         let close_res = fd.close().await;
-        write_res.and(close_res).map_err(|e| ZeroStoreError::DeviceInstall {
-            message: format!("AFC write failed: {}", describe_idevice_error(&e)),
-        })?;
+        match write_err {
+            None => {
+                close_res.map_err(|e| ZeroStoreError::DeviceInstall {
+                    message: format!("AFC close failed: {}", describe_idevice_error(&e)),
+                })?;
+            }
+            Some(e) if is_tlseof_drop(&e) => {
+                match afc.get_file_info(&staging_name).await {
+                    Ok(info) if info.size == ipa_bytes.len() => {}
+                    Ok(info) => {
+                        return Err(ZeroStoreError::DeviceInstall {
+                            message: format!(
+                                "AFC upload dropped mid-write after {offset}/{} bytes (device has {})",
+                                ipa_bytes.len(),
+                                info.size
+                            ),
+                        });
+                    }
+                    Err(_) => {
+                        return Err(ZeroStoreError::DeviceInstall {
+                            message: format!(
+                                "AFC write failed: {}",
+                                describe_idevice_error(&e)
+                            ),
+                        });
+                    }
+                }
+            }
+            Some(e) => {
+                return Err(ZeroStoreError::DeviceInstall {
+                    message: format!("AFC write failed: {}", describe_idevice_error(&e)),
+                });
+            }
+        }
         if let Some(cb) = &callback {
             cb.on_progress(45, "Installing via RSD installation_proxy".to_string());
         }
