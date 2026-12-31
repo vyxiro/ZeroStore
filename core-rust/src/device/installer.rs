@@ -1076,6 +1076,62 @@ pub async fn list_installed_apps_with_expiry(
     Ok(results)
 }
 
+/// Ensures `PublicStaging` exists (stat-or-create, like idevice's
+/// `ensure_public_staging`) and uploads `ipa_bytes` in one go. Our previous
+/// code ignored `mk_dir` errors: on a device where the directory already
+/// exists AFC replies with an error status, and continuing on that same
+/// socket with `open` then surfaces as a bare `device socket io failed`.
+/// On any failure the caller retries once on a FRESH AFC connection.
+async fn afc_upload_ipa_fresh<P: IdeviceProvider>(
+    provider: &P,
+    remote_path: &str,
+    ipa_bytes: &[u8],
+) -> Result<()> {
+    let mut last_err: Option<idevice::IdeviceError> = None;
+    for _attempt in 0..2 {
+        let mut afc = match connect_service_with_handshake::<AfcClient>(provider).await {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        // Stat first; only create when missing. Either way a device error
+        // status here fails the attempt and we retry on a clean socket.
+        if afc.get_file_info("PublicStaging").await.is_err() {
+            if let Err(e) = afc.mk_dir("PublicStaging").await {
+                last_err = Some(e);
+                continue;
+            }
+        }
+        let mut fd = match afc.open(remote_path, AfcFopenMode::WrOnly).await {
+            Ok(fd) => fd,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let write_res = fd.write_entire(ipa_bytes).await;
+        let close_res = fd.close().await;
+        match write_res.and(close_res) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        }
+    }
+    Err(ZeroStoreError::DeviceInstall {
+        message: format!(
+            "AFC upload failed for {remote_path}: {}",
+            last_err
+                .as_ref()
+                .map(describe_idevice_error)
+                .unwrap_or_else(|| "unknown error".to_string())
+        ),
+    })
+}
+
 /// Uploads a signed `.ipa` via AFC (`PublicStaging/ZeroStore.ipa`) and installs it via
 /// `installation_proxy` over the local loopback tunnel, reporting live progress percentages.
 pub async fn install_ipa_over_loopback(
@@ -1099,13 +1155,6 @@ pub async fn install_ipa_over_loopback(
             cb.on_progress(5, "Opening RemotePairing RSD tunnel".to_string());
         }
         let (mut rsd, mut handle, _) = open_remote_pairing_rsd(pairing_bytes, addr, port).await?;
-        let mut afc = rsd
-            .connect::<AfcClient>(&mut handle)
-            .await
-            .map_err(|e| ZeroStoreError::DeviceInstall {
-                message: format!("RSD AFC connect failed: {}", describe_idevice_error(&e)),
-            })?;
-        let _ = afc.mk_dir("PublicStaging").await;
         let staging_name = format!(
             "PublicStaging/{}",
             ipa_path
@@ -1117,22 +1166,37 @@ pub async fn install_ipa_over_loopback(
             cb.on_progress(15, "Uploading signed IPA via AFC".to_string());
         }
         let ipa_bytes = tokio::fs::read(ipa_path).await?;
+        let mut afc = rsd
+            .connect::<AfcClient>(&mut handle)
+            .await
+            .map_err(|e| ZeroStoreError::DeviceInstall {
+                message: format!("RSD AFC connect failed: {}", describe_idevice_error(&e)),
+            })?;
+        // Stat-or-create then open/write via write_entire (idevice helper parity).
+        if afc.get_file_info("PublicStaging").await.is_err() {
+            afc.mk_dir("PublicStaging").await.map_err(|e| {
+                ZeroStoreError::DeviceInstall {
+                    message: format!(
+                        "AFC mkdir PublicStaging failed: {}",
+                        describe_idevice_error(&e)
+                    ),
+                }
+            })?;
+        }
         let mut fd = afc
             .open(&staging_name, AfcFopenMode::WrOnly)
             .await
             .map_err(|e| ZeroStoreError::DeviceInstall {
-                message: format!("AFC open failed for {staging_name}: {e}"),
+                message: format!(
+                    "AFC open failed for {staging_name}: {}",
+                    describe_idevice_error(&e)
+                ),
             })?;
-        fd.write_all(&ipa_bytes)
-            .await
-            .map_err(|e| ZeroStoreError::DeviceInstall {
-                message: format!("AFC write failed: {e}"),
-            })?;
-        fd.close()
-            .await
-            .map_err(|e| ZeroStoreError::DeviceInstall {
-                message: format!("AFC close failed: {e}"),
-            })?;
+        let write_res = fd.write_entire(&ipa_bytes).await;
+        let close_res = fd.close().await;
+        write_res.and(close_res).map_err(|e| ZeroStoreError::DeviceInstall {
+            message: format!("AFC write failed: {}", describe_idevice_error(&e)),
+        })?;
         if let Some(cb) = &callback {
             cb.on_progress(45, "Installing via RSD installation_proxy".to_string());
         }
@@ -1185,13 +1249,6 @@ async fn upload_and_install_with_provider<P: IdeviceProvider>(
         cb.on_progress(5, "Connecting to device services".to_string());
     }
 
-    let mut afc = connect_service_with_handshake::<AfcClient>(provider)
-        .await
-        .map_err(|e| ZeroStoreError::DeviceInstall {
-            message: format!("AFC connect failed: {e}"),
-        })?;
-
-    let _ = afc.mk_dir("PublicStaging").await;
     let staging_name = format!(
         "PublicStaging/{}",
         ipa_path
@@ -1205,23 +1262,7 @@ async fn upload_and_install_with_provider<P: IdeviceProvider>(
     }
 
     let ipa_bytes = tokio::fs::read(ipa_path).await?;
-    let mut fd = afc
-        .open(&staging_name, AfcFopenMode::WrOnly)
-        .await
-        .map_err(|e| ZeroStoreError::DeviceInstall {
-            message: format!("AFC open failed for {staging_name}: {e}"),
-        })?;
-
-    fd.write_all(&ipa_bytes)
-        .await
-        .map_err(|e| ZeroStoreError::DeviceInstall {
-            message: format!("AFC write failed: {e}"),
-        })?;
-    fd.close()
-        .await
-        .map_err(|e| ZeroStoreError::DeviceInstall {
-            message: format!("AFC close failed: {e}"),
-        })?;
+    afc_upload_ipa_fresh(provider, &staging_name, &ipa_bytes).await?;
 
     if let Some(cb) = &callback {
         cb.on_progress(45, "Installing via installation_proxy".to_string());
