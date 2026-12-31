@@ -313,7 +313,8 @@ pub async fn sideload_ipa(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&meta.app_name)
         .to_string();
-    let bundle = state
+    let mut target_bundle_id = target_bundle_id;
+    let bundle = match state
         .engine
         .prepare_signing_bundle(
             apple_id.clone(),
@@ -321,10 +322,50 @@ pub async fn sideload_ipa(
             udid.clone(),
             dev_name.clone(),
             target_bundle_id.clone(),
-            display_name,
+            display_name.clone(),
         )
         .await
-        .map_err(|e| e.to_string())?;
+    {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            let is_9401 = msg.contains("9401")
+                || lower.contains("not available")
+                || lower.contains("identifier");
+            let already_suffixed = target_bundle_id
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", resolved_team.to_ascii_lowercase()));
+            if is_9401 && custom_bundle_id.is_none() && !already_suffixed {
+                let suffixed = format!(
+                    "{}.{}",
+                    target_bundle_id,
+                    resolved_team.to_ascii_lowercase()
+                );
+                emit_progress(
+                    &app,
+                    "sideload-progress",
+                    26,
+                    &format!("Bundle ID {target_bundle_id} rejected (9401) — retrying as {suffixed}."),
+                );
+                target_bundle_id = suffixed;
+                state
+                    .engine
+                    .prepare_signing_bundle(
+                        apple_id.clone(),
+                        resolved_team.clone(),
+                        udid.clone(),
+                        dev_name.clone(),
+                        target_bundle_id.clone(),
+                        display_name.clone(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else {
+                return Err(msg);
+            }
+        }
+    };
 
     let ext_targets: Vec<ExtensionTarget> = state
         .engine
@@ -482,6 +523,34 @@ pub async fn bootstrap_zerostore(
     let resolved_team = resolve_team_id(&app, &state, &apple_id, team_id).await?;
     let dev_name = resolve_device_name(&udid).await;
 
+    // Per-account bundle ID: the bare `dev.zerostore.app` is registered once
+    // globally (another account's team owns it), so for any other team the
+    // suffixed ID `dev.zerostore.app.<team>` is the only registrable choice.
+    // Decide proactively from the live App ID list instead of failing with
+    // 9401 first and retrying.
+    if explicit_bundle_id.is_none()
+        && !target_bundle_id
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{}", resolved_team.to_ascii_lowercase()))
+    {
+        let existing = state
+            .engine
+            .list_app_ids(apple_id.clone(), resolved_team.clone())
+            .await
+            .unwrap_or_default();
+        let bare_taken = existing.iter().any(|a| a.identifier == target_bundle_id);
+        if bare_taken {
+            let suffixed = format!("{}.{}", target_bundle_id, resolved_team.to_ascii_lowercase());
+            emit_progress(
+                &app,
+                "bootstrap-progress",
+                26,
+                &format!("Bundle ID {target_bundle_id} is taken on this team — using {suffixed}."),
+            );
+            target_bundle_id = suffixed;
+        }
+    }
+
     // Cert pre-flight for this exact account/team. A foreign-owned slot with
     // cert lock ON is the classic "friend logged in, developer error" case:
     // stop here with the owner/serial named, before signing anything.
@@ -559,7 +628,14 @@ pub async fn bootstrap_zerostore(
                     || err.to_ascii_lowercase().contains("not available")
                     || err.to_ascii_lowercase().contains("identifier")) =>
         {
-            target_bundle_id = format!("{}.{}", meta.bundle_id, resolved_team.to_ascii_lowercase());
+            let suffixed = format!("{}.{}", meta.bundle_id, resolved_team.to_ascii_lowercase());
+            emit_progress(
+                &app,
+                "bootstrap-progress",
+                28,
+                &format!("Bundle ID {target_bundle_id} rejected (9401) — retrying as {suffixed}."),
+            );
+            target_bundle_id = suffixed;
             attempt_bundle(target_bundle_id.clone())
                 .await?
         }
