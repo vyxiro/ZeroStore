@@ -267,6 +267,12 @@ async fn start_session_direct(
         }
     }
 
+    // Capture SessionID for parity with `LockdownClient::start_session`.
+    lockdown.session_id = response
+        .get("SessionID")
+        .and_then(|v| v.as_string())
+        .map(String::from);
+
     lockdown.idevice.start_session(pairing_file, false).await
 }
 
@@ -329,29 +335,70 @@ impl<T> std::ops::DerefMut for ServiceConnection<T> {
 }
 
 /// `IdeviceService::connect` with the `QueryType` handshake and direct
-/// `StartSession` fallback (see above).
+/// `StartSession` fallback (see above). Errors include the exact sub-stage
+/// (`lockdownd connect`, `start_session`, `start_service`, `service connect`,
+/// `service TLS handshake`) and inner io/TLS/AFC cause.
 async fn connect_service_with_handshake<T: IdeviceService>(
     provider: &dyn IdeviceProvider,
 ) -> std::result::Result<ServiceConnection<T>, idevice::IdeviceError> {
-    let lockdown = lockdown_with_handshake(provider).await?;
-    let pairing_file = provider.get_pairing_file().await?;
+    let service_name = T::service_name();
+    let lockdown = lockdown_with_handshake(provider).await.map_err(|e| {
+        idevice::IdeviceError::UnexpectedResponse(format!(
+            "connect({service_name}) lockdownd handshake failed: {}",
+            describe_idevice_error(&e)
+        ))
+    })?;
+    let pairing_file = provider.get_pairing_file().await.map_err(|e| {
+        idevice::IdeviceError::UnexpectedResponse(format!(
+            "connect({service_name}) load pairing file failed: {}",
+            describe_idevice_error(&e)
+        ))
+    })?;
     let (mut lockdown, legacy) =
-        start_lockdown_session_with_fallback(provider, lockdown, &pairing_file).await?;
+        start_lockdown_session_with_fallback(provider, lockdown, &pairing_file)
+            .await
+            .map_err(|e| {
+                idevice::IdeviceError::UnexpectedResponse(format!(
+                    "connect({service_name}) lockdownd StartSession failed: {}",
+                    describe_idevice_error(&e)
+                ))
+            })?;
     let udid_value = match lockdown.get_value(Some("UniqueDeviceID"), None).await {
         Ok(v) => v.as_string().map(|s| s.to_string()),
         Err(_) => None,
     };
-    let (port, ssl) = lockdown.start_service(T::service_name()).await?;
-    let mut idevice_conn = provider.connect(port).await?;
+    let (port, ssl) = lockdown.start_service(service_name.as_ref()).await.map_err(|e| {
+        idevice::IdeviceError::UnexpectedResponse(format!(
+            "connect({service_name}) StartService failed: {}",
+            describe_idevice_error(&e)
+        ))
+    })?;
+    let mut idevice_conn = provider.connect(port).await.map_err(|e| {
+        idevice::IdeviceError::UnexpectedResponse(format!(
+            "connect({service_name}) service TCP connect (port {port}, ssl={ssl}) failed: {}",
+            describe_idevice_error(&e)
+        ))
+    })?;
     if ssl {
         idevice_conn
-            .start_session(&provider.get_pairing_file().await?, legacy)
-            .await?;
+            .start_session(&pairing_file, legacy)
+            .await
+            .map_err(|e| {
+                idevice::IdeviceError::UnexpectedResponse(format!(
+                    "connect({service_name}) service TLS handshake (port {port}, ssl=true) failed: {}",
+                    describe_idevice_error(&e)
+                ))
+            })?;
     }
     if let Some(udid) = udid_value {
         idevice_conn.set_udid(udid);
     }
-    let client = T::from_stream(idevice_conn).await?;
+    let client = T::from_stream(idevice_conn).await.map_err(|e| {
+        idevice::IdeviceError::UnexpectedResponse(format!(
+            "connect({service_name}) service init (port {port}, ssl={ssl}) failed: {}",
+            describe_idevice_error(&e)
+        ))
+    })?;
     Ok(ServiceConnection {
         client,
         // Keep the TLS lockdown session open alongside the service socket.
@@ -634,6 +681,10 @@ fn describe_idevice_error(e: &idevice::IdeviceError) -> String {
         idevice::IdeviceError::Plist(plist_err) => format!("plist error: {plist_err}"),
         idevice::IdeviceError::PemParseFailed(pem_err) => format!("PEM parse error: {pem_err}"),
         idevice::IdeviceError::TlsBuilderFailed(tls_err) => format!("TLS setup error: {tls_err}"),
+        idevice::IdeviceError::Afc(afc_err) => {
+            format!("AFC error ({afc_err:?}): {afc_err}")
+        }
+        idevice::IdeviceError::UnexpectedResponse(msg) => msg.clone(),
         _ => e.to_string(),
     }
 }
@@ -1109,118 +1160,389 @@ pub async fn list_installed_apps_with_expiry(
     Ok(results)
 }
 
-/// True for the "peer closed without TLS close_notify" EOF that lockdownd
-/// produces when it drops an established session socket. Matched on the
-/// inner io error text (`unexpected_eof` / `close_notify`) rather than the
-/// variant, because idevice surfaces it as `Socket(io::Error)`.
+/// AFC write chunk size (<= idevice's 1 MiB `MAX_TRANSFER`).
+const AFC_UPLOAD_CHUNK_SIZE: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfcUploadStage {
+    Connect,
+    StatStaging,
+    Mkdir,
+    Open,
+    Write,
+    Close,
+    Verify,
+}
+
+impl AfcUploadStage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::StatStaging => "stat_staging",
+            Self::Mkdir => "mkdir",
+            Self::Open => "open",
+            Self::Write => "write",
+            Self::Close => "close",
+            Self::Verify => "verify",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AfcUploadFailure {
+    stage: AfcUploadStage,
+    offset: usize,
+    total: usize,
+    device_size: Option<usize>,
+    cause: idevice::IdeviceError,
+    detail: Option<String>,
+}
+
+impl AfcUploadFailure {
+    fn is_eof_drop(&self) -> bool {
+        matches!(self.stage, AfcUploadStage::Write | AfcUploadStage::Close)
+            && is_tlseof_drop(&self.cause)
+    }
+
+    fn format_for(&self, remote_path: &str) -> String {
+        let base_cause = self
+            .detail
+            .clone()
+            .unwrap_or_else(|| describe_idevice_error(&self.cause));
+        match (self.stage, self.device_size) {
+            (AfcUploadStage::Write | AfcUploadStage::Close, Some(actual)) => format!(
+                "AFC {} failed for {remote_path} at {}/{} bytes (device has {actual}/{} bytes): {base_cause}",
+                self.stage.as_str(),
+                self.offset,
+                self.total,
+                self.total,
+            ),
+            (AfcUploadStage::Write | AfcUploadStage::Close, None) => format!(
+                "AFC {} failed for {remote_path} at {}/{} bytes: {base_cause}",
+                self.stage.as_str(),
+                self.offset,
+                self.total,
+            ),
+            (AfcUploadStage::Verify, Some(actual)) => format!(
+                "AFC verify failed for {remote_path}: device has {actual}/{} bytes ({base_cause})",
+                self.total,
+            ),
+            _ => format!(
+                "AFC {} failed for {remote_path}: {base_cause}",
+                self.stage.as_str(),
+            ),
+        }
+    }
+}
+
+/// True for a peer TCP/TLS EOF without `close_notify`. Matched on both
+/// `ErrorKind::UnexpectedEof` and inner text because `tokio_rustls` surfaces it
+/// as `Socket(io::Error)`.
 fn is_tlseof_drop(e: &idevice::IdeviceError) -> bool {
+    if matches!(e, idevice::IdeviceError::Socket(io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof)
+    {
+        return true;
+    }
     let text = describe_idevice_error(e).to_ascii_lowercase();
     text.contains("unexpected_eof")
         || text.contains("close_notify")
         || text.contains("unexpected eof")
 }
 
-/// Uploads `ipa_bytes` to `remote_path` over AFC in 256 KiB chunks,
-/// verifying the on-device size afterwards. `write_entire` sends 1 MiB
-/// packets; over the loopback route the device-side AFC/TLS stack can drop
-/// the socket mid-packet, which reads back as a rustls `unexpected_eof`
-/// even when every byte already landed. Smaller chunks plus the size check
-/// make a completed-but-unacknowledged upload succeed instead of failing,
-/// and a genuinely truncated file fails here with the byte counts named.
-/// The `ServiceConnection` lockdown guard must stay alive for the whole
-/// upload (see its docs).
-async fn afc_upload_verified(
-    afc: &mut ServiceConnection<AfcClient>,
+/// Runs `stat_staging -> mkdir -> open -> chunked write (<=1 MiB) -> close -> verify`
+/// on an already-connected `AfcClient`. Never retries `mk_dir` on a socket error
+/// and preserves AFC `Status` errors verbatim (`IdeviceError::Afc`).
+///
+/// NOTE: On a mid-write/close EOF drop, the current `AfcClient` socket is dead;
+/// callers MUST open a **fresh** `AfcClient` to check whether all bytes landed.
+async fn afc_upload_on_client(
+    afc: &mut AfcClient,
     remote_path: &str,
     ipa_bytes: &[u8],
-) -> std::result::Result<(), idevice::IdeviceError> {
-    if afc.get_file_info("PublicStaging").await.is_err() {
-        afc.mk_dir("PublicStaging").await?;
+    remove_existing: bool,
+) -> std::result::Result<(), AfcUploadFailure> {
+    let total = ipa_bytes.len();
+    match afc.get_file_info("PublicStaging").await {
+        Ok(_) => {}
+        Err(idevice::IdeviceError::Afc(idevice::afc::errors::AfcError::ObjectNotFound)) => {
+            match afc.mk_dir("PublicStaging").await {
+                Ok(())
+                | Err(idevice::IdeviceError::Afc(
+                    idevice::afc::errors::AfcError::ObjectExists,
+                )) => {}
+                Err(e) => {
+                    return Err(AfcUploadFailure {
+                        stage: AfcUploadStage::Mkdir,
+                        offset: 0,
+                        total,
+                        device_size: None,
+                        cause: e,
+                        detail: None,
+                    });
+                }
+            }
+        }
+        Err(e) => {
+            return Err(AfcUploadFailure {
+                stage: AfcUploadStage::StatStaging,
+                offset: 0,
+                total,
+                device_size: None,
+                cause: e,
+                detail: None,
+            });
+        }
     }
-    let mut fd = afc.open(remote_path, AfcFopenMode::WrOnly).await?;
-    const CHUNK: usize = 256 * 1024;
+
+    // On retry, remove any partial file left behind by an earlier dropped upload
+    // before reopening with WrOnly (O_WRONLY | O_CREAT | O_TRUNC).
+    if remove_existing {
+        match afc.remove(remote_path).await {
+            Ok(())
+            | Err(idevice::IdeviceError::Afc(idevice::afc::errors::AfcError::ObjectNotFound)) => {}
+            Err(e) => {
+                return Err(AfcUploadFailure {
+                    stage: AfcUploadStage::Open,
+                    offset: 0,
+                    total,
+                    device_size: None,
+                    cause: e,
+                    detail: None,
+                });
+            }
+        }
+    }
+
+    let mut open_payload = (AfcFopenMode::WrOnly as u64).to_le_bytes().to_vec();
+    open_payload.extend_from_slice(remote_path.as_bytes());
+    let open_res = afc
+        .send_op(
+            idevice::afc::opcode::AfcOpcode::FileOpen,
+            open_payload,
+            Vec::new(),
+        )
+        .await
+        .map_err(|e| AfcUploadFailure {
+            stage: AfcUploadStage::Open,
+            offset: 0,
+            total,
+            device_size: None,
+            cause: e,
+            detail: None,
+        })?;
+    if open_res.header_payload.len() < 8 {
+        return Err(AfcUploadFailure {
+            stage: AfcUploadStage::Open,
+            offset: 0,
+            total,
+            device_size: None,
+            cause: idevice::IdeviceError::UnexpectedResponse(
+                "AFC FileOpen response header payload too short for fd".into(),
+            ),
+            detail: None,
+        });
+    }
+    let fd_bytes = open_res.header_payload[..8].to_vec();
+
+    // Send raw AFC FileOpen/Write/FileClose via `send_op` so a peer EOF during
+    // write never trips idevice-0.1.68's `debug_assert!(false)` in
+    // `InnerFileDescriptor::drop` (which panics debug builds when FileClose
+    // fails on an already-closed socket).
     let mut write_err: Option<idevice::IdeviceError> = None;
     let mut offset = 0usize;
-    while offset < ipa_bytes.len() {
-        let end = (offset + CHUNK).min(ipa_bytes.len());
-        match fd.write_entire(&ipa_bytes[offset..end]).await {
-            Ok(()) => offset = end,
+    while offset < total {
+        let end = (offset + AFC_UPLOAD_CHUNK_SIZE).min(total);
+        match afc
+            .send_op(
+                idevice::afc::opcode::AfcOpcode::Write,
+                fd_bytes.clone(),
+                ipa_bytes[offset..end].to_vec(),
+            )
+            .await
+        {
+            Ok(_) => offset = end,
             Err(e) => {
                 write_err = Some(e);
                 break;
             }
         }
     }
-    let close_res = fd.close().await;
-    if write_err.is_none() {
-        close_res?;
-        // Clean close: still confirm the device holds every byte.
-        let info = afc.get_file_info(remote_path).await?;
-        if info.size != ipa_bytes.len() {
-            return Err(idevice::IdeviceError::UnexpectedResponse(format!(
-                "AFC upload truncated: device has {} of {} bytes",
-                info.size,
-                ipa_bytes.len()
-            )));
-        }
-        return Ok(());
+
+    // Close the device-side fd unless the socket is already gone with EOF.
+    let should_close = write_err.as_ref().is_none_or(|e| !is_tlseof_drop(e));
+    let close_res = if should_close {
+        afc.send_op(
+            idevice::afc::opcode::AfcOpcode::FileClose,
+            fd_bytes,
+            Vec::new(),
+        )
+        .await
+        .map(|_| ())
+    } else {
+        Ok(())
+    };
+
+    if let Some(e) = write_err {
+        return Err(AfcUploadFailure {
+            stage: AfcUploadStage::Write,
+            offset,
+            total,
+            device_size: None,
+            cause: e,
+            detail: None,
+        });
     }
-    let write_err = write_err.expect("write_err set above");
-    if is_tlseof_drop(&write_err) {
-        // The peer may have received everything and only the final
-        // acknowledgement was lost in the drop. The size stat is the truth.
-        match afc.get_file_info(remote_path).await {
-            Ok(info) if info.size == ipa_bytes.len() => return Ok(()),
-            Ok(info) => {
-                return Err(idevice::IdeviceError::UnexpectedResponse(format!(
-                    "AFC upload dropped mid-write after {}/{} bytes (device has {})",
-                    offset,
-                    ipa_bytes.len(),
-                    info.size
-                )));
-            }
-            Err(_) => return Err(write_err),
-        }
+    if let Err(e) = close_res {
+        return Err(AfcUploadFailure {
+            stage: AfcUploadStage::Close,
+            offset,
+            total,
+            device_size: None,
+            cause: e,
+            detail: None,
+        });
     }
-    Err(write_err)
+
+    let info = afc
+        .get_file_info(remote_path)
+        .await
+        .map_err(|e| AfcUploadFailure {
+            stage: AfcUploadStage::Verify,
+            offset,
+            total,
+            device_size: None,
+            cause: e,
+            detail: None,
+        })?;
+    if info.size != total {
+        return Err(AfcUploadFailure {
+            stage: AfcUploadStage::Verify,
+            offset,
+            total,
+            device_size: Some(info.size),
+            cause: idevice::IdeviceError::UnexpectedResponse(format!(
+                "size mismatch: expected {total}, got {}",
+                info.size
+            )),
+            detail: Some("size mismatch after clean close".to_string()),
+        });
+    }
+    Ok(())
 }
 
-/// Ensures `PublicStaging` exists (stat-or-create, like idevice's
-/// `ensure_public_staging`) and uploads `ipa_bytes`. On any failure the
-/// caller retries once on a FRESH AFC connection (fresh lockdown session +
-/// fresh service socket).
+/// Checks whether a previous EOF-dropped AFC write/close actually landed every
+/// byte by opening a **fresh** `AfcClient` (never reusing the dead TLS socket).
+async fn verify_remote_size_after_eof<F, Fut>(
+    connect_fresh: &mut F,
+    remote_path: &str,
+    failure: &mut AfcUploadFailure,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+        Output = std::result::Result<ServiceConnection<AfcClient>, idevice::IdeviceError>,
+    >,
+{
+    match connect_fresh().await {
+        Ok(mut fresh_afc) => match fresh_afc.get_file_info(remote_path).await {
+            Ok(info) if info.size == failure.total => return true,
+            Ok(info) => {
+                failure.device_size = Some(info.size);
+                failure.detail = Some(format!(
+                    "{} (truncated before completion)",
+                    describe_idevice_error(&failure.cause)
+                ));
+            }
+            Err(verify_err) => {
+                failure.detail = Some(format!(
+                    "{} (fresh verify stat failed: {})",
+                    describe_idevice_error(&failure.cause),
+                    describe_idevice_error(&verify_err)
+                ));
+            }
+        },
+        Err(conn_err) => {
+            failure.detail = Some(format!(
+                "{} (fresh verify connect failed: {})",
+                describe_idevice_error(&failure.cause),
+                describe_idevice_error(&conn_err)
+            ));
+        }
+    }
+    false
+}
+
+/// Ensures `PublicStaging` exists and uploads `ipa_bytes` with stage-tagged
+/// errors, post-EOF fresh-socket size verification, and one retry on a fresh
+/// AFC connection (removing any partial file left by attempt 1).
+async fn afc_upload_with_connector<F, Fut>(
+    mut connect_fresh: F,
+    remote_path: &str,
+    ipa_bytes: &[u8],
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+        Output = std::result::Result<ServiceConnection<AfcClient>, idevice::IdeviceError>,
+    >,
+{
+    let mut attempt_errors: Vec<String> = Vec::new();
+    for attempt in 0..2 {
+        let mut afc = match connect_fresh().await {
+            Ok(c) => c,
+            Err(e) => {
+                let f = AfcUploadFailure {
+                    stage: AfcUploadStage::Connect,
+                    offset: 0,
+                    total: ipa_bytes.len(),
+                    device_size: None,
+                    cause: e,
+                    detail: None,
+                };
+                attempt_errors.push(format!("attempt {}: {}", attempt + 1, f.format_for(remote_path)));
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                continue;
+            }
+        };
+
+        match afc_upload_on_client(&mut afc, remote_path, ipa_bytes, attempt > 0).await {
+            Ok(()) => return Ok(()),
+            Err(mut f) => {
+                drop(afc);
+                if f.is_eof_drop()
+                    && verify_remote_size_after_eof(&mut connect_fresh, remote_path, &mut f).await
+                {
+                    return Ok(());
+                }
+                attempt_errors.push(format!("attempt {}: {}", attempt + 1, f.format_for(remote_path)));
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+            }
+        }
+    }
+
+    let summary = if attempt_errors.len() == 2 && attempt_errors[0] == attempt_errors[1] {
+        attempt_errors.pop().unwrap_or_default()
+    } else {
+        attempt_errors.join(" | ")
+    };
+    Err(ZeroStoreError::DeviceInstall { message: summary })
+}
+
 async fn afc_upload_ipa_fresh<P: IdeviceProvider>(
     provider: &P,
     remote_path: &str,
     ipa_bytes: &[u8],
 ) -> Result<()> {
-    let mut last_err: Option<idevice::IdeviceError> = None;
-    for _attempt in 0..2 {
-        let mut afc = match connect_service_with_handshake::<AfcClient>(provider).await {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = Some(e);
-                continue;
-            }
-        };
-        match afc_upload_verified(&mut afc, remote_path, ipa_bytes).await {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                continue;
-            }
-        }
-    }
-    Err(ZeroStoreError::DeviceInstall {
-        message: format!(
-            "AFC upload failed for {remote_path}: {}",
-            last_err
-                .as_ref()
-                .map(describe_idevice_error)
-                .unwrap_or_else(|| "unknown error".to_string())
-        ),
-    })
+    afc_upload_with_connector(
+        || connect_service_with_handshake::<AfcClient>(provider),
+        remote_path,
+        ipa_bytes,
+    )
+    .await
 }
 
 /// Uploads a signed `.ipa` via AFC (`PublicStaging/ZeroStore.ipa`) and installs it via
@@ -1257,81 +1579,86 @@ pub async fn install_ipa_over_loopback(
             cb.on_progress(15, "Uploading signed IPA via AFC".to_string());
         }
         let ipa_bytes = tokio::fs::read(ipa_path).await?;
-        let mut afc = rsd
-            .connect::<AfcClient>(&mut handle)
-            .await
-            .map_err(|e| ZeroStoreError::DeviceInstall {
-                message: format!("RSD AFC connect failed: {}", describe_idevice_error(&e)),
-            })?;
-        // Stat-or-create then open/write via write_entire (idevice helper parity).
-        if afc.get_file_info("PublicStaging").await.is_err() {
-            afc.mk_dir("PublicStaging").await.map_err(|e| {
-                ZeroStoreError::DeviceInstall {
-                    message: format!(
-                        "AFC mkdir PublicStaging failed: {}",
-                        describe_idevice_error(&e)
-                    ),
-                }
-            })?;
-        }
-        let mut fd = afc
-            .open(&staging_name, AfcFopenMode::WrOnly)
-            .await
-            .map_err(|e| ZeroStoreError::DeviceInstall {
-                message: format!(
-                    "AFC open failed for {staging_name}: {}",
-                    describe_idevice_error(&e)
-                ),
-            })?;
-        // Chunked upload with on-device size verification (256 KiB writes;
-        // a lost final ACK after a peer drop still succeeds if size matches).
-        let mut write_err: Option<idevice::IdeviceError> = None;
-        const RSD_CHUNK: usize = 256 * 1024;
-        let mut offset = 0usize;
-        while offset < ipa_bytes.len() {
-            let end = (offset + RSD_CHUNK).min(ipa_bytes.len());
-            match fd.write_entire(&ipa_bytes[offset..end]).await {
-                Ok(()) => offset = end,
+        let mut rsd_attempts: Vec<String> = Vec::new();
+        let mut uploaded = false;
+        for attempt in 0..2 {
+            let mut afc = match rsd.connect::<AfcClient>(&mut handle).await {
+                Ok(c) => c,
                 Err(e) => {
-                    write_err = Some(e);
+                    let f = AfcUploadFailure {
+                        stage: AfcUploadStage::Connect,
+                        offset: 0,
+                        total: ipa_bytes.len(),
+                        device_size: None,
+                        cause: e,
+                        detail: None,
+                    };
+                    rsd_attempts.push(format!(
+                        "attempt {}: RSD {}",
+                        attempt + 1,
+                        f.format_for(&staging_name)
+                    ));
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                    continue;
+                }
+            };
+            match afc_upload_on_client(&mut afc, &staging_name, &ipa_bytes, attempt > 0).await {
+                Ok(()) => {
+                    uploaded = true;
                     break;
                 }
-            }
-        }
-        let close_res = fd.close().await;
-        match write_err {
-            None => {
-                close_res.map_err(|e| ZeroStoreError::DeviceInstall {
-                    message: format!("AFC close failed: {}", describe_idevice_error(&e)),
-                })?;
-            }
-            Some(e) if is_tlseof_drop(&e) => {
-                match afc.get_file_info(&staging_name).await {
-                    Ok(info) if info.size == ipa_bytes.len() => {}
-                    Ok(info) => {
-                        return Err(ZeroStoreError::DeviceInstall {
-                            message: format!(
-                                "AFC upload dropped mid-write after {offset}/{} bytes (device has {})",
-                                ipa_bytes.len(),
-                                info.size
-                            ),
-                        });
+                Err(mut f) => {
+                    drop(afc);
+                    if f.is_eof_drop() {
+                        match rsd.connect::<AfcClient>(&mut handle).await {
+                            Ok(mut fresh_afc) => {
+                                match fresh_afc.get_file_info(&staging_name).await {
+                                    Ok(info) if info.size == f.total => {
+                                        uploaded = true;
+                                        break;
+                                    }
+                                    Ok(info) => {
+                                        f.device_size = Some(info.size);
+                                        f.detail = Some(format!(
+                                            "{} (truncated before completion)",
+                                            describe_idevice_error(&f.cause)
+                                        ));
+                                    }
+                                    Err(verify_err) => {
+                                        f.detail = Some(format!(
+                                            "{} (fresh verify stat failed: {})",
+                                            describe_idevice_error(&f.cause),
+                                            describe_idevice_error(&verify_err)
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(conn_err) => {
+                                f.detail = Some(format!(
+                                    "{} (fresh verify connect failed: {})",
+                                    describe_idevice_error(&f.cause),
+                                    describe_idevice_error(&conn_err)
+                                ));
+                            }
+                        }
                     }
-                    Err(_) => {
-                        return Err(ZeroStoreError::DeviceInstall {
-                            message: format!(
-                                "AFC write failed: {}",
-                                describe_idevice_error(&e)
-                            ),
-                        });
+                    rsd_attempts.push(format!(
+                        "attempt {}: RSD {}",
+                        attempt + 1,
+                        f.format_for(&staging_name)
+                    ));
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
                     }
                 }
             }
-            Some(e) => {
-                return Err(ZeroStoreError::DeviceInstall {
-                    message: format!("AFC write failed: {}", describe_idevice_error(&e)),
-                });
-            }
+        }
+        if !uploaded {
+            return Err(ZeroStoreError::DeviceInstall {
+                message: rsd_attempts.join(" | "),
+            });
         }
         if let Some(cb) = &callback {
             cb.on_progress(45, "Installing via RSD installation_proxy".to_string());
@@ -1358,7 +1685,7 @@ pub async fn install_ipa_over_loopback(
         )
         .await
         .map_err(|e| ZeroStoreError::DeviceInstall {
-            message: format!("installd failed: {e}"),
+            message: format!("installd failed: {}", describe_idevice_error(&e)),
         })?;
         if let Some(cb) = &callback {
             cb.on_progress(100, "Installed successfully".to_string());
@@ -1407,7 +1734,10 @@ async fn upload_and_install_with_provider<P: IdeviceProvider>(
     let mut inst = connect_service_with_handshake::<InstallationProxyClient>(provider)
         .await
         .map_err(|e| ZeroStoreError::DeviceInstall {
-            message: format!("InstallationProxy connect failed: {e}"),
+            message: format!(
+                "InstallationProxy connect failed: {}",
+                describe_idevice_error(&e)
+            ),
         })?;
 
     inst.install_with_callback(
@@ -2101,5 +2431,433 @@ mod tests {
             "expected InvalidHostID message, got: {}",
             out.message
         );
+    }
+
+    // MARK: - Mock AFC TCP server helpers & unit tests
+
+    async fn read_afc_packet(
+        stream: &mut tokio::net::TcpStream,
+    ) -> Option<(idevice::afc::opcode::AfcOpcode, u64, Vec<u8>, Vec<u8>)> {
+        use idevice::afc::opcode::AfcOpcode;
+        use tokio::io::AsyncReadExt;
+        let mut hdr = [0u8; 40];
+        stream.read_exact(&mut hdr).await.ok()?;
+        let magic = u64::from_le_bytes(hdr[0..8].try_into().ok()?);
+        assert_eq!(magic, idevice::afc::MAGIC);
+        let entire_len = u64::from_le_bytes(hdr[8..16].try_into().ok()?) as usize;
+        let header_payload_len = u64::from_le_bytes(hdr[16..24].try_into().ok()?) as usize;
+        let packet_num = u64::from_le_bytes(hdr[24..32].try_into().ok()?);
+        let op = AfcOpcode::try_from(u64::from_le_bytes(hdr[32..40].try_into().ok()?)).ok()?;
+        let mut hp = vec![0u8; header_payload_len.saturating_sub(40)];
+        if !hp.is_empty() {
+            stream.read_exact(&mut hp).await.ok()?;
+        }
+        let mut payload = vec![0u8; entire_len.saturating_sub(header_payload_len)];
+        if !payload.is_empty() {
+            stream.read_exact(&mut payload).await.ok()?;
+        }
+        Some((op, packet_num, hp, payload))
+    }
+
+    async fn write_afc_packet(
+        stream: &mut tokio::net::TcpStream,
+        op: idevice::afc::opcode::AfcOpcode,
+        packet_num: u64,
+        header_payload: &[u8],
+        payload: &[u8],
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let header_len = 40 + header_payload.len() as u64;
+        let entire_len = header_len + payload.len() as u64;
+        let mut out = Vec::with_capacity(entire_len as usize);
+        out.extend_from_slice(&idevice::afc::MAGIC.to_le_bytes());
+        out.extend_from_slice(&entire_len.to_le_bytes());
+        out.extend_from_slice(&header_len.to_le_bytes());
+        out.extend_from_slice(&packet_num.to_le_bytes());
+        out.extend_from_slice(&(op as u64).to_le_bytes());
+        out.extend_from_slice(header_payload);
+        out.extend_from_slice(payload);
+        let _ = stream.write_all(&out).await;
+        let _ = stream.flush().await;
+    }
+
+    async fn write_afc_status(
+        stream: &mut tokio::net::TcpStream,
+        packet_num: u64,
+        code: u64,
+    ) {
+        write_afc_packet(
+            stream,
+            idevice::afc::opcode::AfcOpcode::Status,
+            packet_num,
+            &code.to_le_bytes(),
+            &[],
+        )
+        .await;
+    }
+
+    async fn write_afc_file_info(
+        stream: &mut tokio::net::TcpStream,
+        packet_num: u64,
+        size: usize,
+        is_dir: bool,
+    ) {
+        let mut payload = Vec::new();
+        let ifmt = if is_dir { "S_IFDIR" } else { "S_IFREG" };
+        for (k, v) in [
+            ("st_size", size.to_string()),
+            ("st_blocks", ((size + 511) / 512).to_string()),
+            ("st_birthtime", "1700000000000000000".to_string()),
+            ("st_mtime", "1700000000000000000".to_string()),
+            ("st_nlink", "1".to_string()),
+            ("st_ifmt", ifmt.to_string()),
+        ] {
+            payload.extend_from_slice(k.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(v.as_bytes());
+            payload.push(0);
+        }
+        write_afc_packet(
+            stream,
+            idevice::afc::opcode::AfcOpcode::Data,
+            packet_num,
+            &[],
+            &payload,
+        )
+        .await;
+    }
+
+    async fn connect_mock_afc(port: u16) -> std::result::Result<ServiceConnection<AfcClient>, idevice::IdeviceError> {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        let client = AfcClient::new(idevice::Idevice::new(Box::new(stream), "MockAFC"));
+        Ok(ServiceConnection {
+            client,
+            _lockdown: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn afc_upload_happy_path_stat_mkdir_open_write_close_verify() {
+        use idevice::afc::opcode::AfcOpcode;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_payload: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
+        let ops = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let received = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+        let ops_c = ops.clone();
+        let recv_c = received.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut staging_exists = false;
+            while let Some((op, pkt_num, hp, payload)) = read_afc_packet(&mut s).await {
+                match op {
+                    AfcOpcode::GetFileInfo => {
+                        let path = String::from_utf8_lossy(&hp).into_owned();
+                        ops_c.lock().await.push(format!("stat:{path}"));
+                        if path == "PublicStaging" {
+                            if staging_exists {
+                                write_afc_file_info(&mut s, pkt_num, 0, true).await;
+                            } else {
+                                write_afc_status(&mut s, pkt_num, 8).await; // ObjectNotFound
+                            }
+                        } else {
+                            let len = recv_c.lock().await.len();
+                            write_afc_file_info(&mut s, pkt_num, len, false).await;
+                        }
+                    }
+                    AfcOpcode::MakeDir => {
+                        staging_exists = true;
+                        ops_c.lock().await.push("mkdir".into());
+                        write_afc_status(&mut s, pkt_num, 0).await;
+                    }
+                    AfcOpcode::FileOpen => {
+                        ops_c.lock().await.push("open".into());
+                        write_afc_packet(
+                            &mut s,
+                            AfcOpcode::FileOpenRes,
+                            pkt_num,
+                            &1u64.to_le_bytes(),
+                            &[],
+                        )
+                        .await;
+                    }
+                    AfcOpcode::Write => {
+                        assert!(payload.len() <= 1024 * 1024, "AFC write exceeded 1 MiB");
+                        ops_c.lock().await.push(format!("write:{}", payload.len()));
+                        recv_c.lock().await.extend_from_slice(&payload);
+                        write_afc_status(&mut s, pkt_num, 0).await;
+                    }
+                    AfcOpcode::FileClose => {
+                        ops_c.lock().await.push("close".into());
+                        write_afc_status(&mut s, pkt_num, 0).await;
+                        break;
+                    }
+                    _ => write_afc_status(&mut s, pkt_num, 15).await,
+                }
+            }
+            // Allow final verify stat on same connection
+            if let Some((AfcOpcode::GetFileInfo, pkt_num, hp, _)) = read_afc_packet(&mut s).await {
+                let path = String::from_utf8_lossy(&hp).into_owned();
+                ops_c.lock().await.push(format!("stat:{path}"));
+                let len = recv_c.lock().await.len();
+                write_afc_file_info(&mut s, pkt_num, len, false).await;
+            }
+        });
+
+        let mut afc = connect_mock_afc(port).await.unwrap();
+        afc_upload_on_client(
+            &mut afc,
+            "PublicStaging/test.ipa",
+            &expected_payload,
+            false,
+        )
+        .await
+        .unwrap();
+        drop(afc);
+        server.await.unwrap();
+
+        assert_eq!(*received.lock().await, expected_payload);
+        let seen = ops.lock().await.clone();
+        assert_eq!(seen[0], "stat:PublicStaging");
+        assert_eq!(seen[1], "mkdir");
+        assert_eq!(seen[2], "open");
+        assert!(seen.contains(&"close".to_string()));
+        assert_eq!(seen.last().map(String::as_str), Some("stat:PublicStaging/test.ipa"));
+    }
+
+    #[tokio::test]
+    async fn afc_upload_surfaces_afc_status_error_not_socket_eof() {
+        use idevice::afc::opcode::AfcOpcode;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            while let Some((op, pkt_num, _hp, _payload)) = read_afc_packet(&mut s).await {
+                match op {
+                    AfcOpcode::GetFileInfo => write_afc_file_info(&mut s, pkt_num, 0, true).await,
+                    AfcOpcode::FileOpen => {
+                        write_afc_packet(
+                            &mut s,
+                            AfcOpcode::FileOpenRes,
+                            pkt_num,
+                            &1u64.to_le_bytes(),
+                            &[],
+                        )
+                        .await;
+                    }
+                    AfcOpcode::Write => {
+                        write_afc_status(&mut s, pkt_num, 18).await; // NoSpaceLeft
+                    }
+                    AfcOpcode::FileClose => {
+                        write_afc_status(&mut s, pkt_num, 0).await;
+                        break;
+                    }
+                    _ => write_afc_status(&mut s, pkt_num, 0).await,
+                }
+            }
+        });
+
+        let mut afc = connect_mock_afc(port).await.unwrap();
+        let err = afc_upload_on_client(&mut afc, "PublicStaging/full.ipa", &vec![1u8; 4096], false)
+            .await
+            .unwrap_err();
+        drop(afc);
+        server.await.unwrap();
+
+        let msg = err.format_for("PublicStaging/full.ipa");
+        assert_eq!(err.stage, AfcUploadStage::Write);
+        assert!(msg.contains("NoSpaceLeft") || msg.contains("No space left"), "got: {msg}");
+        assert!(!msg.contains("unexpected_eof"), "must not mask AFC Status as EOF: {msg}");
+    }
+
+    #[tokio::test]
+    async fn afc_upload_stops_at_stat_staging_on_socket_drop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ops = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let ops_c = ops.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            if let Some((op, _pkt_num, _hp, _payload)) = read_afc_packet(&mut s).await {
+                ops_c.lock().await.push(format!("{op:?}"));
+            }
+            drop(s);
+        });
+
+        let mut afc = connect_mock_afc(port).await.unwrap();
+        let err = afc_upload_on_client(&mut afc, "PublicStaging/drop.ipa", b"abc", false)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+
+        assert_eq!(err.stage, AfcUploadStage::StatStaging);
+        assert_eq!(ops.lock().await.len(), 1, "must not send MakeDir on dead socket");
+        let msg = err.format_for("PublicStaging/drop.ipa");
+        assert!(msg.contains("stat_staging"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn afc_upload_succeeds_after_eof_when_fresh_verify_confirms_full_size() {
+        use idevice::afc::opcode::AfcOpcode;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let total = 300 * 1024;
+        let payload = vec![7u8; total];
+
+        let server = tokio::spawn(async move {
+            // Connection 1: receive all bytes, then drop before final Write Status ACK.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut got = 0usize;
+            while let Some((op, pkt_num, _hp, data)) = read_afc_packet(&mut s1).await {
+                match op {
+                    AfcOpcode::GetFileInfo => write_afc_file_info(&mut s1, pkt_num, 0, true).await,
+                    AfcOpcode::FileOpen => {
+                        write_afc_packet(
+                            &mut s1,
+                            AfcOpcode::FileOpenRes,
+                            pkt_num,
+                            &1u64.to_le_bytes(),
+                            &[],
+                        )
+                        .await;
+                    }
+                    AfcOpcode::Write => {
+                        got += data.len();
+                        if got == total {
+                            drop(s1);
+                            break;
+                        }
+                        write_afc_status(&mut s1, pkt_num, 0).await;
+                    }
+                    _ => write_afc_status(&mut s1, pkt_num, 0).await,
+                }
+            }
+            // Connection 2 (fresh verify): report full size on disk.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            if let Some((AfcOpcode::GetFileInfo, pkt_num, _hp, _)) = read_afc_packet(&mut s2).await {
+                write_afc_file_info(&mut s2, pkt_num, got, false).await;
+            }
+        });
+
+        afc_upload_with_connector(|| connect_mock_afc(port), "PublicStaging/landed.ipa", &payload)
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn afc_upload_reports_truncated_bytes_after_eof_on_fresh_verify() {
+        use idevice::afc::opcode::AfcOpcode;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let total = 600 * 1024;
+        let payload = vec![9u8; total];
+
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                // Upload connection: drop after first chunk (256 KiB).
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut got = 0usize;
+                while let Some((op, pkt_num, _hp, data)) = read_afc_packet(&mut s).await {
+                    match op {
+                        AfcOpcode::GetFileInfo => {
+                            write_afc_file_info(&mut s, pkt_num, 0, true).await;
+                        }
+                        AfcOpcode::RemovePath => {
+                            assert_eq!(attempt, 1, "retry should remove stale partial file");
+                            write_afc_status(&mut s, pkt_num, 0).await;
+                        }
+                        AfcOpcode::FileOpen => {
+                            write_afc_packet(
+                                &mut s,
+                                AfcOpcode::FileOpenRes,
+                                pkt_num,
+                                &1u64.to_le_bytes(),
+                                &[],
+                            )
+                            .await;
+                        }
+                        AfcOpcode::Write => {
+                            got += data.len();
+                            drop(s);
+                            break;
+                        }
+                        _ => write_afc_status(&mut s, pkt_num, 0).await,
+                    }
+                }
+                // Fresh verify connection: report truncated size (256 KiB).
+                let (mut sv, _) = listener.accept().await.unwrap();
+                if let Some((AfcOpcode::GetFileInfo, pkt_num, _hp, _)) =
+                    read_afc_packet(&mut sv).await
+                {
+                    write_afc_file_info(&mut sv, pkt_num, got, false).await;
+                }
+            }
+        });
+
+        let err = afc_upload_with_connector(
+            || connect_mock_afc(port),
+            "PublicStaging/trunc.ipa",
+            &payload,
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+
+        let msg = err.to_string();
+        assert!(msg.contains("AFC write failed"), "got: {msg}");
+        assert!(msg.contains("device has 262144/614400 bytes"), "got: {msg}");
+        assert!(msg.contains("truncated before completion"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn afc_upload_reports_verify_mismatch_after_clean_close() {
+        use idevice::afc::opcode::AfcOpcode;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut open_done = false;
+            while let Some((op, pkt_num, _hp, _data)) = read_afc_packet(&mut s).await {
+                match op {
+                    AfcOpcode::GetFileInfo if !open_done => {
+                        write_afc_file_info(&mut s, pkt_num, 0, true).await;
+                    }
+                    AfcOpcode::FileOpen => {
+                        open_done = true;
+                        write_afc_packet(
+                            &mut s,
+                            AfcOpcode::FileOpenRes,
+                            pkt_num,
+                            &1u64.to_le_bytes(),
+                            &[],
+                        )
+                        .await;
+                    }
+                    AfcOpcode::Write => write_afc_status(&mut s, pkt_num, 0).await,
+                    AfcOpcode::FileClose => write_afc_status(&mut s, pkt_num, 0).await,
+                    AfcOpcode::GetFileInfo => {
+                        write_afc_file_info(&mut s, pkt_num, 123, false).await;
+                        break;
+                    }
+                    _ => write_afc_status(&mut s, pkt_num, 0).await,
+                }
+            }
+        });
+
+        let mut afc = connect_mock_afc(port).await.unwrap();
+        let err = afc_upload_on_client(&mut afc, "PublicStaging/short.ipa", &vec![1u8; 4096], false)
+            .await
+            .unwrap_err();
+        drop(afc);
+        server.await.unwrap();
+
+        assert_eq!(err.stage, AfcUploadStage::Verify);
+        let msg = err.format_for("PublicStaging/short.ipa");
+        assert!(msg.contains("verify failed") && msg.contains("123/4096"), "got: {msg}");
     }
 }
